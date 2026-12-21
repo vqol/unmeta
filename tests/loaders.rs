@@ -188,8 +188,24 @@ fn every_version() {
 #[test]
 fn every_version_shuffled() {
     let d = dir("versions_shuffled");
-    for v in &VERSIONS[..8] {
+    for v in VERSIONS {
         shuffle(&format!("shuffled{v}"), &made_up(&d, v).0, &["libO2.so"]);
+    }
+}
+
+/// whole file decrypted in one go with a shuffled header, so nothing says where the header ends
+#[test]
+fn shuffled_header_in_one_buffer() {
+    let d = dir("one_buffer");
+    for v in ["31", "108"] {
+        let (_, mut b) = made_up(&d, v);
+        let want = b.clone();
+        let first = u32::from_le_bytes(b[8..12].try_into().unwrap()) as usize;
+        b[..4].fill(0x55);
+        let mut words: Vec<[u8; 4]> = b[8..first].chunks_exact(4).map(|w| w.try_into().unwrap()).collect();
+        words.reverse();
+        b[8..first].copy_from_slice(&words.concat());
+        exact(build(&format!("one_buffer{v}"), "in_place", &["-O2"], &xor(&b)), &want);
     }
 }
 
@@ -213,9 +229,7 @@ fn real_files() {
             s.spawn(move || {
                 let b = fs::read(f).unwrap();
                 exact(build(&format!("real{i}"), "in_place", &["-O2"], &xor(&b)), &b);
-                if b[4] < 38 {
-                    shuffle(&format!("real_shuffled{i}"), &f.display().to_string(), &["libO2.so"]);
-                }
+                shuffle(&format!("real_shuffled{i}"), &f.display().to_string(), &["libO2.so"]);
             });
         }
     });

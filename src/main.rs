@@ -24,7 +24,7 @@ fn main() {
     let t0 = Instant::now();
 
     // already readable? still run every check, the magic alone proves nothing
-    if let (layout::MAGIC, Ok(s)) = (elf::u32at(&meta, 0), layout::solve(&meta, &[], &[])) {
+    if let (layout::MAGIC, Ok(s)) = (elf::u32at(&meta, 0), layout::solve(&meta, Some(&[]), &[], None)) {
         if s.failed.is_empty() {
             println!("metadata isn't encrypted (v{}, {} checks passed)", s.version, s.checks);
             fs::write(a[2], &s.bytes).unwrap_or_else(|e| die(e));
@@ -36,7 +36,7 @@ fn main() {
         die(format!("metadata isn't encrypted, but it's v{v} and unmeta doesn't know that version yet"));
     }
 
-    if let (true, Ok(s)) = (verbose, layout::solve(&meta, &[], &[])) {
+    if let (true, Ok(s)) = (verbose, layout::solve(&meta, Some(&[]), &[], None)) {
         println!("not usable as is, v{} fails: {}", s.version, s.failed.join(", "));
     }
     let container = {
@@ -118,11 +118,11 @@ fn main() {
         if verbose {
             println!("  run ended: {}", r.stopped);
         }
-        let header = header.map(|h| h.1).unwrap_or_else(|| body[..body.len().min(0x400)].to_vec());
-        if elf::u32at(&header, 0) == layout::MAGIC {
-            body[..header.len()].copy_from_slice(&header);
+        let header = header.map(|h| h.1);
+        if let Some(h) = header.as_ref().filter(|h| elf::u32at(h, 0) == layout::MAGIC) {
+            body[..h.len()].copy_from_slice(h);
         }
-        match layout::solve(&body, &header, &done) {
+        match layout::solve(&body, header.as_deref(), &done, None) {
             Ok(s) => {
                 if verbose {
                     for (n, o, z) in &s.sections {
@@ -138,6 +138,10 @@ fn main() {
                 if s.cut {
                     note(3, "decrypted fine, but there are too many possible layouts to check them all so I won't guess".into());
                     continue;
+                }
+                if !s.rivals.is_empty() {
+                    // running it again won't change that
+                    die(format!("decrypted fine, but it could be v{} or v{} and the header doesn't say", s.version, s.rivals.join(" or v")))
                 }
                 if s.ties > 0 {
                     // guessing here hands back a file that looks fine but lies

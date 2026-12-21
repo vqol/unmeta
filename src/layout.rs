@@ -4,8 +4,8 @@
 //! there somewhere. sections are back to back in a fixed order, so: try each size from the header and
 //! keep it only if the bytes there actually look like that section.
 use crate::elf::u32at;
-use crate::schema::{self, Schema, Sec};
-use std::collections::HashMap;
+use crate::schema::{self, Schema, Sec, Sizes};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 pub const MAGIC: u32 = 0xFAB1_1BAF;
@@ -39,6 +39,10 @@ fn check(s: &Sec, b: &[u8], all: bool) -> bool {
     let first = |c: &str| s.col(c).filter(|_| n > 0).map_or(0, |c| c.get(row(0)));
     let small = |v: u32| v < 1 << 24;
     if let Some(kind) = token_kind(s.name) {
+        // even an empty project has thousands of these, a couple rows of junk can pass by luck
+        if n < 32 && matches!(s.name, "methods" | "parameters" | "fields" | "typeDefinitions") {
+            return false;
+        }
         return every("token", &|t| t >> 24 == kind);
     }
     match s.name {
@@ -49,6 +53,8 @@ fn check(s: &Sec, b: &[u8], all: bool) -> bool {
             });
             first("data") == 0 && rising("data") && packed
         }
+        // always stops right after a string
+        "string" if b.last() != Some(&0) => false,
         "string" => {
             let s = &b[..b.len().min(4096)];
             s.iter().filter(|c| **c == 0 || (32..127).contains(*c)).count() * 10 > s.len() * 9 && s.contains(&0)
@@ -69,6 +75,10 @@ fn check(s: &Sec, b: &[u8], all: bool) -> bool {
         "metadataUsageLists" | "attributesInfo" | "unresolvedCallRanges" => {
             first("start") == 0 && rising("start") && (s.name != "unresolvedCallRanges" || every("count", &|v| v < 256)) && every("token", &attribute_token)
         }
+        "methodSpecsOnGenericType" | "genericMethodSpecsOnType" | "methodSpecs" => every("method", &small),
+        "genericMethodFunctions" | "genericMethodFunctionsAdjusted" => every("spec", &small),
+        "rgctxRanges" => every("token", &|t| matches!(t >> 24, 2 | 6)),
+        "rgctxValues" => every("kind", &|k| k < 16),
         "attributeDataRange" => rising("start") && every("token", &attribute_token),
         _ => true,
     }
@@ -134,7 +144,7 @@ impl<'a> View<'a> {
     fn literals_match(&self) -> bool {
         let last = self.col("stringLiteral", "data").last().unwrap_or(0) as usize + self.col("stringLiteral", "length").last().unwrap_or(0) as usize;
         let data = self.sec("stringLiteralData").len();
-        last <= data && data - last < 4
+        last <= data && data - last < if self.t.counts { 1 } else { 4 }
     }
     /// images own ranges of attribute rows. since v29 there's one extra row that marks the end
     fn attributes_match(&self) -> bool {
@@ -144,6 +154,35 @@ impl<'a> View<'a> {
         }
         let (last, data) = (self.col("attributeDataRange", "start").last().unwrap_or(NONE) as usize, self.sec("attributeData").len());
         self.count("attributeDataRange") == want + 1 && last <= data && data - last < 4
+    }
+    fn generic_like(&self, name: &str, ok: impl Fn(bool, bool) -> bool) -> bool {
+        let get = |sec: &str, r: u32, col: &str| {
+            let s = &self.t.secs[self.t.sec(sec).unwrap()];
+            let at = r as usize * s.stride;
+            self.sec(sec).get(at..at + s.stride).map(|b| s.col(col).unwrap().get(b))
+        };
+        self.col(name, "method").all(|m| {
+            let owner = get("methods", m, "owner").and_then(|o| get("typeDefinitions", o, "container"));
+            owner.zip(get("methods", m, "container")).is_some_and(|(t, m)| ok(t != NONE, m != NONE))
+        })
+    }
+    fn generic_methods(&self) -> usize {
+        ["methodSpecsOnGenericType", "genericMethodSpecsOnType", "methodSpecs"].iter().map(|n| self.count(n)).sum()
+    }
+    /// what the header says about how many rows a section has. byte sections all count something else
+    fn rows(&self, i: usize) -> usize {
+        let s = &self.t.secs[i];
+        match s.name {
+            "stringLiteralData" => self.count("stringLiteral").saturating_sub(1),
+            // one per different string something points at
+            "string" => {
+                let cols = |s: &'a Sec| s.cols.iter().filter(|c| matches!(c.name, "name" | "namespace" | "culture" | "publicKey")).map(|c| (s.name, c.name));
+                self.t.secs.iter().flat_map(cols).flat_map(|(s, c)| self.col(s, c)).filter(|x| *x != NONE).collect::<HashSet<_>>().len()
+            }
+            // size without the padding
+            "attributeData" => self.col("attributeDataRange", "start").last().unwrap_or(0) as usize,
+            _ => self.count(s.name),
+        }
     }
     fn defaults_inside(&self, name: &str) -> bool {
         let len = self.sec("defaultValueData").len();
@@ -160,6 +199,17 @@ impl<'a> View<'a> {
             "attributesInfo" | "attributeDataRange" => self.attributes_match(),
             "attributeTypes" => self.count(name) == self.end("attributesInfo", "start", "count"),
             "unresolvedCallRanges" => self.count("unresolvedCallTypes") == self.end(name, "start", "count"),
+            // which table a method goes in depends on what's generic: its type, just itself, or both
+            "methodSpecsOnGenericType" => self.generic_like(name, |on_type, _| on_type),
+            "genericMethodSpecsOnType" => self.generic_like(name, |on_type, on_method| !on_type && on_method),
+            "methodSpecs" => self.generic_like(name, |on_type, on_method| on_type && on_method),
+            "genericMethodFunctions" => self.points(name, "spec", self.generic_methods()),
+            "genericMethodFunctionsAdjusted" => self.points(name, "spec", self.generic_methods()) && self.points(name, "adjustor", self.count(name)),
+            "invokerIndices" => self.count(name) == self.count("methods"),
+            "attributeData" => !self.t.counts || self.sec(name).len() % 4 == 0,
+            "rgctxRanges" => self.count(name) == self.end("images", "rgctx", "rgctxCount"),
+            "rgctxValues" => self.count(name) == self.end("rgctxRanges", "start", "count"),
+            "staticConstructors" => self.count(name) == self.sum("images", "staticCtorCount") && self.points(name, "type", self.count("typeDefinitions")),
             "exportedTypeDefinitions" => self.count(name) == self.sum("images", "exportCount") && self.points(name, "type", self.count("typeDefinitions")),
             _ => true,
         }
@@ -217,9 +267,17 @@ impl<'a> View<'a> {
         extra("rgctxEntries", "types and methods own real rgctx entries", &|| {
             ["typeDefinitions", "methods"].iter().all(|s| self.spans(s, "rgctxStart", "rgctxCount", n("rgctxEntries")))
         });
-        extra("rgctxRanges", "images own real rgctx ranges", &|| self.spans("images", "rgctx", "rgctxCount", n("rgctxRanges")));
+        extra("rgctxRanges", "rgctx range count is exact", &|| self.adds_up("rgctxRanges"));
+        extra("rgctxValues", "rgctx value count is exact", &|| self.adds_up("rgctxValues"));
+        extra("methodSpecs", "generic methods use real methods", &|| {
+            ["methodSpecsOnGenericType", "genericMethodSpecsOnType", "methodSpecs"].iter().all(|s| self.adds_up(s))
+        });
+        extra("genericMethodFunctions", "generic functions use real generic methods", &|| {
+            ["genericMethodFunctions", "genericMethodFunctionsAdjusted"].iter().all(|s| self.adds_up(s))
+        });
+        extra("invokerIndices", "one invoker per method", &|| self.adds_up("invokerIndices"));
         extra("staticConstructors", "images own real static constructors", &|| self.spans("images", "staticCtors", "staticCtorCount", n("staticConstructors")));
-        extra("staticConstructors", "static constructors use real types", &|| self.points("staticConstructors", "type", types));
+        extra("staticConstructors", "static constructor count is exact", &|| self.adds_up("staticConstructors"));
         v
     }
 }
@@ -235,6 +293,8 @@ struct Found {
     score: Score,
     checks: Checks,
     layout: Layout,
+    /// with the index sizes filled in
+    t: Schema,
     /// other layouts that score the same
     ties: usize,
     /// gave up before trying everything, so this might not be the real best
@@ -243,30 +303,72 @@ struct Found {
 
 fn grade(b: &[u8], t: &Schema, l: &Layout) -> Found {
     let checks = View { b, t, l }.verify();
-    Found { score: (checks.iter().filter(|x| !x.1).count(), empties(l)), checks, layout: l.clone(), ties: 0, cut: false }
+    Found { score: (checks.iter().filter(|x| !x.1).count(), empties(l)), checks, layout: l.clone(), t: t.clone(), ties: 0, cut: false }
 }
 
 const MAX_NODES: usize = 3_000_000;
 /// full checks are slow on big files
 const MAX_VERIFIED: usize = 2_000;
 
+/// one way to fill a section, not caring about the other sections yet
+struct Pick {
+    /// padding before it
+    gap: usize,
+    /// slot in the pool with the size
+    size: usize,
+    /// slot with the row count, if this version has those
+    count: Option<usize>,
+    stride: usize,
+    rows: usize,
+}
+
 struct Search<'a> {
     b: &'a [u8],
-    t: &'a Schema,
-    pool: Vec<(usize, usize)>, // size, how many header slots hold it
+    /// row sizes in here change as we go, only the placed sections are right
+    t: Schema,
+    pool: Vec<(usize, usize)>, // value, how many header slots hold it
     pieces: &'a [(usize, usize)],
     best: Option<Found>,
     cur: Layout,
+    sizes: Sizes,
     nodes: usize,
     verified: usize,
     cut: bool,
     deepest: usize,
     /// (section, offset) -> can the rest of the file still work out from here?
     alive: HashMap<(usize, usize), bool>,
-    /// (section, offset) -> sizes from the pool that work here
-    options: HashMap<(usize, usize), Rc<[usize]>>,
-    /// types table (offset, size) -> rows it needs in the sections it points at
-    needs: HashMap<(usize, usize), Vec<(&'static str, usize)>>,
+    /// (section, offset) -> what works there
+    picks: HashMap<(usize, usize), Rc<[Pick]>>,
+    /// section -> every shape its rows can have
+    shapes: Vec<Vec<Sec>>,
+    /// types table (offset, size, index sizes) -> rows it needs in the sections it points at
+    needs: HashMap<(usize, usize, Sizes), Vec<(&'static str, usize)>>,
+}
+
+/// every way to fill in the index sizes this section still needs. only the ones that add up to `stride`, if given
+fn fill(s: &Sec, known: &Sizes, stride: Option<usize>) -> Vec<Sizes> {
+    let open: Vec<(usize, usize)> = s.kinds().into_iter().enumerate().filter(|&(k, n)| n > 0 && known[k] == 0).collect();
+    let base = s.resize(known).stride;
+    let mut out = vec![(*known, base)];
+    for (k, n) in open {
+        out = out.into_iter().flat_map(|(z, sum)| [2, 4, 1].map(|w| {
+            let mut z = z;
+            z[k] = w;
+            (z, sum + n * w)
+        })).filter(|x| stride.is_none_or(|w| x.1 <= w)).collect();
+    }
+    out.into_iter().filter(|x| stride.is_none_or(|w| x.1 == w)).map(|x| x.0).collect()
+}
+
+/// all the shapes worth telling apart when we know nothing yet
+fn shapes(s: &Sec, known: &Sizes) -> Vec<Sec> {
+    let mut v: Vec<Sec> = fill(s, known, None).iter().map(|z| s.resize(z)).collect();
+    // the token is all we look at here, so same token spot = same thing. there's 6561 ways to fill a types row
+    if token_kind(s.name).is_some() {
+        let mut seen = HashSet::new();
+        v.retain(|s| seen.insert((s.stride, s.col("token").map(|c| c.at))));
+    }
+    v
 }
 
 /// optional sections can be empty, core ones never are
@@ -280,11 +382,49 @@ fn never(s: &Sec) -> bool {
 }
 
 impl Search<'_> {
-    /// could section i be these bytes, not caring about the other sections
-    fn possible(&self, i: usize, at: usize, sz: usize) -> bool {
-        let (s, end) = (&self.t.secs[i], at + sz);
-        // decrypted pieces are exact, a section can't straddle one
-        sz % s.stride == 0 && end <= self.b.len() && !self.pieces.iter().any(|&(o, n)| at < o + n && end > o && (at, sz) != (o, n)) && check(s, &self.b[at..end], false)
+    fn picks_at(&self, i: usize, at: usize, gap: usize, v: &mut Vec<Pick>) {
+        let at = at + gap;
+        for (size, &(sz, _)) in self.pool.iter().enumerate() {
+            let end = at + sz;
+            // decrypted pieces are exact, a section can't straddle one
+            if end > self.b.len() || self.pieces.iter().any(|&(o, n)| at < o + n && end > o && (at, sz) != (o, n)) {
+                continue;
+            }
+            for s in &self.shapes[i] {
+                let (stride, rows) = (s.stride, sz / s.stride);
+                if sz % stride != 0 || v.iter().rev().take_while(|p| p.size == size && p.gap == gap).any(|p| p.stride == stride) {
+                    continue;
+                }
+                let mut count = None;
+                if self.t.counts && !s.is_bytes() {
+                    count = self.pool.iter().position(|p| p.0 == rows);
+                    if count.is_none() {
+                        continue;
+                    }
+                } else if self.t.counts && s.name == "defaultValueData" {
+                    count = Some(size); // its count is just the size again
+                }
+                if check(s, &self.b[at..end], false) {
+                    v.push(Pick { gap, size, count, stride, rows });
+                }
+            }
+        }
+    }
+
+    /// what could section i be at this offset
+    fn picks(&mut self, i: usize, at: usize) -> Rc<[Pick]> {
+        if let Some(x) = self.picks.get(&(i, at)) {
+            return x.clone();
+        }
+        let mut v: Vec<Pick> = vec![];
+        // default values can start on an 8 byte boundary, everything else on 4
+        let padded = self.t.counts && self.t.secs[i].name == "defaultValueData" && u32at(self.b, at) == 0;
+        for gap in if padded { &[0, 4][..] } else { &[0] } {
+            self.picks_at(i, at, *gap, &mut v);
+        }
+        let v: Rc<[Pick]> = v.into();
+        self.picks.insert((i, at), v.clone());
+        v
     }
 
     /// loads of paths meet at the same offset, so one answer per offset kills them all. ignores how the sections
@@ -294,23 +434,21 @@ impl Search<'_> {
         if let Some(x) = self.alive.get(&(i, at)) {
             return *x;
         }
-        let ok = !required(s) && self.alive(i + 1, at)
-            || !never(s) && (0..self.pool.len()).any(|k| {
-                let sz = self.pool[k].0;
-                self.possible(i, at, sz) && self.alive(i + 1, align(at + sz))
-            });
+        let (required, never) = (required(s), never(s));
+        let ok = !required && self.alive(i + 1, at) || !never && self.picks(i, at).iter().any(|p| self.alive(i + 1, align(at + p.gap + self.pool[p.size].0)));
         self.alive.insert((i, at), ok);
         ok
     }
 
     fn fits(&mut self) -> bool {
-        let v = View { b: self.b, t: self.t, l: &self.cur };
+        let v = View { b: self.b, t: &self.t, l: &self.cur };
         let name = self.t.secs[self.cur.len() - 1].name;
         if name != "typeDefinitions" {
             return v.adds_up(name);
         }
         // same as adds_up, but the types get read once instead of once per path
-        let needs = self.needs.entry(*self.cur.last().unwrap()).or_insert_with(|| {
+        let (at, sz) = *self.cur.last().unwrap();
+        let needs = self.needs.entry((at, sz, self.sizes)).or_insert_with(|| {
             let owned = OWNED.iter().map(|o| (o.1, v.col(name, o.1).zip(v.col(name, o.2)).filter(|x| x.1 > 0).map(|(a, c)| a as usize + c as usize).max().unwrap_or(0)));
             let containers = v.col(name, "container").filter(|x| *x != NONE).max().map_or(0, |x| x as usize + 1);
             owned.chain([("genericContainers", containers)]).collect()
@@ -318,27 +456,33 @@ impl Search<'_> {
         needs.iter().all(|n| n.1 <= v.count(n.0))
     }
 
-    fn options(&mut self, i: usize, at: usize) -> Rc<[usize]> {
-        if let Some(x) = self.options.get(&(i, at)) {
-            return x.clone();
+    /// index sizes after placing section i with this many rows, or None if that clashes with what we have
+    fn decide(&self, i: usize, rows: usize) -> Option<Sizes> {
+        let v = View { b: self.b, t: &self.t, l: &self.cur };
+        let mut z = self.sizes;
+        for (k, size) in self.t.decided_by(i, |n| if n == self.t.secs[i].name { rows } else { v.count(n) }) {
+            if z[k] != 0 && z[k] != size {
+                return None;
+            }
+            z[k] = size;
         }
-        let v: Rc<[usize]> = (0..self.pool.len()).filter(|&k| {
-            let sz = self.pool[k].0;
-            self.possible(i, at, sz) && self.alive(i + 1, align(at + sz))
-        }).collect();
-        self.options.insert((i, at), v.clone());
-        v
+        Some(z)
+    }
+
+    fn place(&mut self, i: usize, at: usize, sz: usize, sizes: Sizes) {
+        let before = std::mem::replace(&mut self.sizes, sizes);
+        self.t.secs[i] = self.t.secs[i].resize(&sizes);
+        self.cur.push((at, sz));
+        if self.fits() {
+            self.go(i + 1, align(at + sz));
+        }
+        self.cur.pop();
+        self.sizes = before;
     }
 
     fn go(&mut self, i: usize, at: usize) {
         self.nodes += 1;
         self.deepest = self.deepest.max(i);
-        if i < self.t.secs.len() && never(&self.t.secs[i]) {
-            self.cur.push((at, 0));
-            self.go(i + 1, at);
-            self.cur.pop();
-            return;
-        }
         // already have a clean layout with fewer empty sections, this branch can't beat it
         let still_empty = self.t.secs[i..].iter().filter(|s| never(s)).count();
         if self.best.as_ref().is_some_and(|b| b.score.0 == 0 && empties(&self.cur) + still_empty > b.score.1) {
@@ -349,37 +493,65 @@ impl Search<'_> {
             return;
         }
         if i == self.t.secs.len() {
-            // trailing junk is fine, some protectors pad the file
-            self.verified += 1;
-            let new = grade(self.b, self.t, &self.cur);
-            match &mut self.best {
-                Some(b) if new.score > b.score => {}
-                Some(b) if new.score == b.score => b.ties += 1,
-                b => *b = Some(new),
-            }
-            return;
+            return self.finish();
         }
-        let s = &self.t.secs[i];
-        for &k in self.options(i, at).iter() {
-            let (sz, left) = self.pool[k];
-            let next = align(at + sz);
-            if left == 0 {
+        let (required, never) = (required(&self.t.secs[i]), never(&self.t.secs[i]));
+        let picks = if never { Rc::from([]) } else { self.picks(i, at) };
+        for p in picks.iter() {
+            let (at, sz) = (at + p.gap, self.pool[p.size].0);
+            // every header slot gets used once. size and count can be the same number, then we need it twice
+            let twice = p.count == Some(p.size);
+            if self.pool[p.size].1 < 1 + twice as usize || p.count.is_some_and(|c| self.pool[c].1 == 0) {
                 continue;
             }
-            self.cur.push((at, sz));
-            if self.fits() {
-                self.pool[k].1 -= 1;
-                self.go(i + 1, next);
-                self.pool[k].1 += 1;
+            self.pool[p.size].1 -= 1;
+            if let Some(c) = p.count {
+                self.pool[c].1 -= 1;
             }
-            self.cur.pop();
+            if self.alive(i + 1, align(at + sz)) {
+                if let Some(z) = self.decide(i, p.rows) {
+                    for z in fill(&self.t.secs[i], &z, Some(p.stride)) {
+                        if !self.t.counts || check(&self.t.secs[i].resize(&z), &self.b[at..at + sz], false) {
+                            self.place(i, at, sz, z);
+                        }
+                    }
+                }
+            }
+            self.pool[p.size].1 += 1;
+            if let Some(c) = p.count {
+                self.pool[c].1 += 1;
+            }
         }
-        if !required(s) {
-            self.cur.push((at, 0));
-            if self.alive(i + 1, at) && self.fits() {
-                self.go(i + 1, at);
+        if !required && self.alive(i + 1, at) {
+            if let Some(z) = self.decide(i, 0) {
+                self.place(i, at, 0, z);
             }
-            self.cur.pop();
+        }
+    }
+
+    fn finish(&mut self) {
+        // trailing junk is fine, some protectors pad the file
+        self.verified += 1;
+        // sections that were empty might not have known their index sizes yet
+        for s in &mut self.t.secs {
+            *s = s.resize(&self.sizes);
+        }
+        let mut new = grade(self.b, &self.t, &self.cur);
+        if self.t.counts && new.score.0 == 0 {
+            let v = View { b: self.b, t: &self.t, l: &self.cur };
+            // the other counts already took their slots
+            let mut left = self.pool.clone();
+            let ok = (0..self.cur.len()).filter(|&i| self.t.secs[i].is_bytes() && self.t.secs[i].name != "defaultValueData").all(|i| match v.rows(i) {
+                0 => true,
+                n => left.iter_mut().find(|p| p.0 == n && p.1 > 0).map(|p| p.1 -= 1).is_some(),
+            });
+            new.checks.push(("every row count is in the header", ok));
+            new.score.0 += !ok as usize;
+        }
+        match &mut self.best {
+            Some(b) if new.score > b.score => {}
+            Some(b) if new.score == b.score => b.ties += 1,
+            b => *b = Some(new),
         }
     }
 }
@@ -391,15 +563,18 @@ pub struct Solved {
     pub checks: usize,
     pub failed: Vec<&'static str>,
     pub ties: usize,
+    /// other versions this could be just as well
+    pub rivals: Vec<&'static str>,
     /// search hit its limit, so a better layout could be out there
     pub cut: bool,
     pub how: &'static str,
 }
 
 impl Solved {
-    fn new(bytes: Vec<u8>, t: &Schema, f: Found, how: &'static str) -> Solved {
+    fn new(bytes: Vec<u8>, f: Found, how: &'static str) -> Solved {
+        let t = &f.t;
         Solved {
-            bytes, version: t.name, how, ties: f.ties, cut: f.cut, checks: f.checks.len(),
+            bytes, version: t.name, how, rivals: vec![], ties: f.ties, cut: f.cut, checks: f.checks.len(),
             sections: t.secs.iter().zip(&f.layout).map(|(s, x)| (s.name, x.0, x.1)).collect(),
             failed: f.checks.iter().filter(|x| !x.1).map(|x| x.0).collect(),
         }
@@ -415,8 +590,7 @@ fn read_header(b: &[u8], t: &Schema) -> Option<Layout> {
         // byte sections count strings or skip the padding, so only real rows have to match
         let ok = match s.stride {
             _ if !t.counts => n % s.stride == 0,
-            0 => n.checked_rem(rows).unwrap_or(n) == 0,
-            1 if s.cols[0].name == "byte" => true,
+            _ if s.is_bytes() => true,
             w => rows.checked_mul(w) == Some(n),
         };
         (ok && o + n <= b.len() && (n == 0 || o >= t.header_len())).then_some((o, n))
@@ -430,85 +604,87 @@ pub fn unsupported(b: &[u8]) -> Option<u32> {
     (u32at(b, 0) == MAGIC && !schema::supported(ver) && ver < 1000 && (0x80..0x1000).contains(&first) && (follows(8) || follows(12))).then_some(ver)
 }
 
-/// b: full file w/ decrypted pieces patched in. header: decrypted header, slots in any order
-pub fn solve(b: &[u8], header: &[u8], pieces: &[(usize, usize)]) -> Result<Solved, String> {
+/// b: full file w/ decrypted pieces patched in. header: decrypted header, slots in any order, or None if all we have
+/// is the file. only: the version, if somebody told us
+pub fn solve(b: &[u8], header: Option<&[u8]>, pieces: &[(usize, usize)], only: Option<u32>) -> Result<Solved, String> {
     if u32at(b, 0) == MAGIC {
         let slot = |i: usize| (u32at(b, 12 + i * 12) as usize, u32at(b, 16 + i * 12) as usize);
-        let fine = schema::for_version(u32at(b, 4), slot).into_iter().filter_map(|t| {
-            let l = read_header(b, &t)?;
-            Some((grade(b, &t, &l), t))
-        });
-        if let Some((f, t)) = fine.min_by_key(|x| x.0.score) {
-            return Ok(Solved::new(b.to_vec(), &t, f, "header was fine once decrypted"));
-        }
-        if u32at(b, 4) >= 38 && schema::supported(u32at(b, 4)) {
-            return Err(format!("v{} with a broken header, can't rebuild those yet", u32at(b, 4)));
+        let fine = schema::for_version(u32at(b, 4), slot).into_iter().filter_map(|t| Some(grade(b, &t, &read_header(b, &t)?)));
+        if let Some(f) = fine.min_by_key(|f| f.score) {
+            return Ok(Solved::new(b.to_vec(), f, "header was fine once decrypted"));
         }
     }
 
-    let mut pool: Vec<(usize, usize)> = vec![];
-    for w in header.chunks_exact(4).map(|c| u32at(c, 0) as usize).filter(|w| *w > 0 && *w < b.len()) {
-        match pool.iter_mut().find(|p| p.0 == w) {
-            Some(p) => p.1 += 1,
-            None => pool.push((w, 1)),
-        }
-    }
-    // big sizes first, else tiny wrong ones eat the whole search
-    pool.sort_by_key(|p| std::cmp::Reverse(p.0));
-
-    let mut best: Option<(Found, Schema)> = None;
-    let mut deepest = (0, "", 0);
-    let mut gave_up = false;
-    let pool = &pool;
     // versions don't affect each other, so one thread each
-    let tried: Vec<_> = std::thread::scope(|scope| {
-        let runs: Vec<_> = schema::fixed().map(|t| {
+    let attempt = |want: &dyn Fn(u32) -> bool| -> Vec<(usize, bool, Option<Found>, Schema)> { std::thread::scope(|scope| {
+        let runs: Vec<_> = schema::all().filter(|t| want(t.ver)).map(|t| {
             scope.spawn(move || {
+                // don't know where it ends? then hope it's still the normal size
+                let header = header.unwrap_or(&b[..t.header_len().min(b.len())]);
+                let mut pool: Vec<(usize, usize)> = vec![];
+                for w in header.chunks_exact(4).map(|c| u32at(c, 0) as usize).filter(|w| *w > 0 && *w < b.len()) {
+                    match pool.iter_mut().find(|p| p.0 == w) {
+                        Some(p) => p.1 += 1,
+                        None => pool.push((w, 1)),
+                    }
+                }
+                // big sizes first, else tiny wrong ones eat the whole search
+                pool.sort_by_key(|p| std::cmp::Reverse(p.0));
+                let sizes = t.unknown_sizes();
                 let mut s = Search {
-                    b, t: &t, pool: pool.clone(), pieces, best: None, cur: vec![], nodes: 0, verified: 0, cut: false, deepest: 0,
-                    alive: HashMap::new(), options: HashMap::new(), needs: HashMap::new(),
+                    b, pool, pieces, best: None, cur: vec![], sizes, nodes: 0, verified: 0, cut: false, deepest: 0, alive: HashMap::new(),
+                    picks: HashMap::new(), shapes: t.secs.iter().map(|s| shapes(s, &sizes)).collect(), needs: HashMap::new(), t,
                 };
                 s.go(0, header.len());
                 // the memo looks further ahead than the search ever gets when nothing fits
                 let deepest = s.deepest.max(s.alive.keys().map(|k| k.0).max().unwrap_or(0));
-                let (cut, best) = (s.cut, s.best);
-                (deepest, cut, best, t)
+                (deepest, s.cut, s.best, s.t)
             })
         }).collect();
         runs.into_iter().map(|r| r.join().unwrap()).collect()
-    });
-    for (deep, cut, found, t) in tried {
-        if deep > deepest.0 {
-            deepest = (deep, t.secs.get(deep).map_or("the end", |x| x.name), t.secs.len());
-        }
-        gave_up |= cut;
-        let Some(f) = found else { continue };
-        match &mut best {
-            Some((b, _)) if f.score.0 > b.score.0 => {}
-            // two versions fit? no way to tell which one's real
-            Some((b, _)) if f.score.0 == b.score.0 => b.ties += 1,
-            b => *b = Some((f, t)),
-        }
+    }) };
+    // the header usually still says its version. if that one fits there's no point trying the rest
+    let says = only.unwrap_or(header.map_or(u32at(b, 4), |h| u32at(h, 4)));
+    let mut tried = attempt(&|v| v == says);
+    if only.is_none() && !tried.iter().any(|x| x.2.as_ref().is_some_and(|f| f.score.0 == 0)) {
+        tried.extend(attempt(&|v| v != says));
     }
-    let Some((mut f, t)) = best else {
+
+    let gave_up = tried.iter().any(|x| x.1);
+    let deepest = tried.iter().max_by_key(|x| x.0).map_or(String::new(), |(deep, _, _, t)| {
+        format!("{} ({deep} of {})", t.secs.get(*deep).map_or("the end", |x| x.name), t.secs.len())
+    });
+    let mut found: Vec<Found> = tried.into_iter().filter_map(|x| x.2).collect();
+    let fewest = found.iter().map(|f| f.score.0).min();
+    found.retain(|f| Some(f.score.0) == fewest);
+    // some versions only differ by the number in the header
+    let rivals: Vec<_> = found.iter().skip(1).map(|f| f.t.name).collect();
+    let Some(mut f) = found.into_iter().next() else {
         if gave_up {
             return Err("decrypted something, but there are too many possible layouts to try them all".into());
         }
-        return Err(format!("couldn't place every section, got as far as {} ({} of {})", deepest.1, deepest.0, deepest.2));
+        return Err(format!("couldn't place every section, got as far as {deepest}"));
     };
     // could be the real one is in the part we never got to
     f.cut = gave_up;
-    let first = f.layout[0].0;
+    let (first, t) = (f.layout[0].0, &f.t);
     if first < t.header_len() {
         return Err("no room to write a normal header".into());
     }
     let mut bytes = b.to_vec();
     bytes[..first].fill(0);
-    bytes[..4].copy_from_slice(&MAGIC.to_le_bytes());
-    bytes[4..8].copy_from_slice(&t.ver.to_le_bytes());
+    let v = View { b, t, l: &f.layout };
+    let mut words = vec![MAGIC, t.ver];
     for (i, x) in f.layout.iter().enumerate() {
-        bytes[8 + i * 8..12 + i * 8].copy_from_slice(&(x.0 as u32).to_le_bytes());
-        bytes[12 + i * 8..16 + i * 8].copy_from_slice(&(x.1 as u32).to_le_bytes());
+        words.extend([x.0 as u32, x.1 as u32]);
+        if t.counts {
+            words.push(v.rows(i) as u32);
+        }
     }
-    Ok(Solved::new(bytes, &t, f, "header rebuilt from scratch"))
+    for (i, w) in words.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let mut s = Solved::new(bytes, f, "header rebuilt from scratch");
+    s.rivals = rivals;
+    Ok(s)
 }
