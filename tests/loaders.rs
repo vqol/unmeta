@@ -1,0 +1,154 @@
+//! end to end: build a real arm64 .so that hides the metadata some way, run unmeta on it, want the exact bytes back.
+//! needs clang, lld and python3. no game files.
+use std::{fs, path::PathBuf, process::Command, sync::OnceLock};
+
+const SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests");
+
+fn sh(cmd: &str, args: &[String]) {
+    let o = Command::new(cmd).args(args).output().unwrap_or_else(|e| panic!("{cmd}: {e}"));
+    assert!(o.status.success(), "{cmd} {args:?}\n{}", String::from_utf8_lossy(&o.stderr));
+}
+
+fn dir(name: &str) -> PathBuf {
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn clean() -> &'static (PathBuf, Vec<u8>) {
+    static C: OnceLock<(PathBuf, Vec<u8>)> = OnceLock::new();
+    C.get_or_init(|| {
+        let p = dir("clean").join("clean.dat");
+        sh("python3", &[format!("{SRC}/fake/clean.py"), p.display().to_string()]);
+        let b = fs::read(&p).unwrap();
+        (p, b)
+    })
+}
+
+/// Err = what it printed when it refused. refusing has to leave no file behind
+fn unmeta(so: &str, meta: &str, out: &str) -> Result<Vec<u8>, String> {
+    let _ = fs::remove_file(out);
+    let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).args([so, meta, out, "-v"]).output().unwrap();
+    let said = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+    if o.status.success() {
+        return Ok(fs::read(out).unwrap());
+    }
+    assert!(!PathBuf::from(out).exists(), "failed but still wrote a file:\n{said}");
+    Err(said)
+}
+
+fn key(i: usize) -> u8 {
+    (i * 7 + 3 + (i >> 8)) as u8
+}
+fn xor(b: &[u8]) -> Vec<u8> {
+    b.iter().enumerate().map(|(i, x)| x ^ key(i)).collect()
+}
+
+fn build(test: &str, src: &str, flags: &[&str], meta: &[u8]) -> Result<Vec<u8>, String> {
+    let d = dir(test);
+    let p = |n: &str| d.join(n).display().to_string();
+    let base = ["--target=aarch64-linux-android24", "-fuse-ld=lld", "-shared", "-nostdlib", "-fPIC", "-ffreestanding", "-fno-builtin", "-funwind-tables", "-w"];
+    let cc = |extra: Vec<String>| sh("clang", &base.iter().map(|x| x.to_string()).chain(extra).collect::<Vec<_>>());
+    cc(vec!["-o".into(), p("libc.so"), format!("{SRC}/loaders/libc.c")]);
+    let mut a: Vec<String> = flags.iter().map(|x| x.to_string()).collect();
+    a.extend(["-Wl,--eh-frame-hdr".into(), format!("-DSIZE={}", meta.len()), "-o".into(), p("game.so"), format!("{SRC}/loaders/{src}.c"), p("libc.so")]);
+    cc(a);
+    fs::write(p("meta.dat"), meta).unwrap();
+    unmeta(&p("game.so"), &p("meta.dat"), &p("out.dat"))
+}
+
+fn exact(got: Result<Vec<u8>, String>, want: &[u8]) {
+    match got {
+        Ok(b) => assert!(b == want, "wrote a file but the bytes are wrong"),
+        Err(said) => panic!("{said}"),
+    }
+}
+
+macro_rules! loader {
+    ($($test:ident: $src:literal $($flag:literal)*;)*) => {$(
+        #[test]
+        fn $test() {
+            for opt in ["-O2", "-Os", "-O0"] {
+                exact(build(concat!(stringify!($test)), $src, &[opt, $($flag),*], &xor(&clean().1)), &clean().1);
+            }
+        }
+    )*};
+}
+loader! {
+    in_place: "in_place";
+    helper_decrypts: "helper";
+    open_and_mmap: "open_mmap";
+    read_in_chunks: "read_chunks";
+    stdio: "stdio";
+    asset_manager: "aasset";
+    new_buffer: "new_buffer";
+    constructor_fixes_name: "constructor";
+    func_takes_the_name: "takes_name";
+    normal_relocs: "pointer";
+    relr_relocs: "pointer" "-Wl,--pack-dyn-relocs=relr";
+    android_packed_relocs: "pointer" "-Wl,--pack-dyn-relocs=android";
+}
+
+#[test]
+fn hardware_aes() {
+    let mut enc = clean().1.clone();
+    for b in enc.chunks_exact_mut(16) {
+        aes_round(b.try_into().unwrap(), 0x42);
+    }
+    for opt in ["-O2", "-O0"] {
+        exact(build("aes", "aes", &[opt, "-march=armv8-a+crypto"], &enc), &clean().1);
+    }
+}
+
+/// opposite of aesd + aesimc: mix columns, sub bytes, shift rows, xor key
+fn aes_round(b: &mut [u8; 16], k: u8) {
+    let mul = |mut a: u8, mut b: u8| {
+        let mut r = 0;
+        while b > 0 {
+            if b & 1 == 1 {
+                r ^= a;
+            }
+            a = (a << 1) ^ if a & 0x80 != 0 { 0x1b } else { 0 };
+            b >>= 1;
+        }
+        r
+    };
+    let sbox = |x: u8| {
+        let i = (0..=255u8).find(|y| mul(x, *y) == 1).unwrap_or(0);
+        i ^ i.rotate_left(1) ^ i.rotate_left(2) ^ i.rotate_left(3) ^ i.rotate_left(4) ^ 0x63
+    };
+    let mut m = [0u8; 16];
+    for i in 0..16 {
+        let at = |r: usize| b[i / 4 * 4 + (i + r) % 4];
+        m[i] = sbox(mul(at(0), 2) ^ mul(at(1), 3) ^ at(2) ^ at(3));
+    }
+    for i in 0..16 {
+        b[i] = m[(i + i % 4 * 4) % 16] ^ k;
+    }
+}
+
+#[test]
+fn shuffled_header() {
+    let d = dir("shuffled");
+    let p = |n: &str| d.join(n).display().to_string();
+    sh("python3", &[format!("{SRC}/fake/make.py"), clean().0.display().to_string(), d.display().to_string()]);
+    let want = fs::read(p("want.dat")).unwrap();
+    for so in ["libO2.so", "libOs.so", "libO0.so"] {
+        exact(unmeta(&p(so), &p("global-metadata.dat"), &p("out.dat")), &want);
+    }
+}
+
+#[test]
+fn already_clean() {
+    exact(build("already_clean", "in_place", &["-O2"], &clean().1), &clean().1);
+}
+
+/// one bad section has to mean no file, not a slightly wrong file
+#[test]
+fn damaged_file_saves_nothing() {
+    let mut b = clean().1.clone();
+    let methods = u32::from_le_bytes(b[48..52].try_into().unwrap()) as usize;
+    b[methods + 36 * 100 + 27] ^= 0x40; // a method token
+    assert!(build("damaged", "in_place", &["-O2"], &xor(&b)).is_err());
+}
