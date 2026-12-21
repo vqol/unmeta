@@ -16,6 +16,7 @@ cargo test --release       # needs clang + lld + python3, a few seconds
 | `src/elf.rs` | load the .so, apply relocs (normal, RELR, android packed), list funcs + constructors |
 | `src/find.rs` | rank funcs that decrypt in a loop, and whoever calls them |
 | `src/emu.rs` | scout every guess to see who asks for the metadata file, then run that one for real |
+| `src/schema.rs` | what every metadata version looks like: sections, order, columns, index sizes |
 | `src/layout.rs` | work out where each section is when the header lies, cross-check, write a clean header |
 | `src/main.rs` | glue: tries runs cheapest first, stitches decrypted pieces together, decides if it's good enough |
 
@@ -24,7 +25,12 @@ good to know:
   with memory watching. watching is ~4x slower so it goes last
 - a `Piece` is decrypted bytes + where they go in the file. `soft` = its edges mean nothing. `guess` = matched by
   watching memory, never let it overwrite something more certain
-- `layout.rs` only knows v29 (never tested on a real file) and v31
+- to add a version: add it to `KNOWN` + `build` in `schema.rs`, and to `tests/fake/clean.py`. the two spell the rows
+  out separately on purpose, so a typo in one gets caught. don't generate one from the other
+- 24.x are different layouts that all say 24 in the file, we try each one
+- v38+ headers have row counts, and index sizes depend on them. v104-107 field defaults can end with a marker row
+- `tests/samples.sh` grabs real files (v24.4, v31, v106, v108) from cpp2il. trust those over any spec
+- other projects are fine to read for layouts, never copy their code (il2cppinspectorredux is agpl)
 
 ## rules
 
@@ -55,9 +61,8 @@ good to know:
 
 ## next up
 
-phase 1 (catch more loaders) is done. then:
-2. more metadata versions: one table per version. v29, v24-27, v35/38/39, v104+. 38/39 have index sizes that vary,
-   get real sample files before trusting any writeup
+phase 1 (catch more loaders) and 2 (more versions) are done. left over from 2: shuffled headers on v38+, v110, and
+real files for the versions the readme calls "made-up only". then:
 3. link metadata to code: find the registration structs, export script.json / il2cpp.h / dump.cs
 4. deobfuscate code: run the game's string decryptors, recover names (with a confidence), undo flattening
 5. decomp: feed ghidra/ida the cleaned-up output. don't write a decompiler
