@@ -29,8 +29,7 @@ cargo build --release          # needs cmake, first build ~1 min
 - **kord** (when the bells ring, unity 2022.3 il2cpp v31, xorshift+sbox section encryption) → byte-exact.
   also caught a 653-entry overcount in a hand-written decryptor for the same game
 - a **synthetic protection** built to share nothing with kord, across 3 compiler settings → byte-exact
-
-- **19 end to end tests** on made-up loaders → byte-exact. files read with open/read/mmap/stdio/AAsset, packed
+- **16 more made-up loaders** → byte-exact. files read with open/read/mmap/stdio/AAsset, packed
   relocs, names hidden by constructors, hardware aes, rc4, decrypting into new buffers, and more
 
 ## test it yourself
