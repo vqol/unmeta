@@ -91,6 +91,10 @@ fn main() {
                     last = format!("decrypted something but {} of {} checks failed: {}", s.failed.len(), s.checks, s.failed.join(", "));
                     continue;
                 }
+                if s.cut {
+                    last = "decrypted fine, but there are too many possible layouts to check them all so I won't guess".into();
+                    continue;
+                }
                 if s.ties > 0 {
                     // guessing here hands back a file that looks fine but lies
                     last = format!("decrypted fine, but {} layouts fit equally well so I won't guess", s.ties + 1);

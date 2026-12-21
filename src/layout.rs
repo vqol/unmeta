@@ -95,16 +95,47 @@ fn calls_match(ranges: &[u8], types: usize) -> bool {
     (u32at(ranges, n - 8) as usize + u32at(ranges, n - 4) as usize) * 4 == types
 }
 
+/// sections a type owns a range of: name, start offset, count offset in the type row
+const OWNED: [(&str, usize, usize); 8] = [
+    ("fields", 32, 68), ("methods", 36, 64), ("events", 40, 70), ("properties", 44, 66), ("nestedTypes", 48, 72),
+    ("interfaces", 52, 76), ("vtableMethods", 56, 74), ("interfaceOffsets", 60, 78),
+];
+
+/// every type's range has to end inside the section it points at
+fn owned_ok(types: &[u8], start: usize, count: usize, max: usize) -> bool {
+    types.chunks_exact(88).all(|r| {
+        let c = u32at(r, count) & 0xffff;
+        c == 0 || u32at(r, start).checked_add(c).is_some_and(|e| e as usize <= max)
+    })
+}
+
 type Layout = Vec<(usize, usize)>;
+type Checks = Vec<(&'static str, bool)>;
+
+/// failed checks first, then empty sections. fewer empty = more of the header explained
+type Score = (usize, usize);
+
+fn empties(l: &Layout) -> usize {
+    l.iter().filter(|x| x.1 == 0).count()
+}
+
+const MAX_NODES: usize = 3_000_000;
+/// full checks are slow on big files
+const MAX_VERIFIED: usize = 2_000;
 
 struct Search<'a> {
     b: &'a [u8],
     t: Vec<Sec>,
     pool: Vec<(usize, usize)>, // size, how many header slots hold it
     pieces: Vec<(usize, usize)>,
-    out: Vec<Layout>,
+    best: Option<(Score, Checks, Layout)>,
+    /// other layouts that score the same as best
+    ties: usize,
     cur: Layout,
     nodes: usize,
+    verified: usize,
+    /// gave up before trying everything, so best might not be the real best
+    cut: bool,
     deepest: usize,
 }
 
@@ -116,6 +147,19 @@ impl Search<'_> {
         let mut words = (at..end).step_by(4).map(|o| u32at(self.b, o) as usize);
         match name {
             "stringLiteralData" => literals_match(sec("stringLiteral"), end - at),
+            "defaultValueData" => ["parameterDefaultValues", "fieldDefaultValues"]
+                .iter()
+                .all(|n| sec(n).chunks_exact(12).all(|r| u32at(r, 8) == u32::MAX || (u32at(r, 8) as usize) < end - at)),
+            "genericContainers" => self.b[at..end].chunks_exact(16).all(|r| {
+                u32at(r, 12).checked_add(u32at(r, 4)).is_some_and(|e| e as usize <= size("genericParameters") / 16)
+            }),
+            "typeDefinitions" => {
+                let types = &self.b[at..end];
+                OWNED.iter().all(|&(n, start, count)| {
+                    let stride = self.t.iter().find(|x| x.name == n).map_or(1, |x| x.stride);
+                    owned_ok(types, start, count, size(n) / stride)
+                }) && types.chunks_exact(88).all(|r| u32at(r, 24) == u32::MAX || (u32at(r, 24) as usize) < size("genericContainers") / 16)
+            }
             "referencedAssemblies" => (end - at) / 4 == refs_wanted(sec("assemblies")) && words.all(|w| w < size("assemblies") / 64),
             "exportedTypeDefinitions" => (end - at) / 4 == exports_wanted(sec("images")) && words.all(|w| w < size("typeDefinitions") / 88 || w == u32::MAX as usize),
             "attributeDataRange" => ranges_match(&self.b[at..end], sec("images"), size("attributeData")),
@@ -134,12 +178,28 @@ impl Search<'_> {
             self.cur.pop();
             return;
         }
-        if self.nodes > 3_000_000 || self.out.len() >= 64 {
+        // already have a clean layout with fewer empty sections, this branch can't beat it
+        let still_empty = self.t[i..].iter().filter(|x| x.name.starts_with("windowsRuntime")).count();
+        if self.best.as_ref().is_some_and(|b| b.0 .0 == 0 && empties(&self.cur) + still_empty > b.0 .1) {
+            return;
+        }
+        if self.nodes > MAX_NODES || self.verified >= MAX_VERIFIED {
+            self.cut = true;
             return;
         }
         if i == self.t.len() {
             // trailing junk is fine, some protectors pad the file
-            self.out.push(self.cur.clone());
+            self.verified += 1;
+            let v = verify(self.b, &self.t, &self.cur);
+            let score = (v.iter().filter(|x| !x.1).count(), empties(&self.cur));
+            match self.best.as_ref().map(|b| score.cmp(&b.0)) {
+                Some(std::cmp::Ordering::Greater) => {}
+                Some(std::cmp::Ordering::Equal) => self.ties += 1,
+                _ => {
+                    self.best = Some((score, v, self.cur.clone()));
+                    self.ties = 0;
+                }
+            }
             return;
         }
         let (name, stride) = (self.t[i].name, self.t[i].stride);
@@ -165,6 +225,7 @@ impl Search<'_> {
         // optional sections can be empty, core ones never are
         if !matches!(name, "string" | "methods" | "parameters" | "fields" | "typeDefinitions" | "images" | "assemblies" | "attributeData" | "attributeDataRange")
             && !(name == "stringLiteralData" && !self.fits(name, at, at))
+            && !(name == "defaultValueData" && !self.fits(name, at, at))
             && !(name == "referencedAssemblies" && !self.fits(name, at, at))
             && !(name == "unresolvedCallRanges" && !self.fits(name, at, at))
             && !(name == "exportedTypeDefinitions" && !self.fits(name, at, at))
@@ -177,7 +238,7 @@ impl Search<'_> {
 }
 
 /// cross-checks between sections. used to rank layouts and reject garbage
-fn verify(b: &[u8], t: &[Sec], l: &Layout) -> Vec<(&'static str, bool)> {
+fn verify(b: &[u8], t: &[Sec], l: &Layout) -> Checks {
     let s = |n: &str| {
         let i = t.iter().position(|x| x.name == n).unwrap();
         (&b[l[i].0..l[i].0 + l[i].1], t[i].stride)
@@ -192,9 +253,7 @@ fn verify(b: &[u8], t: &[Sec], l: &Layout) -> Vec<(&'static str, bool)> {
         col(n, start).iter().zip(col(n, count)).all(|(a, c)| c == 0 || a.checked_add(c).is_some_and(|e| e <= max))
     };
     let pstart = if t[5].stride == 36 { 16 } else { 12 };
-    let u16c = |o: usize| -> Vec<u32> { let (x, st) = s("typeDefinitions"); x.chunks_exact(st).map(|r| u32at(r, o) & 0xffff).collect() };
-    let zip16 = |start: usize, cnt: usize, max: u32| col("typeDefinitions", start).iter().zip(u16c(cnt)).all(|(a, c)| c == 0 || a.checked_add(c).is_some_and(|e| e <= max));
-    let mut v: Vec<(&'static str, bool)> = t.iter().zip(l).filter(|(_, x)| x.1 > 0).map(|(q, x)| (q.name, check(q.name, &b[x.0..x.0 + x.1], q.stride, true))).collect();
+    let mut v: Checks = t.iter().zip(l).filter(|(_, x)| x.1 > 0).map(|(q, x)| (q.name, check(q.name, &b[x.0..x.0 + x.1], q.stride, true))).collect();
     v.extend([
         ("type names point at real strings", name_ok(col("typeDefinitions", 0))),
         ("method names point at real strings", name_ok(col("methods", 0))),
@@ -205,14 +264,15 @@ fn verify(b: &[u8], t: &[Sec], l: &Layout) -> Vec<(&'static str, bool)> {
         ("one image per assembly", cnt("images") == na),
         ("methods belong to real types", idx(col("methods", 4), nt)),
         ("methods use real parameters", idx(col("methods", pstart), np + 1)),
-        ("types own real fields", zip16(32, 68, nf)),
-        ("types own real methods", zip16(36, 64, nm)),
-        ("types own real events", zip16(40, 70, cnt("events"))),
-        ("types own real properties", zip16(44, 66, cnt("properties"))),
-        ("types own real nested types", zip16(48, 72, cnt("nestedTypes"))),
-        ("types own real interfaces", zip16(52, 76, cnt("interfaces"))),
-        ("types own real vtable slots", zip16(56, 74, cnt("vtableMethods"))),
-        ("types own real interface offsets", zip16(60, 78, cnt("interfaceOffsets"))),
+        ("types own real fields", owned_ok(s("typeDefinitions").0, 32, 68, nf as usize)),
+        ("types own real methods", owned_ok(s("typeDefinitions").0, 36, 64, nm as usize)),
+        ("types own real events", owned_ok(s("typeDefinitions").0, 40, 70, cnt("events") as usize)),
+        ("types own real properties", owned_ok(s("typeDefinitions").0, 44, 66, cnt("properties") as usize)),
+        ("types own real nested types", owned_ok(s("typeDefinitions").0, 48, 72, cnt("nestedTypes") as usize)),
+        ("types own real interfaces", owned_ok(s("typeDefinitions").0, 52, 76, cnt("interfaces") as usize)),
+        ("types own real vtable slots", owned_ok(s("typeDefinitions").0, 56, 74, cnt("vtableMethods") as usize)),
+        ("types own real interface offsets", owned_ok(s("typeDefinitions").0, 60, 78, cnt("interfaceOffsets") as usize)),
+        ("types use real generic containers", idx(col("typeDefinitions", 24), cnt("genericContainers"))),
         ("generic containers use real parameters", spans("genericContainers", 12, 4, cnt("genericParameters"))),
         ("field defaults use real fields", idx(col("fieldDefaultValues", 0), nf)),
         ("field defaults point inside the data", idx(col("fieldDefaultValues", 8), s("defaultValueData").0.len() as u32)),
@@ -242,6 +302,8 @@ pub struct Solved {
     pub checks: usize,
     pub failed: Vec<&'static str>,
     pub ties: usize,
+    /// search hit its limit, so a better layout could be out there
+    pub cut: bool,
     pub how: &'static str,
 }
 
@@ -256,8 +318,11 @@ pub fn solve(b: &[u8], header: &[u8], pieces: &[(usize, usize)]) -> Result<Solve
     let mut deepest = (0, "");
     for ver in [31u32, 29] {
         let t = table(ver);
-        let (found, how) = match normal_header(b, t.len()) {
-            Some(l) if u32at(b, 4) == ver => (vec![l], "header was fine once decrypted"),
+        let (top, ties, cut, how) = match normal_header(b, t.len()) {
+            Some(l) if u32at(b, 4) == ver => {
+                let v = verify(b, &t, &l);
+                (((v.iter().filter(|x| !x.1).count(), empties(&l)), v, l), 0, false, "header was fine once decrypted")
+            }
             Some(_) => continue,
             None => {
                 let mut pool: Vec<(usize, usize)> = vec![];
@@ -269,20 +334,15 @@ pub fn solve(b: &[u8], header: &[u8], pieces: &[(usize, usize)]) -> Result<Solve
                 }
                 // big sizes first, else tiny wrong ones eat the whole search
                 pool.sort_by_key(|p| std::cmp::Reverse(p.0));
-                let mut s = Search { b, t: table(ver), pool, pieces: pieces.to_vec(), out: vec![], cur: vec![], nodes: 0, deepest: 0 };
+                let mut s = Search { b, t: table(ver), pool, pieces: pieces.to_vec(), best: None, ties: 0, cur: vec![], nodes: 0, verified: 0, cut: false, deepest: 0 };
                 s.go(0, header.len());
                 if s.deepest > deepest.0 {
                     deepest = (s.deepest, t.get(s.deepest).map_or("the end", |x| x.name));
                 }
-                (s.out, "header rebuilt from scratch")
+                let Some(top) = s.best else { continue };
+                (top, s.ties, s.cut, "header rebuilt from scratch")
             }
         };
-        let mut scored: Vec<_> = found.into_iter().map(|l| { let v = verify(b, &t, &l); (v.iter().filter(|x| !x.1).count(), v, l) }).collect();
-        // tie on failures? fewer empty sections = more of the header explained
-        let empty = |l: &Layout| l.iter().filter(|x| x.1 == 0).count();
-        scored.sort_by_key(|x| (x.0, empty(&x.2)));
-        let Some(top) = scored.first() else { continue };
-        let ties = scored.iter().filter(|x| x.0 == top.0 && empty(&x.2) == empty(&top.2)).count() - 1;
         let mut bytes = b.to_vec();
         let hdr_end = 8 + t.len() * 8;
         if how != "header was fine once decrypted" {
@@ -299,12 +359,12 @@ pub fn solve(b: &[u8], header: &[u8], pieces: &[(usize, usize)]) -> Result<Solve
             }
         }
         let r = Solved {
-            bytes, version: ver, how, ties, checks: top.1.len(),
+            bytes, version: ver, how, ties, cut, checks: top.1.len(),
             sections: t.iter().zip(&top.2).map(|(q, x)| (q.name, x.0, x.1)).collect(),
             failed: top.1.iter().filter(|x| !x.1).map(|x| x.0).collect(),
         };
-        if best.as_ref().is_none_or(|x| top.0 < x.0) {
-            best = Some((top.0, r));
+        if best.as_ref().is_none_or(|x| top.0 .0 < x.0) {
+            best = Some((top.0 .0, r));
         }
     }
     best.map(|x| x.1).ok_or_else(|| format!("couldn't place every section, got as far as {} ({} of 31)", deepest.1, deepest.0))
