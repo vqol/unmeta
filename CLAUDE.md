@@ -28,7 +28,8 @@ good to know:
 - to add a version: add it to `KNOWN` + `build` in `schema.rs`, and to `tests/fake/clean.py`. the two spell the rows
   out separately on purpose, so a typo in one gets caught. don't generate one from the other
 - 24.x are different layouts that all say 24 in the file, we try each one
-- v38+ headers have row counts, and index sizes depend on them. v104-107 field defaults can end with a marker row
+- v38+ headers have row counts, and index sizes depend on them. with a shuffled header the search works those out as it
+  goes (`Sizes`, `decided_by`). v106 and v107 are the same layout, only the header or `-m` can tell them apart. v104-107 field defaults can end with a marker row
 - `tests/samples.sh` grabs real files (v24.4, v31, v106, v108) from cpp2il. trust those over any spec
 - other projects are fine to read for layouts, never copy their code (il2cppinspectorredux is agpl)
 
@@ -61,7 +62,7 @@ good to know:
 
 ## next up
 
-phase 1 (catch more loaders) and 2 (more versions) are done. left over from 2: shuffled headers on v38+, v110, and
+phase 1 (catch more loaders) and 2 (more versions) are done. left over from 2: v110, and
 real files for the versions the readme calls "made-up only". then:
 3. link metadata to code: find the registration structs, export script.json / il2cpp.h / dump.cs
 4. deobfuscate code: run the game's string decryptors, recover names (with a confidence), undo flattening
