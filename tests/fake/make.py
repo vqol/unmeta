@@ -2,12 +2,12 @@
 import random,struct,subprocess,sys,os
 clean=open(sys.argv[1],'rb').read(); out=sys.argv[2]; os.makedirs(out,exist_ok=True); here=os.path.dirname(os.path.abspath(__file__))
 R=random.Random(7); first=struct.unpack_from('<I',clean,8)[0]
-S=[struct.unpack_from('<II',clean,8+8*i) for i in range(31)]; end=max(o+z for o,z in S)
-HDR=0x1c0; pad=HDR-first; body=bytearray(HDR)+bytearray(clean[first:end])+bytes(R.randrange(256) for _ in range(777*4))
+S=[struct.unpack_from('<II',clean,8+8*i) for i in range((first-8)//8)]; end=max(o+z for o,z in S)
+HDR=max(0x1c0,first); pad=HDR-first; body=bytearray(HDR)+bytearray(clean[first:end])+bytes(R.randrange(256) for _ in range(777*4))
 words=HDR//4; order=list(range(2,words)); R.shuffle(order); h=[R.randrange(1<<32) for _ in range(words)]; pos={}
 for i,(o,z) in enumerate(S):
     a,b=order[2*i],order[2*i+1]; h[a]=(o+pad)^0x5A5A; h[b]=z; pos[i]=(a*4,b*4)
-for w in order[62:72]: h[w]=R.choice(S)[1]+4*R.randrange(1,30)   # decoy sizes in unused slots
+for w in order[2*len(S):2*len(S)+10]: h[w]=R.choice(S)[1]+4*R.randrange(1,30)   # decoy sizes in unused slots
 enc=[i for i in (0,1,2,5,10,11,19,20,24)]
 rl=lambda v,r:((v<<r)|(v>>(8-r)))&255
 def crypt(off,n):
@@ -27,6 +27,6 @@ subprocess.check_call(cc+['-o',out+'/libc.so',out+'/libc_stub.c'])
 for lvl in ('-O2','-Os','-O0'):
     subprocess.check_call(cc+[lvl,'-Wl,--eh-frame-hdr',*D,'-o',f'{out}/lib{lvl[1:]}.so',here+'/loader.c',out+'/libc.so'])
 # the answer key
-want=bytearray(HDR)+clean[first:end]+body[HDR+end-first:]; struct.pack_into('<II',want,0,0xFAB11BAF,31)
+want=bytearray(HDR)+clean[first:end]+body[HDR+end-first:]; struct.pack_into('<II',want,0,0xFAB11BAF,struct.unpack_from('<I',clean,4)[0])
 for i,(o,z) in enumerate(S): struct.pack_into('<II',want,8+8*i,o+pad,z)
 open(out+'/want.dat','wb').write(want)

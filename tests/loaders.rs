@@ -16,6 +16,15 @@ fn dir(name: &str) -> PathBuf {
     d
 }
 
+const VERSIONS: [&str; 15] = ["24.0", "24.1", "24.2", "24.4", "27", "29", "31", "35", "38", "39", "104", "105", "106", "107", "108"];
+
+fn made_up(d: &std::path::Path, version: &str) -> (String, Vec<u8>) {
+    let p = d.join(format!("clean{version}.dat")).display().to_string();
+    sh("python3", &[format!("{SRC}/fake/clean.py"), p.clone(), version.into()]);
+    let b = fs::read(&p).unwrap();
+    (p, b)
+}
+
 fn clean() -> &'static (PathBuf, Vec<u8>) {
     static C: OnceLock<(PathBuf, Vec<u8>)> = OnceLock::new();
     C.get_or_init(|| {
@@ -151,15 +160,65 @@ fn aes_round(b: &mut [u8; 16], k: u8) {
     }
 }
 
-#[test]
-fn shuffled_header() {
-    let d = dir("shuffled");
+/// hides `clean` behind fake/loader.c: shuffled header, faked offsets, decoy sizes
+fn shuffle(name: &str, clean: &str, libs: &[&str]) {
+    let d = dir(name);
     let p = |n: &str| d.join(n).display().to_string();
-    sh("python3", &[format!("{SRC}/fake/make.py"), clean().0.display().to_string(), d.display().to_string()]);
+    sh("python3", &[format!("{SRC}/fake/make.py"), clean.into(), d.display().to_string()]);
     let want = fs::read(p("want.dat")).unwrap();
-    for so in ["libO2.so", "libOs.so", "libO0.so"] {
+    for so in libs {
         exact(unmeta(&p(so), &p("global-metadata.dat"), &p("out.dat")), &want);
     }
+}
+
+#[test]
+fn shuffled_header() {
+    shuffle("shuffled", &clean().0.display().to_string(), &["libO2.so", "libOs.so", "libO0.so"]);
+}
+
+#[test]
+fn every_version() {
+    let d = dir("versions");
+    for v in VERSIONS {
+        let (_, b) = made_up(&d, v);
+        exact(build(&format!("version{v}"), "in_place", &["-O2"], &xor(&b)), &b);
+    }
+}
+
+#[test]
+fn every_version_shuffled() {
+    let d = dir("versions_shuffled");
+    for v in &VERSIONS[..8] {
+        shuffle(&format!("shuffled{v}"), &made_up(&d, v).0, &["libO2.so"]);
+    }
+}
+
+#[test]
+fn says_when_version_is_unknown() {
+    let mut b = clean().1.clone();
+    b[4] = 110;
+    let said = build("unknown", "in_place", &["-O2"], &b).unwrap_err();
+    assert!(said.contains("v110"), "{said}");
+}
+
+/// real unity builds, not in this repo. ci grabs them, or point UNMETA_SAMPLES at a folder of clean .dat files
+#[test]
+fn real_files() {
+    let Ok(from) = std::env::var("UNMETA_SAMPLES") else { return eprintln!("UNMETA_SAMPLES isn't set, skipping") };
+    let mut files: Vec<_> = fs::read_dir(from).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "dat")).collect();
+    files.sort();
+    assert!(!files.is_empty(), "no .dat files in there");
+    std::thread::scope(|s| {
+        for (i, f) in files.iter().enumerate() {
+            s.spawn(move || {
+                let b = fs::read(f).unwrap();
+                exact(build(&format!("real{i}"), "in_place", &["-O2"], &xor(&b)), &b);
+                if b[4] < 38 {
+                    shuffle(&format!("real_shuffled{i}"), &f.display().to_string(), &["libO2.so"]);
+                }
+            });
+        }
+    });
 }
 
 #[test]
