@@ -10,8 +10,11 @@ its own metadata in an emulator and copies the result out.
 
 ```
 cargo build --release          # needs cmake, first build ~1 min
-./target/release/unmeta libil2cpp.so global-metadata.dat out.dat [-v]
+./target/release/unmeta libil2cpp.so global-metadata.dat out.dat [-v] [-m version]
 ```
+
+`-v` shows what it's doing. `-m` is only for when it asks: v106 and v107 are the same besides the number, so if the
+header doesn't say which, you have to.
 
 ## how
 
@@ -36,10 +39,8 @@ cargo build --release          # needs cmake, first build ~1 min
 
 | metadata | unity | normal header | shuffled header |
 |---|---|---|---|
-| v24.4, v31 | 2019.4, 2022.3 | ✅ real files | ✅ real files |
-| v106, v108 | 6000.5, 6000.6 | ✅ real files | ❌ |
-| v24.0, v24.1, v24.2, v27, v29, v35 | | made-up files only | made-up files only |
-| v38, v39, v104, v105, v107 | | made-up files only | ❌ |
+| v24.4, v31, v106, v108 | 2019.4, 2022.3, 6000.5, 6000.6 | ✅ real files | ✅ real files |
+| v24.0, v24.1, v24.2, v27, v29, v35, v38, v39, v104, v105, v107 | | made-up files only | made-up files only |
 
 real files = clean metadata from [cpp2il](https://github.com/SamboyCoding/Cpp2IL)'s empty unity projects, hidden by our
 own loaders. "made-up only" should work, but nobody's tried it on a real one yet.
@@ -62,8 +63,6 @@ no game files needed, it makes its own clean metadata, hides it a bunch of ways,
   an encrypted 16-block pack) and unwrap it at runtime before il2cpp sees it. unmeta detects this and tells
   you to grab the runtime-unpacked metadata (frida dump, or the app's data dir) instead of fighting the apk
 - v23 and older, v110 and newer
-- shuffled headers on v38+. index sizes there depend on the header, so rebuilding it is a different problem.
-  those only work if the header's normal once it's decrypted
 - 32-bit games
 - loaders that decrypt on demand, or live in a separate .so
 - keys from the device, app signature, or a server
