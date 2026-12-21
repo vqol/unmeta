@@ -2,6 +2,7 @@ mod elf;
 mod emu;
 mod find;
 mod layout;
+mod schema;
 
 use std::{env, fs, process::exit, time::Instant};
 
@@ -31,6 +32,13 @@ fn main() {
         }
     }
 
+    if let Some(v) = layout::unsupported(&meta) {
+        die(format!("metadata isn't encrypted, but it's v{v} and unmeta doesn't know that version yet"));
+    }
+
+    if let (true, Ok(s)) = (verbose, layout::solve(&meta, &[], &[])) {
+        println!("not usable as is, v{} fails: {}", s.version, s.failed.join(", "));
+    }
     let container = {
         let m = &meta[..meta.len().min(4)];
         // printable ascii tag that isn't the il2cpp magic = some wrapper (e.g. GMW1)
@@ -41,7 +49,13 @@ fn main() {
     let e = elf::Elf::load(&so).unwrap_or_else(|e| die(e));
     let c = find::candidates(&e, 400);
     println!("{} functions, {} could be the loader", e.funcs.len(), c.len());
-    let mut last = "nothing asked for the metadata file".to_string();
+    // the attempt that got furthest is the one worth telling about
+    let mut last = (0, "nothing asked for the metadata file".to_string());
+    let mut note = |rank: usize, m: String| {
+        if rank > last.0 {
+            last = (rank, m);
+        }
+    };
     let mut emu = emu::Emu::new(&e, &meta).unwrap_or_else(|x| die(x));
     let how = |shortcut, watch| emu::How { shortcut, watch };
     // cheapest first, most games are done after the first one
@@ -118,25 +132,31 @@ fn main() {
                 let how = if done.is_empty() { "decrypted in place".into() } else { format!("{} pieces decrypted", done.len()) };
                 println!("v{}, {}, {how}", s.version, s.how);
                 if !s.failed.is_empty() {
-                    last = format!("decrypted something but {} of {} checks failed: {}", s.failed.len(), s.checks, s.failed.join(", "));
+                    note(2, format!("decrypted something but {} of {} checks failed: {}", s.failed.len(), s.checks, s.failed.join(", ")));
                     continue;
                 }
                 if s.cut {
-                    last = "decrypted fine, but there are too many possible layouts to check them all so I won't guess".into();
+                    note(3, "decrypted fine, but there are too many possible layouts to check them all so I won't guess".into());
                     continue;
                 }
                 if s.ties > 0 {
                     // guessing here hands back a file that looks fine but lies
-                    last = format!("decrypted fine, but {} layouts fit equally well so I won't guess", s.ties + 1);
+                    note(3, format!("decrypted fine, but {} layouts fit equally well so I won't guess", s.ties + 1));
                     continue;
                 }
                 fs::write(a[2], &s.bytes).unwrap_or_else(|e| die(e));
                 println!("ok, {} checks passed in {:.2}s -> {}", s.checks, t0.elapsed().as_secs_f32(), a[2]);
                 return;
             }
-            Err(x) => last = x,
+            Err(x) => {
+                if verbose {
+                    println!("  {x}");
+                }
+                note(1, x)
+            }
         }
     }
+    let last = last.1;
     if (packed || container.is_some()) && elf::u32at(&meta, 0) != layout::MAGIC {
         let tag = container.map_or(String::new(), |c| format!(" (magic \"{c}\")"));
         die(format!(
