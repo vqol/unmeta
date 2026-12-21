@@ -42,7 +42,7 @@ fn main() {
     let c = find::candidates(&e, 400);
     println!("{} functions, {} could be the loader", e.funcs.len(), c.len());
     let mut last = "nothing asked for the metadata file".to_string();
-    for (rank, (f, _)) in c.iter().enumerate() {
+    for (rank, f) in c.iter().enumerate() {
         let r = match emu::run(&e, &meta, *f) {
             Ok(Some(r)) => r,
             Ok(None) => continue,
