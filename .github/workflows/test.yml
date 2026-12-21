@@ -15,4 +15,5 @@ jobs:
             target
           key: ${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
       - run: sudo apt-get update && sudo apt-get install -y clang lld cmake
-      - run: cargo test --release
+      - run: tests/samples.sh "$RUNNER_TEMP/samples"
+      - run: UNMETA_SAMPLES="$RUNNER_TEMP/samples" cargo test --release
