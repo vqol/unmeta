@@ -24,8 +24,14 @@ pub struct Elf {
     pub funcs: Vec<(u64, u64)>,
     /// import names, index = stub slot
     pub imports: Vec<String>,
+    /// constructors, run before anything else on a phone
+    pub init: Vec<u64>,
 }
 
+/// where, type + symbol, addend
+type Reloc = (u64, u64, u64);
+
+const RELATIVE: u64 = 1027;
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_EH_FRAME: u32 = 0x6474_e550;
@@ -78,33 +84,53 @@ impl Elf {
         let (strtab, symtab) = (g(5), g(6));
         let mut imports: Vec<String> = vec![];
         let mut slot: HashMap<String, u64> = HashMap::new();
+        let mut relocs: Vec<Reloc> = vec![];
         for (tab, size) in [(g(7), g(8)), (g(23), g(2))] {
-            for r in (tab..tab + size).step_by(24) {
-                let (at, info, add) = (u64at(&image, r) as usize, u64at(&image, r + 8), u64at(&image, r + 16));
-                let val = match info & 0xffff_ffff {
-                    1027 => LOAD_BASE.wrapping_add(add), // relative
-                    257 | 1025 | 1026 => {
-                        let s = symtab + (info >> 32) as usize * 24;
-                        let value = u64at(&image, s + 8);
-                        if u16at(&image, s + 6) != 0 {
-                            LOAD_BASE.wrapping_add(value).wrapping_add(add)
-                        } else {
-                            let n = strtab + u32at(&image, s) as usize;
-                            let name = cstr(&image, n);
-                            let k = *slot.entry(name.clone()).or_insert_with(|| {
-                                imports.push(name);
-                                imports.len() as u64 - 1
-                            });
-                            IMPORT_BASE + k * 16
-                        }
-                    }
-                    _ => continue,
-                };
-                if let Some(d) = image.get_mut(at..at + 8) {
-                    d.copy_from_slice(&val.to_le_bytes());
-                }
+            for r in (tab..tab.saturating_add(size).min(image.len())).step_by(24) {
+                relocs.push((u64at(&image, r), u64at(&image, r + 8), u64at(&image, r + 16)));
             }
         }
+        // same thing but packed smaller, newer ndks do this
+        let part = |at: usize, size: usize| image.get(at..at.saturating_add(size)).unwrap_or(&[]);
+        for (at, size) in [(36, 35), (0x6fff_e000, 0x6fff_e001)] {
+            for at in relr(part(g(at), g(size))) {
+                relocs.push((at, RELATIVE, u64at(&image, at as usize)));
+            }
+        }
+        relocs.extend(android_packed(part(g(0x6000_0011), g(0x6000_0012)))?);
+        for (at, info, add) in relocs {
+            let at = at as usize;
+            let val = match info & 0xffff_ffff {
+                RELATIVE => LOAD_BASE.wrapping_add(add), // relative
+                257 | 1025 | 1026 => {
+                    let s = symtab + (info >> 32) as usize * 24;
+                    let value = u64at(&image, s + 8);
+                    if u16at(&image, s + 6) != 0 {
+                        LOAD_BASE.wrapping_add(value).wrapping_add(add)
+                    } else {
+                        let n = strtab + u32at(&image, s) as usize;
+                        let name = cstr(&image, n);
+                        let k = *slot.entry(name.clone()).or_insert_with(|| {
+                            imports.push(name);
+                            imports.len() as u64 - 1
+                        });
+                        IMPORT_BASE + k * 16
+                    }
+                }
+                _ => continue,
+            };
+            if let Some(d) = image.get_mut(at..at.saturating_add(8)) {
+                d.copy_from_slice(&val.to_le_bytes());
+            }
+        }
+
+        // already relocated, so these are real addresses
+        let (at, size) = (g(25), g(27));
+        let mut init: Vec<u64> = (at..at.saturating_add(size).min(image.len())).step_by(8).map(|o| u64at(&image, o)).collect();
+        if g(12) != 0 {
+            init.insert(0, LOAD_BASE + g(12) as u64);
+        }
+        init.retain(|a| exec.iter().any(|x| (x.0..x.1).contains(&a.wrapping_sub(LOAD_BASE))));
 
         let mut starts: Vec<u64> = vec![];
         if let Some(e) = ph.iter().find(|p| p.0 == PT_EH_FRAME) {
@@ -133,8 +159,73 @@ impl Elf {
         starts.dedup();
         let end = exec.iter().map(|x| x.1).max().unwrap_or(0);
         let funcs = (0..starts.len()).map(|i| (starts[i], *starts.get(i + 1).unwrap_or(&end))).collect();
-        Ok(Elf { image, funcs, imports })
+        Ok(Elf { image, funcs, imports, init })
     }
+}
+
+/// even word = an address, odd word = bitmap of the 63 slots after it
+fn relr(b: &[u8]) -> Vec<u64> {
+    let (mut out, mut at) = (vec![], 0u64);
+    for w in b.chunks_exact(8).map(|c| u64at(c, 0)) {
+        if w & 1 == 0 {
+            out.push(w);
+            at = w.wrapping_add(8);
+        } else {
+            out.extend((0..63).filter(|i| w >> (i + 1) & 1 == 1).map(|i| at.wrapping_add(i * 8)));
+            at = at.wrapping_add(63 * 8);
+        }
+    }
+    out
+}
+
+/// android's "APS2" format: groups of relocs as sleb128 deltas
+fn android_packed(b: &[u8]) -> Result<Vec<Reloc>, String> {
+    let Some(b) = b.strip_prefix(b"APS2") else { return Ok(vec![]) };
+    let mut p = 0;
+    let mut next = || -> Result<u64, String> {
+        let (mut v, mut shift) = (0u64, 0);
+        loop {
+            let c = *b.get(p).filter(|_| shift < 64).ok_or("packed relocs are cut off")?;
+            p += 1;
+            v |= ((c & 0x7f) as u64) << shift;
+            shift += 7;
+            if c & 0x80 == 0 {
+                return Ok(if c & 0x40 != 0 && shift < 64 { v | !0 << shift } else { v });
+            }
+        }
+    };
+    let (total, mut at) = (next()?, next()?);
+    if total > 1 << 27 {
+        return Err("packed reloc count makes no sense".into());
+    }
+    let (mut info, mut add, mut out) = (0, 0u64, vec![]);
+    while (out.len() as u64) < total {
+        let (n, flags) = (next()?, next()?);
+        if n == 0 || n > total - out.len() as u64 {
+            return Err("packed reloc group makes no sense".into());
+        }
+        let (same_info, same_delta, same_add, has_add) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0, flags & 8 != 0);
+        let delta = if same_delta { next()? } else { 0 };
+        if same_info {
+            info = next()?;
+        }
+        if !has_add {
+            add = 0;
+        } else if same_add {
+            add = add.wrapping_add(next()?);
+        }
+        for _ in 0..n {
+            at = at.wrapping_add(if same_delta { delta } else { next()? });
+            if !same_info {
+                info = next()?;
+            }
+            if has_add && !same_add {
+                add = add.wrapping_add(next()?);
+            }
+            out.push((at, info, add));
+        }
+    }
+    Ok(out)
 }
 
 pub fn cstr(b: &[u8], o: usize) -> String {
