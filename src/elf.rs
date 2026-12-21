@@ -1,0 +1,146 @@
+//! tiny elf64/arm64 reader: maps the lib, fixes relocs, lists funcs
+use std::collections::HashMap;
+
+pub fn u32at(b: &[u8], o: usize) -> u32 {
+    b.get(o..o + 4).map_or(0, |s| u32::from_le_bytes(s.try_into().unwrap()))
+}
+pub fn u64at(b: &[u8], o: usize) -> u64 {
+    b.get(o..o + 8).map_or(0, |s| u64::from_le_bytes(s.try_into().unwrap()))
+}
+fn u16at(b: &[u8], o: usize) -> u16 {
+    b.get(o..o + 2).map_or(0, |s| u16::from_le_bytes(s.try_into().unwrap()))
+}
+
+/// fake import stubs sit here, 16 bytes each
+pub const IMPORT_BASE: u64 = 0x7000_0000_0000;
+
+/// map base. not 0 so null derefs still fault like on a phone
+pub const LOAD_BASE: u64 = 0x5000_0000_0000;
+
+pub struct Elf {
+    /// flat image, index = vaddr
+    pub image: Vec<u8>,
+    /// (start, end) per func, sorted
+    pub funcs: Vec<(u64, u64)>,
+    /// import names, index = stub slot
+    pub imports: Vec<String>,
+}
+
+const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const PT_EH_FRAME: u32 = 0x6474_e550;
+
+impl Elf {
+    pub fn load(b: &[u8]) -> Result<Elf, String> {
+        if b.get(..6) != Some(b"\x7fELF\x02\x01") {
+            return Err("not a little endian 64 bit ELF".into());
+        }
+        if u16at(b, 18) != 183 {
+            return Err("not arm64, use the lib/arm64-v8a one".into());
+        }
+        let (phoff, phsz, phn) = (u64at(b, 32) as usize, u16at(b, 54) as usize, u16at(b, 56) as usize);
+        let ph: Vec<_> = (0..phn)
+            .map(|i| {
+                let p = phoff + i * phsz;
+                (u32at(b, p), u32at(b, p + 4), u64at(b, p + 8), u64at(b, p + 16), u64at(b, p + 32), u64at(b, p + 40))
+            })
+            .collect();
+        let top = ph.iter().filter(|p| p.0 == PT_LOAD).map(|p| p.3.saturating_add(p.5)).max().ok_or("no segments")?;
+        if top > 1 << 30 {
+            return Err("library claims to be over 1GB".into());
+        }
+        let mut image = vec![0u8; ((top + 0xfff) & !0xfff) as usize];
+        let mut exec = vec![];
+        for &(t, flags, off, va, fsz, msz) in &ph {
+            if t != PT_LOAD {
+                continue;
+            }
+            let src = b.get(off as usize..(off + fsz) as usize).ok_or("segment runs past the file")?;
+            image.get_mut(va as usize..(va + fsz) as usize).ok_or("bad segment")?.copy_from_slice(src);
+            if flags & 1 != 0 {
+                exec.push((va, va + msz));
+            }
+        }
+
+        let mut dy: HashMap<u64, u64> = HashMap::new();
+        if let Some(d) = ph.iter().find(|p| p.0 == PT_DYNAMIC) {
+            let mut o = d.3 as usize;
+            loop {
+                let (tag, val) = (u64at(&image, o), u64at(&image, o + 8));
+                if tag == 0 {
+                    break;
+                }
+                dy.insert(tag, val);
+                o += 16;
+            }
+        }
+        let g = |t: u64| dy.get(&t).copied().unwrap_or(0) as usize;
+        let (strtab, symtab) = (g(5), g(6));
+        let mut imports: Vec<String> = vec![];
+        let mut slot: HashMap<String, u64> = HashMap::new();
+        for (tab, size) in [(g(7), g(8)), (g(23), g(2))] {
+            for r in (tab..tab + size).step_by(24) {
+                let (at, info, add) = (u64at(&image, r) as usize, u64at(&image, r + 8), u64at(&image, r + 16));
+                let val = match info & 0xffff_ffff {
+                    1027 => LOAD_BASE.wrapping_add(add), // relative
+                    257 | 1025 | 1026 => {
+                        let s = symtab + (info >> 32) as usize * 24;
+                        let value = u64at(&image, s + 8);
+                        if u16at(&image, s + 6) != 0 {
+                            LOAD_BASE.wrapping_add(value).wrapping_add(add)
+                        } else {
+                            let n = strtab + u32at(&image, s) as usize;
+                            let name = cstr(&image, n);
+                            let k = *slot.entry(name.clone()).or_insert_with(|| {
+                                imports.push(name);
+                                imports.len() as u64 - 1
+                            });
+                            IMPORT_BASE + k * 16
+                        }
+                    }
+                    _ => continue,
+                };
+                if let Some(d) = image.get_mut(at..at + 8) {
+                    d.copy_from_slice(&val.to_le_bytes());
+                }
+            }
+        }
+
+        let mut starts: Vec<u64> = vec![];
+        if let Some(e) = ph.iter().find(|p| p.0 == PT_EH_FRAME) {
+            let h = e.3 as usize;
+            // v1 + udata4 count + datarel|sdata4 table, what lld/gold/bfd emit
+            if image.get(h) == Some(&1) && image.get(h + 2..h + 4) == Some(&[0x03, 0x3b]) {
+                for i in 0..u32at(&image, h + 8) as usize {
+                    let rel = u32at(&image, h + 12 + i * 8) as i32 as i64;
+                    starts.push((e.3 as i64 + rel) as u64);
+                }
+            }
+        }
+        // no unwind info? treat every bl target as a func start
+        if starts.is_empty() {
+            for &(s, e) in &exec {
+                for pc in (s..e.saturating_sub(3)).step_by(4) {
+                    if let Some(t) = bl_target(u32at(&image, pc as usize), pc) {
+                        if t >= s && t < e {
+                            starts.push(t);
+                        }
+                    }
+                }
+            }
+        }
+        starts.sort_unstable();
+        starts.dedup();
+        let end = exec.iter().map(|x| x.1).max().unwrap_or(0);
+        let funcs = (0..starts.len()).map(|i| (starts[i], *starts.get(i + 1).unwrap_or(&end))).collect();
+        Ok(Elf { image, funcs, imports })
+    }
+}
+
+pub fn cstr(b: &[u8], o: usize) -> String {
+    b.get(o..).unwrap_or(&[]).iter().take(512).take_while(|c| **c != 0).map(|c| *c as char).collect()
+}
+
+pub fn bl_target(i: u32, pc: u64) -> Option<u64> {
+    (i >> 26 == 0x25).then(|| (pc as i64 + (((i << 6) as i32 >> 6) as i64) * 4) as u64)
+}

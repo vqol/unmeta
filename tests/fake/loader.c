@@ -1,0 +1,17 @@
+// fake protection that shares nothing w/ kord: in-place decrypt, stateful add+rotate+xor keystream,
+// xor'd filename, shuffled header slots. real arm64 .so.
+typedef unsigned char u8; typedef unsigned int u32; typedef unsigned long u64;
+void *malloc(u64); void *memcpy(void*,const void*,u64); int open(const char*,int,...);
+extern u8 *g_meta, *g_hdr; u8 *g_meta, *g_hdr;
+__attribute__((noinline)) u8 *load_file(const char *n){ int f=open(n,0); return (u8*)(long)f; }
+__attribute__((noinline)) void noise(u8*p,int n){ for(int i=0;i<n;i++) p[i]^=p[i+1]; load_file("other.bin"); }
+static u8 rot(u8 v,int r){ return (u8)(v>>r|v<<(8-r)); }
+__attribute__((noinline)) int init_meta(int *a){
+  static const u8 enc[]={ENC_NAME}; char n[32]; for(u32 i=0;i<sizeof enc;i++) ((volatile char*)n)[i]=enc[i]^(0x91+i*7);
+  u8 *m=load_file(n); g_meta=m; if(!m) return 0;
+  u8 *h=malloc(HDR); memcpy(h,m,HDR); u32 s=0xC0FFEE11;
+  for(int i=0;i<HDR;i++){ s=s*1664525+1013904223; h[i]=rot(h[i],3)^(u8)(s>>24); } g_hdr=h;
+  static const u32 slots[][2]={SLOTS};
+  for(u32 k=0;k<sizeof slots/8;k++){ u32 off=*(u32*)(h+slots[k][0])^0x5A5A, len=*(u32*)(h+slots[k][1]); u32 st=len^0xDEADBEEF;
+    for(u32 i=0;i<len;i++){ st^=st<<13; st^=st>>17; st^=st<<5; m[off+i]=rot((u8)(m[off+i]-(u8)i),5)^(u8)st; } }
+  *a=*(int*)(h+4); return 1; }
