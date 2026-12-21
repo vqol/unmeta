@@ -43,40 +43,57 @@ fn main() {
     println!("{} functions, {} could be the loader", e.funcs.len(), c.len());
     let mut last = "nothing asked for the metadata file".to_string();
     let mut emu = emu::Emu::new(&e, &meta).unwrap_or_else(|x| die(x));
-    let mut asked = false;
-    for (rank, f, shortcut) in c.iter().enumerate().flat_map(|(i, f)| [(i, f, true), (i, f, false)]) {
-        // 2nd try only makes sense if it wanted the file at all
-        if !shortcut && !asked {
+    let how = |shortcut, watch| emu::How { shortcut, watch };
+    // cheapest first, most games are done after the first one
+    let tries = [how(true, false), how(false, false), how(true, true), how(false, true)];
+    let mut last_asker = None;
+    for (rank, f, how) in c.iter().enumerate().flat_map(|(i, f)| tries.map(|h| (i, *f, h))) {
+        if how.shortcut && !how.watch {
+            last_asker = emu.asks(f).unwrap_or_else(|x| die(x)).then_some(f);
+        }
+        if last_asker != Some(f) {
             continue;
         }
-        let r = emu.run(*f, shortcut).unwrap_or_else(|x| die(x));
-        asked = r.is_some();
-        let Some(r) = r else { continue };
-        println!("loader at {f:#x} (guess #{}), it opened \"{}\"", rank + 1, r.asked);
+        let Some(r) = emu.run(f, how).unwrap_or_else(|x| die(x)) else { continue };
+        if verbose || how.shortcut && !how.watch {
+            println!("loader at {f:#x} (guess #{}), it opened \"{}\"", rank + 1, r.asked);
+        }
+        if verbose {
+            println!("  file handed over {}{}", if how.shortcut { "early" } else { "through the file api" }, if how.watch { ", watching memory" } else { "" });
+        }
         // real loader mallocs ~filesize; way more means it read lengths out of still-wrapped bytes
         if r.max_alloc > 4 * meta.len() as u64 {
             packed = true;
         }
         let mut body = r.in_place;
-        let mut header: Option<(bool, Vec<u8>)> = None;
+        let mut header: Option<((bool, bool, usize), Vec<u8>)> = None;
         let mut done = vec![];
-        for p in r.pieces {
+        // guesses first so real copies land on top of them
+        let (mut guesses, copies): (Vec<_>, Vec<_>) = r.pieces.into_iter().partition(|p| p.guess);
+        guesses.sort_by_key(|p| std::cmp::Reverse(p.bytes.len()));
+        for p in guesses.into_iter().chain(copies) {
             let (o, n) = (p.at, p.bytes.len());
             let changed = meta[o..].iter().zip(&p.bytes).filter(|(x, y)| x != y).count();
             if verbose {
-                println!("  piece {o:#x} len {n:#x}, {changed} bytes changed");
+                println!("  piece {o:#x} len {n:#x}, {changed} bytes changed{}", if p.guess { " (guess)" } else { "" });
             }
             if o == 0 && n <= meta.len() / 2 {
-                // a decrypted header beats a raw one
-                if changed > 0 || !header.as_ref().is_some_and(|h| h.0) {
-                    header = Some((changed > 0, p.bytes));
+                // decrypted beats raw, a real copy beats a guess, longer beats shorter
+                let rank = (changed > 0, !p.guess, n);
+                if header.as_ref().is_none_or(|h| rank >= h.0) {
+                    header = Some((rank, p.bytes));
                 }
+                continue;
+            }
+            // the game already decrypted this in place, don't let a guess mess it up
+            if p.guess && body[o..o + n] != meta[o..o + n] {
                 continue;
             }
             if changed > 0 {
                 body[o..o + n].copy_from_slice(&p.bytes);
             }
-            if !p.soft && o > 0 {
+            // over half the file = the whole body, not one section
+            if !p.soft && o > 0 && n <= meta.len() / 2 {
                 done.push((o, n, changed > 0));
             }
         }

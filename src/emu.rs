@@ -35,6 +35,18 @@ struct Copy {
     old: Option<Vec<u8>>,
 }
 
+/// a run of bytes the game wrote right after reading the file, so probably decrypted output
+struct Stream {
+    dst: u64,
+    off: u64,
+    len: u64,
+}
+
+/// how many we follow at once. an sbox on the heap makes lots of tiny fake ones
+const STREAMS: usize = 16;
+/// shorter than this is noise
+const MIN_STREAM: u64 = 64;
+
 struct State {
     imports: Vec<String>,
     funcs: HashSet<u64>,
@@ -42,9 +54,15 @@ struct State {
     heap: u64,
     asked: Option<String>,
     copies: Vec<Copy>,
+    streams: Vec<Stream>,
+    /// lowest file offset read since the last write
+    read_at: Option<u64>,
+    wrote: bool,
     /// read position per open file, index = fd - FILES
     files: Vec<u64>,
     sizes: HashMap<u64, u64>,
+    /// just checking who asks for the file, stop as soon as someone does
+    scouting: bool,
     /// answer the first func that gets passed the name, not just the file api
     shortcut: bool,
     blocks: u64,
@@ -64,8 +82,45 @@ impl State {
         if (META..META + len).contains(&at) {
             return Some((at - META, META + len - at));
         }
-        let c = self.copies.iter().rev().find(|c| c.old.is_none() && (c.dst..c.dst + c.len).contains(&at))?;
+        if let Some(c) = self.copies.iter().rev().find(|c| c.old.is_none() && (c.dst..c.dst + c.len).contains(&at)) {
+            return Some((c.off + at - c.dst, c.dst + c.len - at));
+        }
+        let c = self.streams.iter().find(|c| c.len >= MIN_STREAM && (c.dst..c.dst + c.len).contains(&at))?;
         Some((c.off + at - c.dst, c.dst + c.len - at))
+    }
+
+    fn saw_read(&mut self, at: u64) {
+        if let Some((off, _)) = self.origin(at) {
+            self.read_at = Some(if self.wrote { off } else { self.read_at.map_or(off, |x| x.min(off)) });
+            self.wrote = false;
+        }
+    }
+
+    /// loops that decrypt into a new buffer never call memcpy, so match writes to the read before them
+    fn saw_write(&mut self, at: u64, n: u64) {
+        let Some(off) = self.read_at else { return };
+        self.wrote = true;
+        if let Some(i) = self.streams.iter().position(|s| at.wrapping_sub(s.dst) <= s.len) {
+            let s = &mut self.streams[i];
+            s.len = s.len.max(at + n - s.dst);
+            // the busiest one goes first so the next lookup is instant
+            if i > 0 {
+                self.streams.swap(i, i - 1);
+            }
+            return;
+        }
+        // in place, already covered
+        if self.origin(at).is_some() {
+            return;
+        }
+        if self.streams.len() == STREAMS {
+            let (i, small) = self.streams.iter().enumerate().min_by_key(|x| x.1.len).map(|(i, s)| (i, s.len)).unwrap();
+            if small >= MIN_STREAM {
+                return;
+            }
+            self.streams.swap_remove(i);
+        }
+        self.streams.push(Stream { dst: at, off, len: n });
     }
 
     fn open(&mut self, name: &[u8]) -> Option<u64> {
@@ -106,6 +161,8 @@ pub struct Piece {
     pub bytes: Vec<u8>,
     /// just how the game happened to read the file, says nothing about where sections start or end
     pub soft: bool,
+    /// matched by watching reads and writes, can be some other table that just looked right
+    pub guess: bool,
 }
 
 pub struct Run {
@@ -294,6 +351,10 @@ fn import(uc: &mut Unicorn<State>, addr: u64) {
         }
         _ => file_import(uc, &name, [a, b, c, d]).unwrap_or(0),
     };
+    if uc.get_data().scouting && uc.get_data().asked.is_some() {
+        let _ = uc.emu_stop();
+        return;
+    }
     ret(uc, v);
 }
 
@@ -384,9 +445,20 @@ fn write_stat(uc: &mut Unicorn<State>, at: u64, len: u64) -> u64 {
     0
 }
 
-/// one emulator for every guess. setting it up is slow on big games, so it rewinds instead
+/// what to do differently on a run
+#[derive(Clone, Copy)]
+pub struct How {
+    /// hand the file to the first func that gets passed its name. skips the game's own file wrapper,
+    /// but if that func decrypts too it never gets to
+    pub shortcut: bool,
+    /// follow every read and write to catch output that never goes through memcpy. ~4x slower
+    pub watch: bool,
+}
+
+/// one scout emulator tries every guess (setting one up is slow on big games, so it rewinds), and whoever asks
+/// for the file gets a proper run in a new one
 pub struct Emu<'a> {
-    uc: Unicorn<'a, State>,
+    scout: Unicorn<'a, State>,
     e: &'a Elf,
     meta: &'a [u8],
     regs: Context,
@@ -399,47 +471,64 @@ fn er(x: unicorn_engine::uc_error) -> String {
     format!("emulator: {x:?}")
 }
 
+/// everything mapped, args set, ready to jump somewhere
+fn machine<'a>(e: &Elf, meta: &[u8]) -> Result<Unicorn<'a, State>, String> {
+    let st = State {
+        imports: e.imports.clone(),
+        funcs: e.funcs.iter().map(|f| f.0 + LOAD_BASE).collect(),
+        meta: meta.into(),
+        heap: HEAP,
+        asked: None,
+        copies: vec![],
+        files: vec![],
+        streams: vec![],
+        read_at: None,
+        wrote: false,
+        sizes: HashMap::new(),
+        scouting: false,
+        shortcut: true,
+        blocks: 0,
+        max_alloc: 0,
+        note: String::new(),
+        booting: false,
+        dirty: HashSet::new(),
+        last_dirty: 0,
+    };
+    let mut uc = Unicorn::new_with_data(Arch::ARM64, Mode::LITTLE_ENDIAN, st).map_err(er)?;
+    uc.mem_map(LOAD_BASE, e.image.len() as u64, Prot::ALL).map_err(er)?;
+    uc.mem_write(LOAD_BASE, &e.image).map_err(er)?;
+    let imp = page(e.imports.len() as u64 * 16 + 16);
+    for (a, n) in [(STACK, STACK_SZ), (TLS, 0x1000), (ARGS, 0x10000), (META, page(meta.len() as u64) + 0x1000), (HEAP, MAX_HEAP), (IMPORT_BASE, imp), (DONE, 0x1000)] {
+        uc.mem_map(a, n, Prot::ALL).map_err(er)?;
+    }
+    uc.mem_write(META, meta).map_err(er)?;
+    let ret_op = 0xd65f_03c0u32.to_le_bytes();
+    uc.mem_write(IMPORT_BASE, &ret_op.repeat(imp as usize / 4)).map_err(er)?;
+    uc.mem_write(DONE, &ret_op).map_err(er)?;
+    hooks(&mut uc)?;
+
+    uc.reg_write(R::SP, STACK + STACK_SZ - 0x10000).map_err(er)?;
+    uc.reg_write(R::TPIDR_EL0, TLS + 0x100).map_err(er)?;
+    uc.reg_write(R::CPACR_EL1, 3 << 20).map_err(er)?; // enable neon
+    uc.reg_write(R::LR, DONE).map_err(er)?;
+    for (i, r) in [R::X0, R::X1, R::X2, R::X3].into_iter().enumerate() {
+        uc.reg_write(r, ARGS + 0x1000 * i as u64).map_err(er)?;
+    }
+    Ok(uc)
+}
+
 impl<'a> Emu<'a> {
     pub fn new(e: &'a Elf, meta: &'a [u8]) -> Result<Emu<'a>, String> {
-        let st = State {
-            imports: e.imports.clone(),
-            funcs: e.funcs.iter().map(|f| f.0 + LOAD_BASE).collect(),
-            meta: meta.into(),
-            heap: HEAP,
-            asked: None,
-            copies: vec![],
-            files: vec![],
-            sizes: HashMap::new(),
-            shortcut: true,
-            blocks: 0,
-            max_alloc: 0,
-            note: String::new(),
-            booting: true,
-            dirty: HashSet::new(),
-            last_dirty: 0,
-        };
-        let mut uc = Unicorn::new_with_data(Arch::ARM64, Mode::LITTLE_ENDIAN, st).map_err(er)?;
-        uc.mem_map(LOAD_BASE, e.image.len() as u64, Prot::ALL).map_err(er)?;
-        uc.mem_write(LOAD_BASE, &e.image).map_err(er)?;
-        let imp = page(e.imports.len() as u64 * 16 + 16);
-        for (a, n) in [(STACK, STACK_SZ), (TLS, 0x1000), (ARGS, 0x10000), (META, page(meta.len() as u64) + 0x1000), (HEAP, MAX_HEAP), (IMPORT_BASE, imp), (DONE, 0x1000)] {
-            uc.mem_map(a, n, Prot::ALL).map_err(er)?;
-        }
-        uc.mem_write(META, meta).map_err(er)?;
-        let ret_op = 0xd65f_03c0u32.to_le_bytes();
-        uc.mem_write(IMPORT_BASE, &ret_op.repeat(imp as usize / 4)).map_err(er)?;
-        uc.mem_write(DONE, &ret_op).map_err(er)?;
-        hooks(&mut uc)?;
-
-        uc.reg_write(R::SP, STACK + STACK_SZ - 0x10000).map_err(er)?;
-        uc.reg_write(R::TPIDR_EL0, TLS + 0x100).map_err(er)?;
-        uc.reg_write(R::CPACR_EL1, 3 << 20).map_err(er)?; // enable neon
-        uc.reg_write(R::LR, DONE).map_err(er)?;
-        for (i, r) in [R::X0, R::X1, R::X2, R::X3].into_iter().enumerate() {
-            uc.reg_write(r, ARGS + 0x1000 * i as u64).map_err(er)?;
-        }
-        let regs = uc.context_init().map_err(er)?;
-        let mut m = Emu { uc, e, meta, regs, saved: HashMap::new(), heap: HEAP };
+        let mut scout = machine(e, meta)?;
+        scout.get_data_mut().booting = true;
+        scout
+            .add_mem_hook(HookType::MEM_WRITE, 1, 0, |uc, _, at, n, _| {
+                uc.get_data_mut().touch(at, n as u64);
+                true
+            })
+            .map_err(er)?;
+        let regs = scout.context_init().map_err(er)?;
+        let mut m = Emu { scout, e, meta, regs, saved: HashMap::new(), heap: HEAP };
         m.boot()?;
         Ok(m)
     }
@@ -448,26 +537,27 @@ impl<'a> Emu<'a> {
     fn boot(&mut self) -> Result<(), String> {
         let t0 = Instant::now();
         for &f in &self.e.init {
-            let _ = self.uc.emu_start(f, DONE, 5_000_000, 0);
-            self.uc.context_restore(&self.regs).map_err(er)?;
-            if self.uc.get_data().blocks > INIT_BLOCKS || t0.elapsed().as_secs() > 20 {
+            let _ = self.scout.emu_start(f, DONE, 5_000_000, 0);
+            self.scout.context_restore(&self.regs).map_err(er)?;
+            if self.scout.get_data().blocks > INIT_BLOCKS || t0.elapsed().as_secs() > 20 {
                 break;
             }
         }
-        let pages: Vec<u64> = self.uc.get_data().dirty.iter().copied().filter(|p| !(STACK..STACK + STACK_SZ).contains(&(p << 12))).collect();
+        let pages: Vec<u64> = self.scout.get_data().dirty.iter().copied().filter(|p| !(STACK..STACK + STACK_SZ).contains(&(p << 12))).collect();
         for p in pages {
             // wild writes to unmapped memory end up in here too, skip those
-            if let Ok(b) = self.uc.mem_read_as_vec(p << 12, 4096) {
+            if let Ok(b) = self.scout.mem_read_as_vec(p << 12, 4096) {
                 self.saved.insert(p, b);
             }
         }
-        self.heap = self.uc.get_data().heap;
-        self.uc.get_data_mut().booting = false;
+        self.heap = self.scout.get_data().heap;
+        self.scout.get_data_mut().booting = false;
+        self.scout.get_data_mut().scouting = true;
         self.rewind()
     }
 
     fn rewind(&mut self) -> Result<(), String> {
-        let dirty = std::mem::take(&mut self.uc.get_data_mut().dirty);
+        let dirty = std::mem::take(&mut self.scout.get_data_mut().dirty);
         for p in dirty {
             let at = p << 12;
             let mut b = vec![0u8; 4096];
@@ -481,10 +571,10 @@ impl<'a> Emu<'a> {
                     }
                 }
             }
-            let _ = self.uc.mem_write(at, &b); // only fails for unmapped, nothing to undo there
+            let _ = self.scout.mem_write(at, &b); // only fails for unmapped, nothing to undo there
         }
-        self.uc.context_restore(&self.regs).map_err(er)?;
-        let s = self.uc.get_data_mut();
+        self.scout.context_restore(&self.regs).map_err(er)?;
+        let s = self.scout.get_data_mut();
         s.heap = self.heap;
         s.asked = None;
         s.copies.clear();
@@ -498,14 +588,27 @@ impl<'a> Emu<'a> {
         Ok(())
     }
 
-    /// shortcut: hand the file to the first func that gets passed its name. skips the game's own file wrapper,
-    /// but if that func decrypts too it never gets to
-    pub fn run(&mut self, entry: u64, shortcut: bool) -> Result<Option<Run>, String> {
+    /// does this func ever ask for the metadata file?
+    pub fn asks(&mut self, entry: u64) -> Result<bool, String> {
         self.rewind()?;
-        self.uc.get_data_mut().shortcut = shortcut;
-        let uc = &mut self.uc;
+        let _ = self.scout.emu_start(LOAD_BASE + entry, DONE, 10_000_000, 0);
+        Ok(self.scout.get_data().asked.is_some())
+    }
+
+    pub fn run(&self, entry: u64, how: How) -> Result<Option<Run>, String> {
+        let mut uc = machine(self.e, self.meta)?;
+        for (p, b) in &self.saved {
+            uc.mem_write(p << 12, b).map_err(er)?;
+        }
+        let s = uc.get_data_mut();
+        s.heap = self.heap;
+        s.sizes = self.scout.get_data().sizes.iter().filter(|x| *x.0 < self.heap).map(|(a, n)| (*a, *n)).collect();
+        s.shortcut = how.shortcut;
+        if how.watch {
+            watch(&mut uc)?;
+        }
         // null deref after the decrypt is fine, rest of il2cpp isn't set up
-        let end = uc.emu_start(LOAD_BASE + entry, DONE, 60_000_000, 0);
+        let end = uc.emu_start(LOAD_BASE + entry, DONE, if how.watch { 240_000_000 } else { 60_000_000 }, 0);
         let raw_pc = uc.reg_read(R::PC).unwrap_or(0);
         let pc = if raw_pc >= LOAD_BASE && raw_pc < LOAD_BASE + self.e.image.len() as u64 { raw_pc - LOAD_BASE } else { raw_pc };
         let s = uc.get_data();
@@ -521,8 +624,12 @@ impl<'a> Emu<'a> {
             .iter()
             .filter_map(|c| {
                 let bytes = c.old.clone().or_else(|| uc.mem_read_as_vec(c.dst, c.len as usize).ok())?;
-                Some(Piece { at: c.off as usize, bytes, soft: c.soft })
+                Some(Piece { at: c.off as usize, bytes, soft: c.soft, guess: false })
             })
+            .chain(s.streams.iter().filter(|x| x.len >= MIN_STREAM && x.off < self.meta.len() as u64).filter_map(|x| {
+                let n = x.len.min(self.meta.len() as u64 - x.off);
+                Some(Piece { at: x.off as usize, bytes: uc.mem_read_as_vec(x.dst, n as usize).ok()?, soft: false, guess: true })
+            }))
             .collect();
         let in_place = uc.mem_read_as_vec(META, self.meta.len()).map_err(er)?;
         let max_alloc = s.max_alloc;
@@ -548,6 +655,10 @@ fn hooks(uc: &mut Unicorn<State>) -> Result<(), String> {
                 let n = read_cstr(uc, p);
                 if p > 0x1000 && looks_like_metadata_name(&n) {
                     uc.get_data_mut().asked = Some(String::from_utf8_lossy(&n).into());
+                    if uc.get_data().scouting {
+                        let _ = uc.emu_stop();
+                        return;
+                    }
                     // some loaders pass the size back through a later arg
                     return ret(uc, META);
                 }
@@ -560,8 +671,24 @@ fn hooks(uc: &mut Unicorn<State>) -> Result<(), String> {
         let _ = uc.emu_stop();
     })
     .map_err(er)?;
+    Ok(())
+}
+
+fn watch(uc: &mut Unicorn<State>) -> Result<(), String> {
     uc.add_mem_hook(HookType::MEM_WRITE, 1, 0, |uc, _, at, n, _| {
-        uc.get_data_mut().touch(at, n as u64);
+        let s = uc.get_data_mut();
+        // spilled registers aren't output
+        if s.read_at.is_some() && !(STACK..STACK + STACK_SZ).contains(&at) {
+            s.saw_write(at, n as u64);
+        }
+        true
+    })
+    .map_err(er)?;
+    uc.add_mem_hook(HookType::MEM_READ, META, HEAP + MAX_HEAP, |uc, _, at, _, _| {
+        let s = uc.get_data_mut();
+        if s.asked.is_some() {
+            s.saw_read(at);
+        }
         true
     })
     .map_err(er)?;

@@ -83,6 +83,7 @@ loader! {
     stdio: "stdio";
     asset_manager: "aasset";
     new_buffer: "new_buffer";
+    new_buffer_per_part: "new_buffer_twice";
     constructor_fixes_name: "constructor";
     func_takes_the_name: "takes_name";
     survives_wild_writes: "wild_write";
@@ -99,6 +100,27 @@ fn hardware_aes() {
     }
     for opt in ["-O2", "-O0"] {
         exact(build("aes", "aes", &[opt, "-march=armv8-a+crypto"], &enc), &clean().1);
+    }
+}
+
+#[test]
+fn new_buffer_rc4() {
+    let mut s: Vec<u8> = (0..=255).collect();
+    let mut j = 0;
+    for i in 0..256 {
+        j = (j + s[i] as usize + b"key"[i % 3] as usize) & 255;
+        s.swap(i, j);
+    }
+    let (mut x, mut j) = (0, 0);
+    let mut enc = clean().1.clone();
+    for b in &mut enc {
+        x = (x + 1) & 255;
+        j = (j + s[x] as usize) & 255;
+        s.swap(x, j);
+        *b ^= s[(s[x] as usize + s[j] as usize) & 255];
+    }
+    for opt in ["-O2", "-Os", "-O0"] {
+        exact(build("rc4", "new_buffer_rc4", &[opt], &enc), &clean().1);
     }
 }
 
