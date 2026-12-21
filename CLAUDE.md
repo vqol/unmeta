@@ -51,6 +51,7 @@ good to know:
 - one thing per commit, never bulk commit everything at the end
 - name them `{related thing}: {what's added}`, like `elf: RELR + android packed relocs`
 - tests pass before you push
+- push straight to main. if something needs its own branch, name it after the work, like `metadata-v39`. never `claude/...`
 
 ## next up
 
