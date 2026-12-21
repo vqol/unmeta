@@ -12,11 +12,19 @@ fn die(m: impl std::fmt::Display) -> ! {
 }
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args: Vec<String> = env::args().skip(1).collect();
     let verbose = args.iter().any(|a| a == "-v");
+    let mut only = None;
+    if let Some(i) = args.iter().position(|a| a == "-m") {
+        only = args.get(i + 1).and_then(|v| v.parse().ok()).filter(|v| schema::supported(*v));
+        if only.is_none() {
+            die("-m needs a metadata version unmeta knows, like -m 107");
+        }
+        args.drain(i..i + 2);
+    }
     let a: Vec<&String> = args.iter().filter(|a| *a != "-v").collect();
     if a.len() != 3 {
-        eprintln!("usage: unmeta <libil2cpp.so> <global-metadata.dat> <out.dat> [-v]");
+        eprintln!("usage: unmeta <libil2cpp.so> <global-metadata.dat> <out.dat> [-v] [-m version]");
         exit(2)
     }
     let read = |p: &str| fs::read(p).unwrap_or_else(|e| die(format!("{p}: {e}")));
@@ -122,7 +130,7 @@ fn main() {
         if let Some(h) = header.as_ref().filter(|h| elf::u32at(h, 0) == layout::MAGIC) {
             body[..h.len()].copy_from_slice(h);
         }
-        match layout::solve(&body, header.as_deref(), &done, None) {
+        match layout::solve(&body, header.as_deref(), &done, only) {
             Ok(s) => {
                 if verbose {
                     for (n, o, z) in &s.sections {
@@ -141,7 +149,7 @@ fn main() {
                 }
                 if !s.rivals.is_empty() {
                     // running it again won't change that
-                    die(format!("decrypted fine, but it could be v{} or v{} and the header doesn't say", s.version, s.rivals.join(" or v")))
+                    die(format!("decrypted fine, but it could be v{} or v{} and the header doesn't say. if you know which, add -m <version>", s.version, s.rivals.join(" or v")))
                 }
                 if s.ties > 0 {
                     // guessing here hands back a file that looks fine but lies

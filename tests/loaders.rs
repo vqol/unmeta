@@ -37,8 +37,12 @@ fn clean() -> &'static (PathBuf, Vec<u8>) {
 
 /// Err = what it printed when it refused. refusing has to leave no file behind
 fn unmeta(so: &str, meta: &str, out: &str) -> Result<Vec<u8>, String> {
+    unmeta_with(so, meta, out, &[])
+}
+
+fn unmeta_with(so: &str, meta: &str, out: &str, more: &[&str]) -> Result<Vec<u8>, String> {
     let _ = fs::remove_file(out);
-    let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).args([so, meta, out, "-v"]).output().unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).args([so, meta, out, "-v"]).args(more).output().unwrap();
     let said = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
     if o.status.success() {
         return Ok(fs::read(out).unwrap());
@@ -191,6 +195,19 @@ fn every_version_shuffled() {
     for v in VERSIONS {
         shuffle(&format!("shuffled{v}"), &made_up(&d, v).0, &["libO2.so"]);
     }
+}
+
+/// v106 and v107 only differ by the number in the header, so without it there's no right answer
+#[test]
+fn asks_which_version() {
+    let d = dir("which_version");
+    let p = |n: &str| d.join(n).display().to_string();
+    let (from, _) = made_up(&d, "107");
+    sh("python3", &[format!("{SRC}/fake/make.py"), from, d.display().to_string(), "nover".into()]);
+    let (so, meta, out) = (p("libO2.so"), p("global-metadata.dat"), p("out.dat"));
+    let said = unmeta(&so, &meta, &out).unwrap_err();
+    assert!(said.contains("v106 or v107"), "{said}");
+    exact(unmeta_with(&so, &meta, &out, &["-m", "107"]), &fs::read(p("want.dat")).unwrap());
 }
 
 /// whole file decrypted in one go with a shuffled header, so nothing says where the header ends
