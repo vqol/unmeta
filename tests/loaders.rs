@@ -85,6 +85,7 @@ loader! {
     new_buffer: "new_buffer";
     constructor_fixes_name: "constructor";
     func_takes_the_name: "takes_name";
+    survives_wild_writes: "wild_write";
     normal_relocs: "pointer";
     relr_relocs: "pointer" "-Wl,--pack-dyn-relocs=relr";
     android_packed_relocs: "pointer" "-Wl,--pack-dyn-relocs=android";

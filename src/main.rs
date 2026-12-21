@@ -42,8 +42,9 @@ fn main() {
     let c = find::candidates(&e, 400);
     println!("{} functions, {} could be the loader", e.funcs.len(), c.len());
     let mut last = "nothing asked for the metadata file".to_string();
+    let mut emu = emu::Emu::new(&e, &meta).unwrap_or_else(|x| die(x));
     for (rank, f) in c.iter().enumerate() {
-        let r = match emu::run(&e, &meta, *f) {
+        let r = match emu.run(*f) {
             Ok(Some(r)) => r,
             Ok(None) => continue,
             Err(x) => die(x),
