@@ -581,13 +581,44 @@ pub struct Solved {
     /// search hit its limit, so a better layout could be out there
     pub cut: bool,
     pub how: &'static str,
+    literal_lengths: bool,
 }
 
 impl Solved {
+    fn sec(&self, name: &str) -> &[u8] {
+        self.sections.iter().find(|s| s.0 == name).and_then(|s| self.bytes.get(s.1..s.1 + s.2)).unwrap_or(&[])
+    }
+
+    /// every string in the game's c# code, with a zero behind each
+    pub fn literals(&self) -> Vec<u8> {
+        let (rows, data) = (self.sec("stringLiteral"), self.sec("stringLiteralData"));
+        // (length, start), newer ones only have the start and a row more at the end
+        let wide = self.literal_lengths;
+        let n = rows.len() / if wide { 8 } else { 4 };
+        let mut out = vec![];
+        for i in 0..if wide { n } else { n.saturating_sub(1) } {
+            let (at, end) = if wide {
+                let at = u32at(rows, i * 8 + 4) as usize;
+                (at, at.saturating_add(u32at(rows, i * 8) as usize))
+            } else {
+                (u32at(rows, i * 4) as usize, u32at(rows, i * 4 + 4) as usize)
+            };
+            out.extend(data.get(at..end).unwrap_or(&[]));
+            out.push(0);
+        }
+        out
+    }
+
+    /// `new byte[] {1, 2, 3}` in c# ends up in here, with every other constant
+    pub fn constants(&self) -> &[u8] {
+        self.sec("defaultValueData")
+    }
+
     fn new(bytes: Vec<u8>, f: Found, how: &'static str) -> Solved {
         let t = &f.t;
         Solved {
             bytes, version: t.name, how, rivals: vec![], ties: f.ties, cut: f.cut, checks: f.checks.len(),
+            literal_lengths: t.secs[0].col("length").is_some(),
             sections: t.secs.iter().zip(&f.layout).map(|(s, x)| (s.name, x.0, x.1)).collect(),
             failed: f.checks.iter().filter(|x| !x.1).map(|x| x.0).collect(),
         }

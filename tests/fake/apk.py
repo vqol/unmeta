@@ -1,6 +1,6 @@
 """packs a loader + its encrypted metadata into a fake apk. enough for unmeta, a phone won't install it.
 usage: apk.py lib.so global-metadata.dat out.apk kind"""
-import io,struct,sys,zipfile
+import hashlib,io,json,struct,subprocess,sys,zipfile
 so,meta=(open(p,'rb').read() for p in sys.argv[1:3]); out,kind=sys.argv[3:]
 SO='lib/arm64-v8a/libil2cpp.so'; META='assets/bin/Data/Managed/Metadata/global-metadata.dat'
 def pack(files,how=zipfile.ZIP_DEFLATED):
@@ -37,6 +37,10 @@ elif kind=='flutter': b=pack(junk[:2]+[('lib/arm64-v8a/libflutter.so',b'\x7fELF'
 elif kind=='locked':   # not unity, and half of it is encrypted
     x=lambda b: bytes(c^0xa7 for c in b)
     b=pack([('classes.dex',b'dex\n035\0'*99),('classes2.dex',x(b'dex\n035\0'*99)),('lib/arm64-v8a/libcocos2dcpp.so',b'\x7fELF'),('assets/ok.lua',b'print(1)'),('assets/a.lua',x(b'print(1)')),('assets/b.lua',x(b'print(2)'*9999))])
+elif kind=='more_locked':   # its own files are encrypted too. one key is a c# string, so it only shows up once the metadata is open
+    aes=lambda b,k: subprocess.run(['openssl','enc','-e','-aes-128-cbc','-K',k.hex(),'-iv','0'*32],input=b,capture_output=True,check=True).stdout
+    conf=json.dumps({'levels':[{'id':i,'name':f'level {i}'} for i in range(30)]}).encode()
+    b=pack(both+[('assets/levels.json',aes(conf,hashlib.md5(b'literal number 4 ').digest())),('assets/shop.json',aes(conf,b'not in there....'))])
 elif kind=='two_libs': b=pack([('a.apk',pack(both)),('b.apk',pack([(SO,so+b'x')]))])
 elif kind=='bomb':   # one 60 MB apk full of nothing, listed 2000 times
     b=pack([('x.apk',pack([('zeros',bytes(60<<20))],zipfile.ZIP_STORED))]); at=struct.unpack_from('<I',b,len(b)-6)[0]; row=b[at:-22]

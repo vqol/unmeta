@@ -12,15 +12,18 @@ mod proof;
 mod schema;
 mod unlock;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::{fs, process::exit, sync::Mutex, time::Instant};
 
 /// seconds, for the whole search. it can go over by one try
 static MAX_TIME: AtomicU64 = AtomicU64::new(180);
 /// an app is showing this to somebody, so also print lines it can read. they start with @
 static UI: AtomicBool = AtomicBool::new(false);
-/// -readable: also write a readable listing next to every .dex
+/// --readable: also write a readable listing next to every .dex
 static READABLE: AtomicBool = AtomicBool::new(false);
+
+/// a stage that has other work in it with stages of its own. 0 = none
+static HOLD: AtomicUsize = AtomicUsize::new(0);
 
 fn tell(m: impl std::fmt::Display) {
     if UI.load(Relaxed) {
@@ -34,6 +37,10 @@ fn at(stage: usize, part: f32, words: impl std::fmt::Display) {
     if !UI.load(Relaxed) {
         return;
     }
+    let (stage, part) = match HOLD.load(Relaxed) {
+        0 => (stage, part),
+        n => (n, 0.0),
+    };
     let mut last = LAST.lock().unwrap();
     // nobody reads faster than this
     if last.is_none_or(|(s, t)| s != stage || t.elapsed().as_millis() > 100) {
@@ -51,8 +58,7 @@ fn die(m: impl std::fmt::Display) -> ! {
     exit(1)
 }
 
-/// a unity game that got unlocked: just the metadata, or a folder with all of its code
-/// -readable was asked for: turn every .dex in the output folder into a readable listing beside it
+/// --readable was asked for: turn every .dex in the output folder into a readable listing beside it
 fn read_out(path: &std::path::Path) {
     if !READABLE.load(Relaxed) {
         return;
@@ -64,11 +70,13 @@ fn read_out(path: &std::path::Path) {
     }
 }
 
-fn save(out: &str, version: &str, b: &[u8], so: &[u8], apks: &[memmap2::Mmap]) {
-    tell(format_args!("got {} global-metadata.dat v{version}", b.len()));
+/// a unity game that got unlocked: just the metadata, or a folder with all of its code. gives back what else there is to say about it
+fn save(out: &str, s: &layout::Solved, b: &[u8], so: &[u8], apks: &[memmap2::Mmap], stop: Instant, verbose: bool) -> String {
+    tell(format_args!("got {} global-metadata.dat v{}", b.len(), s.version));
     let path = std::path::Path::new(out);
     if !code::is_folder(path) {
-        return fs::write(out, b).unwrap_or_else(|e| die(format!("{out}: {e}")));
+        fs::write(out, b).unwrap_or_else(|e| die(format!("{out}: {e}")));
+        return String::new();
     }
     at(5, 0.0, "saving the game's code");
     let r = code::Folder::new(path).and_then(|mut to| {
@@ -77,11 +85,20 @@ fn save(out: &str, version: &str, b: &[u8], so: &[u8], apks: &[memmap2::Mmap]) {
             add("libil2cpp.so", so)?;
         }
         add(&apk::metadata_name(apks), b)?;
+        HOLD.store(5, Relaxed);
+        let (n, left) = unlock::rest(apks, s, &mut to, stop, verbose)?;
+        HOLD.store(0, Relaxed);
         code::copy(apks, &mut to, 5)?;
-        to.finish()
+        to.finish()?;
+        if left > 0 {
+            tell(format_args!("left {left}"));
+        }
+        Ok((n, left))
     });
-    r.unwrap_or_else(|e| die(e));
+    let (n, left) = r.unwrap_or_else(|e| die(e));
     read_out(path);
+    let more = if n > 0 { format!(", unlocked {n} more file{}", if n == 1 { "" } else { "s" }) } else { String::new() };
+    more + &if left > 0 { format!(", {left} still locked") } else { String::new() }
 }
 
 /// a normal file has favorite bytes, a properly encrypted one doesn't. needs 100 bytes or so to be sure
@@ -129,6 +146,7 @@ pub fn run(mut args: Vec<String>) {
         return println!("{}", apk::look(&b).unwrap_or_else(|e| die(e)).join("\n"));
     }
     let t0 = Instant::now();
+    let stop = t0 + std::time::Duration::from_secs(max_time());
     let (out, files) = a.split_last().unwrap();
     if fs::metadata(out).is_ok() && matches!(apk::ext(&out.to_lowercase()), "apk" | "xapk" | "apks" | "apkm" | "obb" | "pck" | "so") {
         die(format!("{out} is where it would save, and it's not writing over an app. put the output name last"));
@@ -171,8 +189,8 @@ pub fn run(mut args: Vec<String>) {
     if let (layout::MAGIC, Ok(s)) = (elf::u32at(&meta, 0), layout::solve(&meta, Some(&[]), &[], None)) {
         if s.failed.is_empty() {
             tell("plain");
-            println!("metadata isn't encrypted (v{}, {} checks passed)", s.version, s.checks);
-            save(out, &s.version, &s.bytes, &so, &apks);
+            let more = save(out, &s, &s.bytes, &so, &apks, stop, verbose);
+            println!("metadata isn't encrypted (v{}, {} checks passed){more}", s.version, s.checks);
             return;
         }
     }
@@ -233,8 +251,7 @@ pub fn run(mut args: Vec<String>) {
             continue;
         }
         at(3, 0.0, "running the game's own loader");
-        let deadline = t0 + std::time::Duration::from_secs(max_time());
-        let Some(r) = emu.run(f, how, deadline).unwrap_or_else(|x| die(x)) else {
+        let Some(r) = emu.run(f, how, stop).unwrap_or_else(|x| die(x)) else {
             early = true;
             continue;
         };
@@ -259,8 +276,8 @@ pub fn run(mut args: Vec<String>) {
             // the buffer can be longer than the file
             let end = s.sections.iter().map(|x| x.1 + x.2).max().unwrap_or(0).next_multiple_of(4).min(b.len());
             println!("v{}, {}, whole file was in memory", s.version, s.how);
-            save(out, &s.version, &s.bytes[..end], &so, &apks);
-            println!("ok, {} checks passed in {:.2}s -> {}", s.checks, t0.elapsed().as_secs_f32(), out);
+            let more = save(out, &s, &s.bytes[..end], &so, &apks, stop, verbose);
+            println!("ok, {} checks passed{more} in {:.2}s -> {}", s.checks, t0.elapsed().as_secs_f32(), out);
             return;
         }
         let mut body = r.in_place;
@@ -333,8 +350,8 @@ pub fn run(mut args: Vec<String>) {
                     note(3, format!("decrypted fine, but {} layouts fit equally well so I won't guess", s.ties + 1));
                     continue;
                 }
-                save(out, &s.version, &s.bytes, &so, &apks);
-                println!("ok, {} checks passed in {:.2}s -> {}", s.checks, t0.elapsed().as_secs_f32(), out);
+                let more = save(out, &s, &s.bytes, &so, &apks, stop, verbose);
+                println!("ok, {} checks passed{more} in {:.2}s -> {}", s.checks, t0.elapsed().as_secs_f32(), out);
                 return;
             }
             Err(x) => {
