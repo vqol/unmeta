@@ -158,7 +158,7 @@ the "how" parts are ideas, nothing's proven til a test passes.
 ### 7. wrapped metadata (the big one)
 the file sits in an outer encrypted container that gets unpacked before il2cpp sees it.
 - have: works on fakes. the game or a second lib that hooks its file funcs unpacks it, and what comes out can have its own encryption
-- [ ] what comes out of that can be a container again. go round 2 or 3 times max, now it's once
+- [x] a container in a container, up to 4 deep. one run leaves all of the layers in memory, so it's only about trying the right buffer
 - [ ] one real wrapped game
 - done when: that one passes every check. til then the readme keeps it under "doesn't do yet"
 
