@@ -42,7 +42,8 @@ S['props'] = rows(NPR, lambda i: [s(f'Prop{i}'), (0, ME), (-1, ME), (0, 4), attr
 own = {k: share(n, NT) for k, n in dict(f=NF, m=NM, e=NE, p=NPR, n=NNT, i=NI, v=NV, o=NIO).items()}
 powner, mowner = share(NP, NM), [i for i, (_, n) in enumerate(own['m']) for _ in range(n)]
 gmethod = {4: 2, 5: 3, 100: 4, 101: 5}   # methods 0-7 are on the two generic types
-S['methods'] = rows(NM, lambda i: [s(f'Method{i}'), (mowner[i], TD), (1, TY), (0x08000000, 4, V >= 31), (powner[i][0], PA), attr, (gmethod.get(i, -1), GC),
+S['methods'] = rows(NM, lambda i: [s(f'Method{i}'), (mowner[i], TD), (i % 72, TY),   # types 60+ are the odd ones, see link.py
+    (0x08000000, 4, V >= 31), (powner[i][0], PA), attr, (gmethod.get(i, -1), GC),
     *[(-1, 4, V <= 24.1)] * 3, *rgctx, (0x06000001 + i, 4), (6, 2), (0, 2), (0xffff, 2), (powner[i][1], 2)])
 S['pdefault'] = rows(NPD, lambda i: [(i * 3, PA), (1, TY), (i * 4, DV)])
 S['fdefault'] = rows(NFD, lambda i: [(i * 5, FI), (1, TY), (48 + i * 4, DV)]) + (row((-1, FI), (-1, TY), (116, DV)) if FILE == 106 else b'')

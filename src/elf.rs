@@ -26,6 +26,8 @@ pub struct Elf {
     pub imports: Vec<String>,
     /// constructors, run before anything else on a phone
     pub init: Vec<u64>,
+    /// (start, end) of the parts with code in them
+    pub exec: Vec<(u64, u64)>,
     /// one or more, the game is always first
     pub libs: Vec<Lib>,
 }
@@ -149,7 +151,7 @@ impl Elf {
 
     /// several libs that use each other, one behind the other in the same image. only the first one has to be fine
     pub fn link(files: &[(&str, &[u8])]) -> Result<Elf, String> {
-        let mut out = Elf { image: vec![], funcs: vec![], imports: vec![], init: vec![], libs: vec![] };
+        let mut out = Elf { image: vec![], funcs: vec![], imports: vec![], init: vec![], exec: vec![], libs: vec![] };
         let (mut parts, mut end) = (vec![], 0u64);
         for (i, (name, b)) in files.iter().enumerate() {
             let p = match Part::read(b) {
@@ -264,6 +266,7 @@ impl Elf {
         self.funcs.extend((0..starts.len()).map(|i| (base + starts[i], base + *starts.get(i + 1).unwrap_or(&end))));
         // backwards, link turns the whole list around
         self.init.extend(init.into_iter().rev());
+        self.exec.extend(exec.iter().map(|x| (base + x.0, base + x.1)));
         self.image.resize(base as usize, 0);
         self.image.append(&mut image);
         Ok(())
