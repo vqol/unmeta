@@ -57,7 +57,7 @@ fn count(n: usize, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
-fn sentence(s: &str) -> String {
+pub fn sentence(s: &str) -> String {
     let mut c = s.chars();
     let first = c.next().map_or(String::new(), |f| f.to_uppercase().collect());
     // file names keep their small letter

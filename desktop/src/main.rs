@@ -5,6 +5,7 @@
 
 mod engine;
 mod look;
+mod phone;
 mod viewer;
 
 use eframe::egui::{self, vec2, Align, Color32, CornerRadius, Layout, RichText, Sense, Ui};
@@ -82,6 +83,7 @@ enum Page {
     Home,
     App,
     Settings,
+    Phone,
 }
 
 struct App {
@@ -105,6 +107,7 @@ struct App {
     any_locked: bool,
     /// what github said about a newer version. None = didn't ask, or no answer yet
     newest: Newest,
+    phone: phone::Page,
 }
 
 type Newest = Arc<Mutex<Option<Result<Option<String>, String>>>>;
@@ -130,6 +133,7 @@ impl App {
             viewer: None,
             any_locked: true,
             newest: Newest::default(),
+            phone: phone::Page::default(),
         };
         if a.set.updates == 1 {
             a.check(&cc.egui_ctx);
@@ -153,9 +157,12 @@ impl App {
     fn open(&mut self, mut files: Vec<PathBuf>, ctx: &egui::Context) {
         // the engine wants the library first
         files.sort_by_key(|f| (f.extension().is_none_or(|e| e != "so"), f.clone()));
-        self.set.recent.retain(|r| *r != files);
-        self.set.recent.insert(0, files.clone());
-        self.set.recent.truncate(RECENT);
+        // copies from a phone are gone after this
+        if !files.iter().any(|f| phone::is_ours(f)) {
+            self.set.recent.retain(|r| *r != files);
+            self.set.recent.insert(0, files.clone());
+            self.set.recent.truncate(RECENT);
+        }
         self.files = files;
         self.page = Page::App;
         self.look_inside(ctx);
@@ -219,7 +226,7 @@ impl App {
     fn save(&mut self) {
         let base = Path::new(&self.name()).file_stem().map_or("app".into(), |n| n.to_string_lossy().into_owned());
         let mut d = rfd::FileDialog::new().set_title("Where should the folder go?");
-        if let Some(p) = self.files.first().and_then(|f| f.parent()) {
+        if let Some(p) = self.files.first().filter(|f| !phone::is_ours(f)).and_then(|f| f.parent()) {
             d = d.set_directory(p);
         }
         let Some(at) = d.pick_folder() else { return };
@@ -254,7 +261,11 @@ impl App {
         if l.button(ui, "Open an app", true, ui.available_width()).clicked() {
             self.pick(&ui.ctx().clone());
         }
-        ui.add_space(18.0);
+        ui.add_space(8.0);
+        if l.row(ui, "From a phone", self.page == Page::Phone).clicked() {
+            self.page = Page::Phone;
+        }
+        ui.add_space(12.0);
         let new = match &*self.newest.lock().unwrap() {
             Some(Ok(Some(v))) if self.set.updates == 1 => Some(v.clone()),
             _ => None,
@@ -489,6 +500,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.clean();
+        self.phone.clean(true);
     }
 
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
@@ -506,6 +518,11 @@ impl eframe::App for App {
         if !dropped.is_empty() {
             self.open(dropped, ctx);
         }
+        if let Some(files) = self.phone.got() {
+            self.clean(); // the old copy can still be in use
+            self.open(files, ctx);
+            self.phone.clean(false);
+        }
         let fill = |c: Color32, x: i8, y: i8| egui::Frame::new().fill(c).inner_margin(egui::Margin::symmetric(x, y));
         egui::SidePanel::left("side").exact_width(236.0).resizable(false).show_separator_line(false).frame(fill(self.look.bg, 14, 0)).show(ctx, |ui| self.side(ui));
         egui::CentralPanel::default().frame(fill(self.look.bg, 16, 16)).show(ctx, |ui| match self.page {
@@ -517,7 +534,11 @@ impl eframe::App for App {
                 }
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     ui.set_max_width(ui.available_width().min(760.0));
-                    if p == Page::App { self.app(ui) } else { self.settings(ui) }
+                    match p {
+                        Page::App => self.app(ui),
+                        Page::Phone => self.phone.show(ui, self.look),
+                        _ => self.settings(ui),
+                    }
                 });
             }
         });
