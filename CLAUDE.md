@@ -70,8 +70,15 @@ github actions:
 
 ## next up
 
-phase 1 (catch more loaders) and 2 (more versions) are done. left over from 2: v110, and
-real files for the versions the readme calls "made-up only". then:
-3. link metadata to code: find the registration structs, export script.json / il2cpp.h / dump.cs
-4. deobfuscate code: run the game's string decryptors, recover names (with a confidence), undo flattening
-5. decomp: feed ghidra/ida the cleaned-up output. don't write a decompiler
+done: phase 1 (catch more loaders), 2 (more versions), 3 (apks), 4 (ci, fuzzing, release builds).
+
+5. **first public beta.** test real protected games, turn each failure into a fake loader, then tag it
+6. **more encryption.** loaders that decrypt only when needed, loaders in another .so, checks for emulators
+7. **wrapped metadata (the big one).** the file sits in an outer encrypted container that gets unpacked before il2cpp
+   sees it. let the game unpack it, same idea as always
+8. **link metadata to code.** find the registration structs, export script.json / il2cpp.h / dump.cs
+9. **gui.** drop an apk in, watch it unlock, save
+10. **deobfuscate code.** run the game's string decryptors, recover names (with a confidence), undo flattening
+11. **decomp.** feed ghidra/ida the cleaned-up output. don't write a decompiler
+
+small leftovers: v110, and real files for the versions the readme calls "made-up only"
