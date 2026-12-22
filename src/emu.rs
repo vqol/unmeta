@@ -90,6 +90,8 @@ pub struct State {
     asked: Option<String>,
     /// the file was handed to a func that got its name, nobody opened anything
     early: bool,
+    /// the file that counts is this buffer (where, how long), the real one was only what it came in
+    inner: Option<(u64, u64)>,
     copies: Vec<Copy>,
     streams: Vec<Stream>,
     /// lowest file offset read since the last write
@@ -123,15 +125,19 @@ pub struct State {
 impl State {
     /// where in the file did the bytes at this address come from, and how many more follow
     fn origin(&self, at: u64) -> Option<(u64, u64)> {
-        let len = self.meta.len() as u64;
-        if (META..META + len).contains(&at) {
-            return Some((at - META, META + len - at));
+        let (from, len) = self.file();
+        if (from..from + len).contains(&at) {
+            return Some((at - from, from + len - at));
         }
         if let Some(c) = self.copies.iter().rev().find(|c| c.old.is_none() && (c.dst..c.dst + c.len).contains(&at)) {
             return Some((c.off + at - c.dst, c.dst + c.len - at));
         }
         let c = self.streams.iter().find(|c| c.len >= MIN_STREAM && (c.dst..c.dst + c.len).contains(&at))?;
         Some((c.off + at - c.dst, c.dst + c.len - at))
+    }
+
+    fn file(&self) -> (u64, u64) {
+        self.inner.unwrap_or((META, self.meta.len() as u64))
     }
 
     fn saw_read(&mut self, at: u64) {
@@ -210,6 +216,10 @@ pub struct Piece {
     pub guess: bool,
 }
 
+/// a buffer of the game, by where it is. that's the same every run
+#[derive(Clone, Copy)]
+pub struct Buffer(u64, u64);
+
 pub struct Run {
     /// file the func asked for
     pub asked: String,
@@ -217,6 +227,8 @@ pub struct Run {
     pub pieces: Vec<Piece>,
     /// buffers that start like a clean file, smallest first. there can be junk behind the end
     pub images: Vec<Vec<u8>>,
+    /// the biggest buffers that aren't just the file again. if it was packed, what was in there is one of these
+    pub unpacked: Vec<Buffer>,
     /// whole file after the run, for in-place decryptors
     pub in_place: Vec<u8>,
     pub stopped: String,
@@ -444,7 +456,9 @@ fn read_file(uc: &mut Unicorn<State>, dst: u64, pos: u64, n: u64) -> u64 {
     let from = meta.get(pos as usize..).unwrap_or(&[]);
     let b = &from[..from.len().min(n as usize)];
     if !b.is_empty() {
-        track(uc, dst, pos, b.len() as u64, true);
+        if uc.get_data().inner.is_none() {
+            track(uc, dst, pos, b.len() as u64, true);
+        }
         put(uc, dst, b);
     }
     b.len() as u64
@@ -706,6 +720,7 @@ fn machine<'a>(e: &Elf, meta: &[u8]) -> Result<Unicorn<'a, State>, String> {
         heap: HEAP,
         asked: None,
         early: false,
+        inner: None,
         copies: vec![],
         files: vec![],
         streams: vec![],
@@ -846,7 +861,8 @@ impl<'a> Emu<'a> {
         Ok(self.scout.get_data_mut().passed.take().unwrap_or_default())
     }
 
-    pub fn run(&self, entry: u64, how: How, deadline: Instant) -> Result<Option<Run>, String> {
+    /// inner = what came out of the file on an earlier run, treat that like it's the file
+    pub fn run(&self, entry: u64, how: How, inner: Option<Buffer>, deadline: Instant) -> Result<Option<Run>, String> {
         let mut uc = machine(self.e, self.meta)?;
         for (p, b) in &self.saved {
             uc.mem_write(p << 12, b).map_err(er)?;
@@ -859,6 +875,7 @@ impl<'a> Emu<'a> {
         s.ticks = self.scout.get_data().ticks;
         s.sizes = self.scout.get_data().sizes.iter().filter(|x| *x.0 < self.heap).map(|(a, n)| (*a, *n)).collect();
         s.shortcut = how.shortcut;
+        s.inner = inner.map(|b| (b.0, b.1));
         if how.watch {
             watch(&mut uc)?;
         }
@@ -878,6 +895,7 @@ impl<'a> Emu<'a> {
             (Ok(_), _) => format!("stopped at {pc:#x}"),
             (Err(x), _) => format!("{x:?} at {pc:#x}"),
         };
+        let (file, len) = s.file();
         let pieces = s
             .copies
             .iter()
@@ -885,12 +903,12 @@ impl<'a> Emu<'a> {
                 let bytes = c.old.clone().or_else(|| uc.mem_read_as_vec(c.dst, c.len as usize).ok())?;
                 Some(Piece { at: c.off as usize, bytes, soft: c.soft, guess: false })
             })
-            .chain(s.streams.iter().filter(|x| x.len >= MIN_STREAM && x.off < self.meta.len() as u64).filter_map(|x| {
-                let n = x.len.min(self.meta.len() as u64 - x.off);
+            .chain(s.streams.iter().filter(|x| x.len >= MIN_STREAM && x.off < len).filter_map(|x| {
+                let n = x.len.min(len - x.off);
                 Some(Piece { at: x.off as usize, bytes: uc.mem_read_as_vec(x.dst, n as usize).ok()?, soft: false, guess: true })
             }))
             .collect();
-        let in_place = uc.mem_read_as_vec(META, self.meta.len()).map_err(er)?;
+        let in_place = uc.mem_read_as_vec(file, len as usize).map_err(er)?;
         // pieces go back where they came from in the file. that's wrong if it got unpacked, reordered or had something in
         // front, so also grab every buffer that simply looks like a clean file now
         let clean = |b: &[u8]| b.starts_with(&crate::layout::MAGIC.to_le_bytes());
@@ -898,8 +916,14 @@ impl<'a> Emu<'a> {
             .filter_map(|(at, n)| uc.mem_read_as_vec(*at, *n as usize).ok()).take(8).collect();
         images.extend((4..in_place.len().min(4096)).find(|i| clean(&in_place[*i..])).map(|i| in_place[i..].to_vec()));
         images.sort_by_key(|b| b.len());
+        // the start is enough to tell, anything that small isn't metadata
+        let raw = &self.meta[..self.meta.len().min(64)];
+        let mut unpacked: Vec<Buffer> = s.sizes.iter().filter(|(at, n)| **at >= self.heap && **n >= 4096 && **n <= MAX_HEAP && uc.mem_read_as_vec(**at, 64).is_ok_and(|b| !b.starts_with(raw) && b.iter().any(|x| *x != 0)))
+            .map(|(at, n)| Buffer(*at, *n)).collect();
+        unpacked.sort_by_key(|b| (std::cmp::Reverse(b.1), b.0));
+        unpacked.truncate(3);
         let max_alloc = s.max_alloc;
-        Ok(Some(Run { asked, early: uc.get_data().early, images, pieces, in_place, stopped, max_alloc }))
+        Ok(Some(Run { asked, unpacked, early: uc.get_data().early, images, pieces, in_place, stopped, max_alloc }))
     }
 }
 

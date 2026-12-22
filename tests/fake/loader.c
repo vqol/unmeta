@@ -3,7 +3,11 @@
 typedef unsigned char u8; typedef unsigned int u32; typedef unsigned long u64;
 void *malloc(u64); void *memcpy(void*,const void*,u64); int open(const char*,int,...);
 extern u8 *g_meta, *g_hdr; u8 *g_meta, *g_hdr;
+#ifdef BOX
+u8 *read_file(const char*,u32*); __attribute__((noinline)) u8 *load_file(const char *n){ u32 k; return read_file(n,&k); }
+#else
 __attribute__((noinline)) u8 *load_file(const char *n){ int f=open(n,0); return (u8*)(long)f; }
+#endif
 __attribute__((noinline)) void noise(u8*p,int n){ for(int i=0;i<n;i++) p[i]^=p[i+1]; load_file("other.bin"); }
 static u8 rot(u8 v,int r){ return (u8)(v>>r|v<<(8-r)); }
 __attribute__((noinline)) int init_meta(int *a){
