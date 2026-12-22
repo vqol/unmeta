@@ -242,7 +242,7 @@ impl App {
         ui.painter().image(self.mark.id(), field, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
         let mid = r.center().x;
         ui.painter().text(egui::pos2(mid, r.center().y + 40.0), egui::Align2::CENTER_CENTER, if hover { "Let go" } else { "Drop an app here" }, l.bold_font(30.0), l.ink);
-        ui.painter().text(egui::pos2(mid, r.center().y + 76.0), egui::Align2::CENTER_CENTER, "An apk, or all the split ones of a game together", l.font(16.0), l.dim);
+        ui.painter().text(egui::pos2(mid, r.center().y + 76.0), egui::Align2::CENTER_CENTER, "An apk, or all the split ones of an app together", l.font(16.0), l.dim);
         if click.clicked() {
             self.pick(&ui.ctx().clone());
         }
@@ -377,7 +377,7 @@ impl App {
         };
         card(ui, "Theme", "", &mut |ui| l.choice(ui, &["System", "Light", "Dark"], &mut self.set.theme));
         card(ui, "Accent color", "", &mut |ui| l.accents(ui, &mut self.set.accent));
-        card(ui, "Give up after", "Stubborn games need longer.", &mut |ui| l.choice(ui, &["3 min", "10 min", "30 min"], &mut self.set.limit));
+        card(ui, "Give up after", "Stubborn apps need longer.", &mut |ui| l.choice(ui, &["3 min", "10 min", "30 min"], &mut self.set.limit));
         card(ui, concat!("unmeta ", env!("CARGO_PKG_VERSION")), "Only use it on apps you're allowed to look inside. Everything stays on this computer, it never goes online. unmeta is MIT, the emulator inside it (unicorn) is GPL 2, the font (Google Sans Flex) is OFL.", &mut |_| {});
     }
 }
