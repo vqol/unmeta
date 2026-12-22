@@ -108,8 +108,8 @@ pub fn text_key(b: &[u8; 16]) -> [u8; 16] {
     std::array::from_fn(|i| if i < n { b[i] } else { 0 })
 }
 
-/// tries every key on every cpu core til one opens a sample
-fn hunt<T: Sync>(keys: &[T], stop: Instant, test: &(dyn Fn(&T) -> Option<Key> + Sync)) -> Option<Key> {
+/// tries every key on every cpu core til one opens a sample. part = where this is in the whole search, and how much of it
+fn hunt<T: Sync>(keys: &[T], stop: Instant, part: (f32, f32), test: &(dyn Fn(&T) -> Option<Key> + Sync)) -> Option<Key> {
     let (next, done, hit) = (AtomicUsize::new(0), AtomicBool::new(false), Mutex::new(None));
     std::thread::scope(|s| {
         for _ in 0..std::thread::available_parallelism().map_or(2, |n| n.get()) {
@@ -118,6 +118,7 @@ fn hunt<T: Sync>(keys: &[T], stop: Instant, test: &(dyn Fn(&T) -> Option<Key> + 
                 if at >= keys.len() || done.load(Relaxed) || Instant::now() > stop {
                     return;
                 }
+                crate::at(2, part.0 + part.1 * at as f32 / keys.len() as f32, format_args!("trying key {at} of {}", keys.len()));
                 if let Some(k) = keys[at..keys.len().min(at + 256)].iter().find_map(test) {
                     done.store(true, Relaxed);
                     *hit.lock().unwrap() = Some(k);
@@ -247,10 +248,10 @@ pub fn run(apks: &[impl Deref<Target = [u8]>], out: &Path, verbose: bool) -> Res
     })?;
     let keys = find_keys(&samples, &code, verbose);
     if keys.is_empty() {
-        return Err(format!("{} locked, and none of the keys i could find in the app open {}", if locked == 1 { "1 file is".into() } else { format!("{locked} files are") }, if locked == 1 { "it" } else { "them" }));
+        return Err(format!("{} locked, and no key in the app opens {}", if locked == 1 { "1 file is".into() } else { format!("{locked} files are") }, if locked == 1 { "it" } else { "them" }));
     }
     let part = out.with_extension("part");
-    let r = write_all(apks, &packs, &keys, &part);
+    let r = write_all(apks, &packs, &keys, &part, locked);
     match r {
         Ok(n) if n > 0 => {
             std::fs::rename(&part, out).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -270,7 +271,7 @@ fn find_keys(samples: &Samples, code: &[Code], verbose: bool) -> Vec<Key> {
     if let Some(v) = samples.get(GODOT) {
         let keys = byte_keys(code);
         println!("trying {} possible godot keys", keys.len());
-        found.extend(v.iter().find_map(|(name, b)| hunt(&keys, stop, &|k| Some(Key::Godot(**k)).filter(|k| k.open(name, b).is_some()))));
+        found.extend(v.iter().find_map(|(name, b)| hunt(&keys, stop, (0.0, 1.0), &|k| Some(Key::Godot(**k)).filter(|k| k.open(name, b).is_some()))));
         found.iter().for_each(|k| println!("found it: {}", k.name()));
     }
     // (what we're trying, how to get them). cheap ones first, and only made when needed
@@ -283,21 +284,26 @@ fn find_keys(samples: &Samples, code: &[Code], verbose: bool) -> Vec<Key> {
     ];
     // one kind of file usually has the same key as the rest
     let open = |found: &[Key], v: &[(String, Vec<u8>)]| v.iter().any(|(n, b)| found.iter().any(|k| k.open(n, b).is_some()));
-    for (what, make) in &ways {
+    for (way, (what, make)) in ways.iter().enumerate() {
+        let start = way as f32 / ways.len() as f32;
         let left: Vec<_> = samples.iter().filter(|(kind, v)| *kind != GODOT && !open(&found, v)).map(|x| x.1).collect();
         if left.is_empty() || Instant::now() > stop {
             break;
         }
+        crate::at(2, start, format_args!("looking for {what}"));
         let keys = make();
         println!("trying {} {what}", keys.len());
+        let (mut nth, each) = (0.0, 1.0 / ways.len() as f32 / left.iter().map(|v| v.len()).sum::<usize>() as f32);
         for v in left {
             for (name, b) in v {
+                let part = (start + nth * each, each);
+                nth += 1.0;
                 if open(&found, v) {
                     break;
                 }
                 let tags = tags(b);
                 let test = |k: &[u8; 16]| tags.iter().find_map(|t| Some(Key::Xxtea { key: *k, tag: t.clone() }).filter(|k| k.open(name, b).is_some()));
-                if let Some(k) = hunt(&keys, stop, &test) {
+                if let Some(k) = hunt(&keys, stop, part, &test) {
                     println!("found it: {}", k.name());
                     if verbose {
                         println!("  opens {name}");
@@ -330,10 +336,12 @@ fn made_keys(code: &[Code], stop: Instant) -> Vec<[u8; 16]> {
     out
 }
 
-fn write_all(apks: &[impl Deref<Target = [u8]>], packs: &[Pack], keys: &[Key], to: &Path) -> Result<usize, String> {
+fn write_all(apks: &[impl Deref<Target = [u8]>], packs: &[Pack], keys: &[Key], to: &Path, locked: usize) -> Result<usize, String> {
     let io = |e: std::io::Error| format!("{}: {e}", to.display());
     let mut z = Zip::new(std::io::BufWriter::new(std::fs::File::create(to).map_err(io)?));
     let mut real = HashMap::new();
+    let step = |n: usize| crate::at(3, n as f32 / locked as f32, format_args!("file {} of {locked}", (n + 1).min(locked)));
+    step(0);
     let godot = keys.iter().find_map(|k| if let Key::Godot(k) = k { Some(k) } else { None });
     for p in packs {
         if let (true, Some(k)) = (p.sparse, godot) {
@@ -347,12 +355,16 @@ fn write_all(apks: &[impl Deref<Target = [u8]>], packs: &[Pack], keys: &[Key], t
                 _ => None,
             };
             if let Some(b) = b {
+                step(z.list.len());
                 z.add(&e.name, &b).map_err(io)?;
             }
         }
     }
     each(apks, &mut |n, size, head| locked_kind(n, size, head).is_some(), &mut |n, b| match keys.iter().find_map(|k| k.open(n, &b)) {
-        Some((n, b)) => z.add(n.rsplit('/').next().and_then(|f| real.get(f)).or(n.strip_prefix("assets/").and_then(|f| real.get(f))).unwrap_or(&n), &b).map_err(io),
+        Some((n, b)) => {
+            step(z.list.len());
+            z.add(n.rsplit('/').next().and_then(|f| real.get(f)).or(n.strip_prefix("assets/").and_then(|f| real.get(f))).unwrap_or(&n), &b).map_err(io)
+        }
         None => Ok(()),
     })?;
     let n = z.list.len();

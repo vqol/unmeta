@@ -73,12 +73,36 @@ fn says_when_it_cant() {
     assert!(said.contains("error: nothing in this app looks locked"), "{said}");
 }
 
+/// checks the progress lines and gives back the last step it got to
+fn steps(said: &str) -> usize {
+    let all = said.lines().filter_map(|l| l.strip_prefix("@stages ")).next_back().expect(said).split('|').count();
+    let (mut step, mut last) = (0, 0);
+    for l in said.lines().filter_map(|l| l.strip_prefix("@at ")) {
+        let w: Vec<&str> = l.splitn(3, ' ').collect();
+        let (s, part): (usize, usize) = (w[0].parse().unwrap(), w[1].parse().unwrap());
+        assert!((1..=all).contains(&s) && part <= 1000 && !w[2].is_empty(), "{l}");
+        // only finding the next loader goes back a step
+        assert!(s > step || s == step && part >= last || s == 2, "went backwards at {l}:\n{said}");
+        (step, last) = (s, part);
+    }
+    step
+}
+
+#[test]
+fn says_where_it_got_stuck() {
+    let d = fake("no_key");
+    let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).arg(d.join("app.apk")).arg(d.join("out.zip")).arg("--ui").output().unwrap();
+    assert!(!o.status.success());
+    assert_eq!(steps(&String::from_utf8_lossy(&o.stdout)), 2);
+}
+
 /// the phone and desktop apps read these lines
 #[test]
 fn talks_to_the_ui() {
     let d = fake("half");
     let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).arg(d.join("app.apk")).arg(d.join("out.zip")).args(["--ui", "-t", "1"]).output().unwrap();
     let said = String::from_utf8_lossy(&o.stdout).into_owned();
-    let told: Vec<&str> = said.lines().filter(|l| l.starts_with('@')).collect();
-    assert_eq!(told, ["@made cocos", "@locked 2 jsc", "@got 53 assets/src/settings.js", "@left 1"], "{said}");
+    let told: Vec<&str> = said.lines().filter(|l| l.starts_with('@') && !l.starts_with("@at ")).collect();
+    assert_eq!(steps(&said), 3);
+    assert_eq!(told, ["@stages Read|Find key|Unlock", "@made cocos", "@locked 2 jsc", "@got 53 assets/src/settings.js", "@left 1"], "{said}");
 }
