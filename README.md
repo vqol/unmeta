@@ -74,6 +74,12 @@ no game files needed, it makes its own clean metadata, hides it a bunch of ways,
 - loaders that decrypt on demand, or live in a separate .so
 - keys from the device, app signature, or a server
 
+## what it's for
+
+modding, research and security work on games you're allowed to look at. what's ok depends on where you live and the
+game's terms, that part's on you. please don't put game files in issues, the `-v` log is enough.
+
 ## license
 
-mit
+the code in this repo is mit. the emulator it's built on ([unicorn](https://github.com/unicorn-engine/unicorn)) is
+gpl-2, so the downloads as a whole are gpl-2. every release comes with the full source of everything in it.
