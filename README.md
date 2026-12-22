@@ -66,6 +66,9 @@ unmeta game.apk out.zip
 # a folder with all the code the app runs, unlocked. add --readable to also get it as text
 unmeta game.apk folder
 
+# same, plus its pictures, 3d models, sounds and texts
+unmeta game.apk folder --assets
+
 # just look: what it's made with, and which files in it are encrypted
 unmeta any.apk
 
@@ -142,6 +145,9 @@ checksum fits or all of it reads right, everything else stays locked and it tell
 - **real godot exports** (3.6, 4.4, 4.8, desktop packs and android apks of an empty project) → byte-exact
 - **made-up normal apps**, 5 ciphers and a bunch of places to hide the key → byte-exact. no real one yet
 - **`--readable` on unity** (`script.json`, `dump.cs`) → every address right, on a made-up game. no real one yet
+- **`--assets` on unity** (2017.1 to 6000.7) → pictures, models, sounds and texts out of made-up files come out exact. no real game yet. pictures
+  come out as png, models as obj without bones, sounds as `.fsb` ([vgmstream](https://github.com/vgmstream/vgmstream) plays those). "crunched" pictures
+  and squeezed models don't work yet, it says how many it had to leave out
 - **made-up cocos apps**, js and lua, 7 ways to hide the key → byte-exact. not tried on a real one yet
 
 </details>

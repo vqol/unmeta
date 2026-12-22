@@ -189,3 +189,32 @@ fn talks_to_the_ui() {
     assert_eq!(steps(&said), 3);
     assert_eq!(told, ["@stages Read|Find key|Unlock", "@made cocos", "@locked 2 jsc", "@got 53 assets/src/settings.js", "@left 1"], "{said}");
 }
+
+#[test]
+fn unity_assets() {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake/unity.py");
+    let run = |a: &[&str]| {
+        let o = Command::new("python3").arg(script).args(a).output().unwrap();
+        assert!(o.status.success(), "{a:?}: {}", String::from_utf8_lossy(&o.stderr));
+    };
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("unity_assets");
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    // one for every time a row changed
+    for version in ["2017.1", "2017.3", "2018.1", "2018.2", "2018.3", "2019.1", "2019.4", "2020.1", "2020.2", "2022.1", "2022.2", "2023.2", "6000.0", "6000.2", "6000.6"] {
+        for how in ["loose", "split", "far", "plain", "lz4", "lzma"] {
+            let p = |n: &str| d.join(format!("{version}-{how}{n}")).display().to_string();
+            run(&["make", &p(".apk"), version, how]);
+            let save = |b: &[u8], n: &str| {
+                fs::write(p(".apk"), b).unwrap();
+                let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).args([&p(".apk"), &p(n), "--assets"]).output().unwrap();
+                String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr)
+            };
+            let whole = fs::read(p(".apk")).unwrap();
+            let said = save(&whole, "");
+            assert!(!said.contains("not saved"), "{version} {how}: {said}");
+            run(&["check", &p("")]);
+            assert_eq!(files(Path::new(&p(""))).len(), 6, "{version} {how}: {said}");
+        }
+    }
+}

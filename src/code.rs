@@ -125,7 +125,14 @@ pub fn copy(apks: &[impl Deref<Target = [u8]>], to: &mut Folder, step: usize) ->
         crate::at(step, nth as f32 / total as f32, format_args!("saving file {} of {total}", nth + 1));
         nth += 1;
         to.add(n, &b).map_err(|e| format!("{n:?}: {e}"))
-    })
+    })?;
+    if crate::ASSETS.load(std::sync::atomic::Ordering::Relaxed) {
+        // the code is what people come for, so that still gets saved
+        if let Err(e) = crate::assets::save(apks, to, step) {
+            println!("assets: stopped early, {e}");
+        }
+    }
+    Ok(())
 }
 
 /// after the folder is written, turn every .dex in it into a readable listing right beside it

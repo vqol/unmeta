@@ -1,4 +1,5 @@
 mod apk;
+mod assets;
 mod cipher;
 mod dex;
 mod code;
@@ -24,6 +25,8 @@ static MAX_TIME: AtomicU64 = AtomicU64::new(180);
 static UI: AtomicBool = AtomicBool::new(false);
 /// --readable: also write a readable listing next to every .dex
 static READABLE: AtomicBool = AtomicBool::new(false);
+/// --assets: pictures, models and sounds too
+static ASSETS: AtomicBool = AtomicBool::new(false);
 
 /// a stage that has other work in it with stages of its own. 0 = none
 static HOLD: AtomicUsize = AtomicUsize::new(0);
@@ -266,7 +269,8 @@ pub fn run(mut args: Vec<String>) {
     }
     UI.store(args.iter().any(|a| a == "--ui"), Relaxed);
     READABLE.store(args.iter().any(|a| a == "--readable"), Relaxed);
-    let a: Vec<&String> = args.iter().filter(|a| !matches!(a.as_str(), "-v" | "--ui" | "--look" | "--skip-locked" | "--readable")).collect();
+    ASSETS.store(args.iter().any(|a| a == "--assets"), Relaxed);
+    let a: Vec<&String> = args.iter().filter(|a| !matches!(a.as_str(), "-v" | "--ui" | "--look" | "--skip-locked" | "--readable" | "--assets")).collect();
     if a.is_empty() {
         eprintln!("usage: unmeta <any.apk>    (just says what's in there. several split ones: add --look)\n       unmeta <any.apk>... <folder> [-v] [-t minutes] [-m version] [--skip-locked]    (everything it runs, unlocked)\n       unmeta <unity game.apk>... <out.dat> [-v] [-t minutes] [-m version]\n       unmeta <any other app.apk>... <out.zip> [-v] [-t minutes]\n       unmeta <libil2cpp.so> <global-metadata.dat> <out.dat> [-v] [-m version]\n       unmeta --update    (is there a newer one?)");
         exit(2)
@@ -291,6 +295,9 @@ pub fn run(mut args: Vec<String>) {
     let folder = code::is_folder(path);
     if READABLE.load(Relaxed) && !folder {
         die("--readable writes listings into a folder, so the output name can't end in .dat or .zip");
+    }
+    if ASSETS.load(Relaxed) && !folder {
+        die("--assets needs a folder to put them in, so the output name can't end in .dat or .zip");
     }
     if folder {
         code::Folder::free(path).unwrap_or_else(|e| die(e));
