@@ -419,6 +419,32 @@ fn several_apks() {
     assert!(unmeta_apks(&[&assets, &assets], &out).unwrap_err().contains("no libil2cpp.so"));
 }
 
+/// what the progress squares are made of
+#[test]
+fn says_which_step_its_on() {
+    let (d, apk, _) = fake_apk("steps", "31");
+    let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).args([&apk("normal"), &d.join("out.dat").display().to_string(), "--ui"]).output().unwrap();
+    let said = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(said.contains("@stages Read|Find loader|Decrypt|Rebuild\n"), "{said}");
+    let mut steps: Vec<&str> = said.lines().filter_map(|l| l.strip_prefix("@at ")?.split(' ').next()).collect();
+    steps.dedup();
+    assert_eq!(steps, ["1", "2", "3", "4"], "{said}");
+}
+
+/// forgetting the output name must not eat somebody's game
+#[test]
+fn never_writes_over_an_app() {
+    let (_, apk, _) = fake_apk("overwrite", "31");
+    let (code, assets) = (apk("only_code"), apk("only_assets"));
+    let before = fs::read(&assets).unwrap();
+    let run = |more: &[&str]| Command::new(env!("CARGO_BIN_EXE_unmeta")).args([&code, &assets]).args(more).output().unwrap();
+    let o = run(&[]);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("over an app"), "{o:?}");
+    let o = run(&["--look"]);
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "made with: unity (il2cpp)\nglobal-metadata.dat is encrypted\n");
+    assert!(fs::read(&assets).unwrap() == before);
+}
+
 /// one apk and nothing else = just say what's in there
 #[test]
 fn looks_at_any_apk() {

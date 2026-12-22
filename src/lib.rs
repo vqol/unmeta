@@ -8,7 +8,7 @@ mod schema;
 mod unlock;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::{fs, process::exit, time::Instant};
+use std::{fs, process::exit, sync::Mutex, time::Instant};
 
 /// seconds, for the whole search. it can go over by one try
 static MAX_TIME: AtomicU64 = AtomicU64::new(180);
@@ -18,6 +18,20 @@ static UI: AtomicBool = AtomicBool::new(false);
 fn tell(m: impl std::fmt::Display) {
     if UI.load(Relaxed) {
         println!("@{m}");
+    }
+}
+
+/// how far along it is, for the progress squares: which stage, how much of that is done, and the same in words
+fn at(stage: usize, part: f32, words: impl std::fmt::Display) {
+    static LAST: Mutex<Option<(usize, Instant)>> = Mutex::new(None);
+    if !UI.load(Relaxed) {
+        return;
+    }
+    let mut last = LAST.lock().unwrap();
+    // nobody reads faster than this
+    if last.is_none_or(|(s, t)| s != stage || t.elapsed().as_millis() > 100) {
+        *last = Some((stage, Instant::now()));
+        tell(format_args!("at {stage} {} {words}", (part.clamp(0.0, 1.0) * 1000.0) as u32));
     }
 }
 
@@ -63,28 +77,34 @@ pub fn run(mut args: Vec<String>) {
         args.drain(i..i + 2);
     }
     UI.store(args.iter().any(|a| a == "--ui"), Relaxed);
-    let a: Vec<&String> = args.iter().filter(|a| *a != "-v" && *a != "--ui").collect();
+    let a: Vec<&String> = args.iter().filter(|a| !matches!(a.as_str(), "-v" | "--ui" | "--look")).collect();
     if a.is_empty() {
-        eprintln!("usage: unmeta <any.apk>    (just says what's in there)\n       unmeta <unity game.apk>... <out.dat> [-v] [-t minutes] [-m version]\n       unmeta <any other app.apk>... <out.zip> [-v] [-t minutes]\n       unmeta <libil2cpp.so> <global-metadata.dat> <out.dat> [-v] [-m version]");
+        eprintln!("usage: unmeta <any.apk>    (just says what's in there. several split ones: add --look)\n       unmeta <unity game.apk>... <out.dat> [-v] [-t minutes] [-m version]\n       unmeta <any other app.apk>... <out.zip> [-v] [-t minutes]\n       unmeta <libil2cpp.so> <global-metadata.dat> <out.dat> [-v] [-m version]");
         exit(2)
     }
     let read = |p: &str| fs::read(p).unwrap_or_else(|e| die(format!("{p}: {e}")));
     // apks can be gigabytes and we need a few MB of it. mapping is only unsafe if somebody changes the file while we read
     let map = |p: &str| fs::File::open(p).and_then(|f| unsafe { memmap2::Mmap::map(&f) }).unwrap_or_else(|e| die(format!("{p}: {e}")));
-    if let [one] = a[..] {
-        let b = map(one);
-        if !apk::is_zip(&b) {
-            die(format!("{one} isn't an apk"));
+    if a.len() == 1 || args.iter().any(|a| a == "--look") {
+        let b: Vec<_> = a.iter().map(|p| map(p)).collect();
+        if let Some(i) = b.iter().position(|b| !apk::is_app(b)) {
+            die(format!("{} isn't an apk", a[i]));
         }
-        return println!("{}", apk::look(&[b]).unwrap_or_else(|e| die(e)).join("\n"));
+        return println!("{}", apk::look(&b).unwrap_or_else(|e| die(e)).join("\n"));
     }
     let t0 = Instant::now();
     let (out, files) = a.split_last().unwrap();
+    if fs::metadata(out).is_ok() && matches!(apk::ext(&out.to_lowercase()), "apk" | "xapk" | "apks" | "apkm" | "obb" | "pck" | "so") {
+        die(format!("{out} is where it would save, and it's not writing over an app. put the output name last"));
+    }
     let apks: Vec<_> = files.iter().map(|p| map(p)).collect();
+    let unity = !apks.iter().all(|b| apk::is_app(b)) || apk::is_il2cpp(&apks).unwrap_or_else(|e| die(e));
+    tell(if unity { "stages Read|Find loader|Decrypt|Rebuild" } else { "stages Read|Find key|Unlock" });
+    at(1, 0.0, "reading the app");
     let (so, meta) = match apks.iter().position(|b| !apk::is_app(b)) {
         None => {
             println!("{}", apk::look(&apks).unwrap_or_else(|e| die(e)).join("\n"));
-            if !apk::is_il2cpp(&apks).unwrap_or_else(|e| die(e)) {
+            if !unity {
                 let (n, left) = unlock::run(&apks, std::path::Path::new(out), verbose).unwrap_or_else(|e| die(e));
                 return println!("ok, unlocked {n} file{}{} in {:.2}s -> {out}", if n == 1 { "" } else { "s" }, if left > 0 { format!(", {left} still locked") } else { String::new() }, t0.elapsed().as_secs_f32());
             }
@@ -138,7 +158,6 @@ pub fn run(mut args: Vec<String>) {
     let mut emu = emu::Emu::new(&e, &meta).unwrap_or_else(|x| die(x));
     let how = |shortcut, watch| emu::How { shortcut, watch };
     // cheapest first, most games are done after the first one
-    let mut told = t0;
     let tries = [how(true, false), how(false, false), how(true, true), how(false, true)];
     let (mut last_asker, mut wild, mut early) = (None, false, true);
     for (rank, f, how) in c.iter().enumerate().flat_map(|(i, f)| tries.map(|h| (i, *f, h))) {
@@ -148,10 +167,8 @@ pub fn run(mut args: Vec<String>) {
                 println!("none of those worked, trying all {} other functions", c.len() - good);
             }
         }
-        if told.elapsed().as_millis() > 100 {
-            tell(format_args!("try {} {}", rank + 1, if rank < good { good } else { c.len() }));
-            told = Instant::now();
-        }
+        let of = if rank < good { good } else { c.len() };
+        at(2, rank as f32 / of as f32, format_args!("trying function {} of {of}", rank + 1));
         if t0.elapsed().as_secs() > max_time() {
             gave_up = format!("\n       (stopped after {rank} of {} functions, {} minutes is the limit)", c.len(), max_time() / 60);
             break;
@@ -163,6 +180,7 @@ pub fn run(mut args: Vec<String>) {
         if last_asker != Some(f) || !how.shortcut && !early {
             continue;
         }
+        at(3, 0.0, "running the game's own loader");
         let Some(r) = emu.run(f, how).unwrap_or_else(|x| die(x)) else {
             early = true;
             continue;
@@ -178,6 +196,7 @@ pub fn run(mut args: Vec<String>) {
         if r.max_alloc > 4 * meta.len() as u64 {
             packed = true;
         }
+        at(4, 0.0, "putting the file back together");
         for b in &r.images {
             let Ok(s) = layout::solve(b, Some(&[]), &[], only) else { continue };
             if !s.failed.is_empty() {
