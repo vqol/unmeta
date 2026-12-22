@@ -64,6 +64,16 @@ const STREAMS: usize = 16;
 /// shorter than this is noise
 const MIN_STREAM: u64 = 64;
 
+struct Unzip {
+    z: Box<InflateState>,
+    /// gzip has a few bytes in front (kept here til there's enough of them) and 8 behind it
+    front: Option<Vec<u8>>,
+    behind: usize,
+    /// can be both, the first byte says which
+    either: bool,
+    done: bool,
+}
+
 struct State {
     imports: Vec<String>,
     funcs: HashSet<u64>,
@@ -81,7 +91,7 @@ struct State {
     files: Vec<u64>,
     sizes: HashMap<u64, u64>,
     /// open zlib streams by where the game keeps its struct
-    unzips: HashMap<u64, Box<InflateState>>,
+    unzips: HashMap<u64, Unzip>,
     /// who to go back to once a func that android was asked to call is done: x19-x29, lr, sp
     back: Vec<Vec<u64>>,
     /// just checking who asks for the file, stop as soon as someone does
@@ -297,14 +307,15 @@ fn zlib_import(uc: &mut Unicorn<State>, name: &str, [a, b, c, d]: [u64; 4]) -> O
             }
         }
         "inflateInit_" | "inflateInit2_" => {
-            // negative = no header. gzip (16+) isn't done yet
+            // negative = no header, 16 more = gzip, 32 more = gzip or zlib
             let bits = if name == "inflateInit_" { 15 } else { b as i32 };
-            if bits > 47 || (16..32).contains(&bits) {
+            if bits > 47 {
                 return Some(-2i32 as u32 as u64);
             }
+            let format = if bits < 0 || bits >= 16 { DataFormat::Raw } else { DataFormat::Zlib };
             let s = uc.get_data_mut();
             if s.unzips.len() < 64 {
-                s.unzips.insert(a, InflateState::new_boxed(if bits < 0 { DataFormat::Raw } else { DataFormat::Zlib }));
+                s.unzips.insert(a, Unzip { z: InflateState::new_boxed(format), front: (bits >= 16).then(Vec::new), behind: if bits >= 16 { 8 } else { 0 }, either: bits >= 32, done: false });
             }
             put(uc, a + 16, &[0; 8]);
             put(uc, a + 40, &[0; 8]);
@@ -319,8 +330,26 @@ fn zlib_import(uc: &mut Unicorn<State>, name: &str, [a, b, c, d]: [u64; 4]) -> O
             let mut out = vec![0; room.min(v.len() as u64 * 1032 + 0x10000) as usize];
             // miniz takes a break every 32 KB, real zlib only stops when it's out of input or room
             let (mut i, mut o) = (0, 0);
-            let status = loop {
-                let r = inflate(&mut z, &v[i..], &mut out[o..], MZFlush::None);
+            if let Some(mut front) = z.front.take() {
+                if z.either && front.is_empty() && v.first().is_some_and(|x| *x != 0x1f) {
+                    (z.z, z.behind) = (InflateState::new_boxed(DataFormat::Zlib), 0);
+                } else {
+                    let mut whole = false;
+                    while !whole && i < v.len() && front.len() < 4096 {
+                        front.push(v[i]);
+                        i += 1;
+                        whole = crate::unlock::gzip_head(&front).is_some();
+                    }
+                    if !front.starts_with(&[0x1f, 0x8b, 8][..front.len().min(3)]) || front.len() >= 4096 {
+                        return Some(DATA_ERROR);
+                    }
+                    if !whole {
+                        z.front = Some(front);
+                    }
+                }
+            }
+            let status = if z.done || z.front.is_some() { Ok(MZStatus::Ok) } else { loop {
+                let r = inflate(&mut z.z, &v[i..], &mut out[o..], MZFlush::None);
                 i += r.bytes_consumed;
                 o += r.bytes_written;
                 match r.status {
@@ -329,6 +358,16 @@ fn zlib_import(uc: &mut Unicorn<State>, name: &str, [a, b, c, d]: [u64; 4]) -> O
                     Err(MZError::Buf) if i + o > 0 => break Ok(MZStatus::Ok),
                     x => break x,
                 }
+            } };
+            z.done |= status == Ok(MZStatus::StreamEnd);
+            let status = match status {
+                // a checksum and the size. nobody has to check those here, the metadata has to add up anyway
+                Ok(_) if z.done => {
+                    let n = z.behind.min(v.len() - i);
+                    (i, z.behind) = (i + n, z.behind - n);
+                    Ok(if z.behind == 0 { MZStatus::StreamEnd } else { MZStatus::Ok })
+                }
+                x => x,
             };
             uc.get_data_mut().unzips.insert(a, z);
             let (i, o) = (i as u64, o as u64);
