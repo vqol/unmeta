@@ -149,12 +149,13 @@ impl Look {
 
     /// one of a few, all visible
     pub fn choice(&self, ui: &mut Ui, names: &[&str], now: &mut usize) {
-        let (all, _) = ui.allocate_exact_size(vec2(ui.available_width().min(420.0), 48.0), Sense::hover());
+        let (all, me) = ui.allocate_exact_size(vec2(ui.available_width().min(420.0), 48.0), Sense::hover());
         ui.painter().rect_filled(all, CornerRadius::same(24), self.high);
         let w = (all.width() - 8.0) / names.len() as f32;
         for (i, s) in names.iter().enumerate() {
             let r = Rect::from_min_size(all.min + vec2(4.0 + w * i as f32, 4.0), vec2(w, 40.0));
-            let resp = ui.interact(r, ui.id().with(("choice", s)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            // not ui.id(), that one's the same in every card
+            let resp = ui.interact(r, me.id.with(i), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, i == *now, *s));
             let on = i == *now;
             ui.painter().rect_filled(r, CornerRadius::same(20), self.press(ui, &resp, if on { self.accent } else { self.high }));
