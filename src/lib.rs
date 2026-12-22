@@ -13,6 +13,7 @@ mod link;
 mod phone;
 mod proof;
 mod schema;
+mod source;
 mod unlock;
 pub mod update;
 
@@ -27,6 +28,8 @@ static UI: AtomicBool = AtomicBool::new(false);
 static READABLE: AtomicBool = AtomicBool::new(false);
 /// --assets: pictures, models and sounds too
 static ASSETS: AtomicBool = AtomicBool::new(false);
+/// --source: real code, with jadx's help
+static SOURCE: AtomicBool = AtomicBool::new(false);
 
 /// a stage that has other work in it with stages of its own. 0 = none
 static HOLD: AtomicUsize = AtomicUsize::new(0);
@@ -270,7 +273,8 @@ pub fn run(mut args: Vec<String>) {
     UI.store(args.iter().any(|a| a == "--ui"), Relaxed);
     READABLE.store(args.iter().any(|a| a == "--readable"), Relaxed);
     ASSETS.store(args.iter().any(|a| a == "--assets"), Relaxed);
-    let a: Vec<&String> = args.iter().filter(|a| !matches!(a.as_str(), "-v" | "--ui" | "--look" | "--skip-locked" | "--readable" | "--assets")).collect();
+    SOURCE.store(args.iter().any(|a| a == "--source"), Relaxed);
+    let a: Vec<&String> = args.iter().filter(|a| !matches!(a.as_str(), "-v" | "--ui" | "--look" | "--skip-locked" | "--readable" | "--assets" | "--source")).collect();
     if a.is_empty() {
         eprintln!("usage: unmeta <any.apk>    (just says what's in there. several split ones: add --look)\n       unmeta <any.apk>... <folder> [-v] [-t minutes] [-m version] [--skip-locked]    (everything it runs, unlocked)\n       unmeta <unity game.apk>... <out.dat> [-v] [-t minutes] [-m version]\n       unmeta <any other app.apk>... <out.zip> [-v] [-t minutes]\n       unmeta <libil2cpp.so> <global-metadata.dat> <out.dat> [-v] [-m version]\n       unmeta --update    (is there a newer one?)");
         exit(2)
@@ -298,6 +302,9 @@ pub fn run(mut args: Vec<String>) {
     }
     if ASSETS.load(Relaxed) && !folder {
         die("--assets needs a folder to put them in, so the output name can't end in .dat or .zip");
+    }
+    if SOURCE.load(Relaxed) && !folder {
+        die("--source needs a folder to put the code in, so the output name can't end in .dat or .zip");
     }
     if folder {
         code::Folder::free(path).unwrap_or_else(|e| die(e));

@@ -218,3 +218,34 @@ fn unity_assets() {
         }
     }
 }
+
+/// jadx itself is only tried when it's here: JADX=/where/it/is. everybody else gets a pretend one
+#[cfg(unix)]
+#[test]
+fn java_through_jadx() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = fake("js");
+    let save = |jadx: &str, to: &str| {
+        let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).args([&d.join("app.apk"), &d.join(to)]).arg("--source").env("JADX", jadx).output().unwrap();
+        assert!(o.status.success(), "{o:?}");
+        assert!(!d.join(format!("{to}.part")).exists());
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    let pretend = |name: &str, code: &str| {
+        let p = d.join(name);
+        // the 5th one is where it goes, the .dex files are behind the 7th
+        fs::write(&p, format!("#!/bin/sh\nto=$5; shift 7\n{code}")).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        p.display().to_string()
+    };
+    let write = "mkdir -p $to/a && printf 'class B {}' > $to/a/B.java && printf 'progress: 1 of 2 (50%%)\\r'";
+    let said = save(&pretend("good", &format!("{write}; head -c 3 $1 > $to/a/got.java")), "one");
+    assert!(said.contains("--source: 2 java files\n"), "{said}");
+    assert_eq!(files(&d.join("one/source")).into_iter().collect::<Vec<_>>(), [("java/a/B.java".into(), b"class B {}".to_vec()), ("java/a/got.java".into(), b"dex".to_vec())]);
+    // quit halfway: the rest still gets saved, but nothing that looks like all of the code
+    let said = save(&pretend("bad", &format!("{write}; exit 1")), "two");
+    assert!(said.contains("stopped in the middle") && files(&d.join("two")).keys().all(|f| !f.starts_with("source")), "{said}");
+    let said = save(&pretend("some", &format!("{write}; echo '// Method not decompiled: x' >> $to/a/B.java; exit 3")), "three");
+    assert!(said.contains("1 java files. jadx couldn't do 1 methods"), "{said}");
+    assert!(save("/not/there", "four").contains("isn't installed"));
+}

@@ -132,6 +132,14 @@ pub fn copy(apks: &[impl Deref<Target = [u8]>], to: &mut Folder, step: usize) ->
             println!("assets: stopped early, {e}");
         }
     }
+    if crate::SOURCE.load(std::sync::atomic::Ordering::Relaxed) {
+        // same here
+        match crate::source::java(&to.part, step) {
+            Ok(Some(what)) => println!("--source: {what}"),
+            Ok(None) => println!("--source: no java code in this one"),
+            Err(e) => println!("--source: {e}"),
+        }
+    }
     Ok(())
 }
 
