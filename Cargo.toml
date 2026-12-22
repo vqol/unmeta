@@ -7,6 +7,7 @@ repository = "https://github.com/vqol/unmeta"
 description = "Recovers encrypted IL2CPP metadata by letting the game decrypt it in an emulator"
 
 [dependencies]
+memmap2 = "0.9"
 miniz_oxide = "0.9"
 unicorn-engine = { version = "2", default-features = false, features = ["arch_aarch64"] }
 

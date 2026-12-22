@@ -15,6 +15,9 @@ build it yourself. macs block apps that aren't signed, so there run `xattr -d co
 cargo build --release          # needs cmake, first build ~1 min
 ./target/release/unmeta game.apk out.dat [-v] [-m version]
 
+# a split game, any order
+./target/release/unmeta base.apk split_config.arm64_v8a.apk out.dat
+
 # or if you already have the two files
 ./target/release/unmeta libil2cpp.so global-metadata.dat out.dat
 ```
@@ -43,8 +46,7 @@ header doesn't say which, you have to.
 ## apks
 
 normal apks, split ones (`.xapk`, `.apks`), and apks with zip headers broken on purpose so tools can't open them, like
-saying every file has a password. all tested with fake apks that `cargo test` builds, not store ones yet. with loose
-split apks, zip `base.apk` and `split_config.arm64_v8a.apk` together and give it that.
+saying every file has a password. all tested with fake apks that `cargo test` builds, not store ones yet.
 
 ## versions
 
