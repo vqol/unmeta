@@ -85,7 +85,7 @@ function Install-Unmeta([bool]$small, [string]$here) {
         }
         if (-not $env:LIBCLANG_PATH) {
             Get-Tool libclang '18.1.1' 'https://files.pythonhosted.org/packages/0b/2d/3f480b1e1d31eb3d6de5e3ef641954e5c67430d5ac93b7fa7e07589576c7/libclang-18.1.1-py2.py3-none-win_amd64.whl' '4dd2d3b82fab35e2bf9ca717d7b63ac990a3519c7e312f19fa8e86dcc712f7fb'
-            $env:LIBCLANG_PATH = Join-Path $tools 'libclang\clang\native'
+            $env:LIBCLANG_PATH = Join-Path $tools 'libclang\libclang-18.1.1.data\platlib\clang\native'
         }
         if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
             Say 'getting rust'

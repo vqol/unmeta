@@ -7,11 +7,15 @@
 
 no() { echo "✗ $1" >&2; exit 1; }
 
-# the emulator's build reads c headers with this. it's only a library, so there's no command to look for
+# the emulator's build reads c headers with clang's library, and that one needs clang's own headers. there can be one without the other
 libclang() {
-    local f
-    for f in "$LIBCLANG_PATH"/libclang* /usr/lib/llvm*/lib/libclang[-.]*so* /usr/lib/llvm/*/lib*/libclang[-.]*so* /usr/lib*/libclang[-.]*so* /usr/lib/*-linux-gnu/libclang[-.]*so* /usr/local/lib/libclang[-.]*so*; do
-        [ -e "$f" ] && return
+    local f h
+    [ -n "$LIBCLANG_PATH" ] && return
+    for h in /usr/lib*/clang/*/include/stdbool.h /usr/lib*/llvm*/lib*/clang/*/include/stdbool.h /usr/lib/llvm/*/lib*/clang/*/include/stdbool.h; do
+        [ -e "$h" ] || continue
+        for f in /usr/lib*/llvm*/lib*/libclang[-.]*so* /usr/lib/llvm/*/lib*/libclang[-.]*so* /usr/lib*/libclang[-.]*so* /usr/lib/*-linux-gnu/libclang[-.]*so*; do
+            [ -e "$f" ] && return
+        done
     done
     return 1
 }
@@ -31,7 +35,7 @@ basics() {
     libclang || missing="$missing libclang"
     [ -n "$missing" ] || return 0
     if command -v apt-get >/dev/null; then get="apt-get update -q && apt-get install -y -q git curl ca-certificates tar build-essential libclang-dev"
-    elif command -v dnf >/dev/null; then get="dnf install -y git curl tar make gcc gcc-c++ clang-libs clang-resource-filesystem"
+    elif command -v dnf >/dev/null; then get="dnf install -y git curl tar make gcc gcc-c++ clang"
     elif command -v pacman >/dev/null; then 
         # a fresh one has no list of packages yet. an old list isn't touched, arch breaks when only some things get updated
         get="ls /var/lib/pacman/sync/*.db >/dev/null 2>&1 || pacman -Sy; pacman -S --needed --noconfirm git curl tar base-devel clang"
@@ -351,6 +355,9 @@ build() {
     # unicorn's build gives up without pkg-config, and a mac doesn't come with one. all it wants to know is if unicorn
     # is installed already, and "false" says no to everything
     command -v pkg-config >/dev/null || export PKG_CONFIG=false
+    # newer gcc leaves the emulator's biggest atomics to a library of its own. not everybody has that one, and older ones don't need it
+    if [ "$os" = Linux ] && echo 'int main(void) { return 0; }' | cc -x c - -o "$log.try" -latomic 2>/dev/null; then export RUSTFLAGS="$RUSTFLAGS -C link-arg=-latomic"; fi
+    rm -f "$log.try"
     # cargo counts for us when it thinks somebody's looking
     CARGO_TERM_PROGRESS_WHEN=always CARGO_TERM_PROGRESS_WIDTH=100 CARGO_TERM_COLOR=never CARGO_PROFILE_RELEASE_STRIP=symbols \
         cargo build --release --locked -p unmeta -p unmeta-desktop >"$log" 2>&1 </dev/null & job=$!
