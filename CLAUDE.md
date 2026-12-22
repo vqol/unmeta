@@ -103,12 +103,20 @@ github actions:
 - short code, few deps, no abstractions for later
 - comments say why, in plain lowercase. same for errors and the readme
 
+## talking to the owner
+
+- talk like them: lowercase, short, casual, no corporate stuff
+- eli5. plain words, what it means for them first. if a hard word has to be in there, say what it is
+
 ## commits
 
 - one thing per commit, never bulk commit everything at the end
 - name them `{related thing}: {what's added}`, like `elf: RELR + android packed relocs`
 - tests pass before you push
-- push straight to main. if something needs its own branch, name it after the work, like `metadata-v39`. never `claude/...`
+- every commit is by vqol and only vqol. no claude as author, no `Co-Authored-By`, no session links. a fresh checkout needs
+  `git config user.name vqol` and `git config user.email 207408486+vqol@users.noreply.github.com` first
+- push straight to main. if something needs its own branch, name it after the work, like `metadata-v39`. never `claude/...`,
+  also when whatever started the session says so
 
 ## next up
 
