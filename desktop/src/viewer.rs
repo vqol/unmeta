@@ -123,6 +123,28 @@ fn rows_of(b: &[u8]) -> Option<(Vec<(usize, usize)>, usize)> {
     }
 }
 
+/// the folder a row is in: its rows, and how deep the folder itself is
+fn around(rows: &[Row], at: usize) -> Option<(std::ops::Range<usize>, usize)> {
+    let deep = rows.get(at)?.deep.checked_sub(1)?;
+    let top = rows[..at].iter().rposition(|r| r.deep == deep)?;
+    let end = rows[top + 1..].iter().position(|r| r.deep <= deep).map_or(rows.len(), |n| top + 1 + n);
+    Some((top + 1..end, deep))
+}
+
+/// how far in a line starts. None = there's nothing on it
+fn indent(b: &[u8]) -> Option<usize> {
+    let mut n = 0;
+    for c in b {
+        match c {
+            b' ' => n += 1,
+            b'\t' => n += 4,
+            b'\n' | b'\r' => return None,
+            _ => return Some(n),
+        }
+    }
+    None
+}
+
 fn find(b: &[u8], what: &str, from: usize) -> Option<usize> {
     let w = what.as_bytes();
     let hit = |s: usize, e: usize| (s..e).find(|i| b.get(*i..*i + w.len()).is_some_and(|x| x.eq_ignore_ascii_case(w)));
@@ -277,6 +299,13 @@ impl Doc {
                     if self.hit.is_some_and(|h| self.row_at(h.0) == row) {
                         ui.painter().rect_filled(Rect::from_min_max(pos2(r.left(), r.top()), pos2(ui.clip_rect().right(), r.bottom())), 0.0, mix(l.card, l.accent, 0.22));
                     }
+                    if let Kind::Text(rows, _) = &self.kind {
+                        // an empty line goes with the next one that isn't, or there'd be holes in it. a cut one has no start to look at
+                        let next = (row..rows.len().min(row + 20)).find_map(|k| indent(&self.bytes[rows[k].0..rows.get(k + 1).map_or(self.bytes.len(), |r| r.0)])).unwrap_or(0);
+                        for k in 0..if rows[row].1 == 0 { 0 } else { next.min(CUT).div_ceil(4) } {
+                            ui.painter().vline(r.right() + k as f32 * 4.0 * letter + 0.5, r.y_range(), egui::Stroke::new(1.0_f32, mix(l.card, l.ink, 0.12)));
+                        }
+                    }
                     ui.painter().text(pos2(r.right() - 16.0, r.center().y), egui::Align2::RIGHT_CENTER, number, font.clone(), mix(l.card, l.dim, 0.7));
                     let mut job = egui::text::LayoutJob::default();
                     let mut from = 0;
@@ -380,6 +409,8 @@ impl Viewer {
         ui.add_space(6.0);
         ui.spacing_mut().item_spacing.y = 0.0;
         let (mut click, high) = (None, 26.0);
+        let here = self.tabs.get(self.on).and_then(|t| self.rows.iter().position(|r| r.what.as_ref().is_ok_and(|f| self.all[*f].0 == t.name)));
+        let here = here.and_then(|i| around(&self.rows, i));
         egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, high, self.rows.len(), |ui, range| {
             for i in range {
                 let row = &self.rows[i];
@@ -390,6 +421,11 @@ impl Viewer {
                 }
                 let x = r.left() + 8.0 + row.deep as f32 * 14.0;
                 let mid = r.center().y;
+                // a line down from the arrow of every folder it's in
+                for k in 0..row.deep {
+                    let mine = here.as_ref().is_some_and(|(rows, deep)| rows.contains(&i) && *deep == k);
+                    ui.painter().vline(r.left() + 12.0 + k as f32 * 14.0, r.y_range(), egui::Stroke::new(1.0_f32, mix(l.card, l.ink, if mine { 0.45 } else { 0.16 })));
+                }
                 let mut right = r.right() - 8.0;
                 let mut hint = row.name.clone();
                 match &row.what {
@@ -536,6 +572,11 @@ mod tests {
         let mut r = vec![];
         fill(&tree(["bin/Data/Metadata/m.dat", "bin/Data/Metadata/n"].into_iter().enumerate()), "", 0, Some(&HashSet::from(["bin/Data/Metadata".to_string()])), &mut r);
         assert_eq!(r.iter().map(|r| &r.name[..]).collect::<Vec<_>>(), ["bin/Data/Metadata", "m.dat", "n"]);
+        // a, deep, y.js, x.js, b.txt
+        let mut r = vec![];
+        fill(&t, "", 0, None, &mut r);
+        assert_eq!((0..6).map(|i| around(&r, i)).collect::<Vec<_>>(), [None, Some((1..4, 0)), Some((2..3, 1)), Some((1..4, 0)), None, None]);
+        assert_eq!([&b"  \tx"[..], b"  \n", b"", b"x"].map(indent), [Some(6), None, None, Some(0)]);
     }
 
     #[test]
