@@ -1,0 +1,28 @@
+name: a game doesn't work
+description: unmeta gave an error, or the file it made is wrong
+body:
+  - type: markdown
+    attributes:
+      value: "**don't upload game files.** no apk, .so or .dat, and no links to them. the log is enough to start with."
+  - type: input
+    id: version
+    attributes:
+      label: unmeta version
+      placeholder: v0.1.0
+    validations: { required: true }
+  - type: input
+    id: unity
+    attributes:
+      label: unity version, if you know it
+      placeholder: 2022.3.35f1
+  - type: textarea
+    id: log
+    attributes:
+      label: the log
+      description: run it again with `-v` at the end and paste everything it prints. your folder names can show up in there, so check first
+      render: text
+    validations: { required: true }
+  - type: textarea
+    id: more
+    attributes:
+      label: anything else?
