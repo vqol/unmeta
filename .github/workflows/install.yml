@@ -85,6 +85,10 @@ jobs:
           if ($s -eq $t) { throw 'nothing to replace' }
           Set-Content -Encoding ascii install.ps1 $t
           Remove-Item -Recurse -Force "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup" -ErrorAction SilentlyContinue
+          # github's computers have lots that a normal pc doesn't
+          $env:LIBCLANG_PATH = $null
+          foreach ($d in 'LLVM', 'CMake') { if (Test-Path "C:\Program Files\$d") { Rename-Item "C:\Program Files\$d" "$d-hidden" } }
+          Get-Command ninja, cmake, cargo -All -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "hiding $($_.Source)"; Remove-Item -Force $_.Source }
           powershell -ExecutionPolicy Bypass -File install.ps1
           if ($LASTEXITCODE) { throw 'install failed' }
           if (-not (Test-Path "$([Environment]::GetFolderPath('Programs'))\unmeta.lnk")) { throw 'no start menu entry' }

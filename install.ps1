@@ -60,7 +60,7 @@ function Install-Unmeta([bool]$small, [string]$here) {
     if (-not (Test-Path $tar)) { throw 'needs windows 10 from 2018 or newer' }
     if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
     New-Item -ItemType Directory -Force $tmp | Out-Null
-    $old = @{ path = $env:Path; flags = $env:RUSTFLAGS; strip = $env:CARGO_PROFILE_RELEASE_STRIP; target = $env:CARGO_TARGET_DIR; at = Get-Location }
+    $old = @{ path = $env:Path; flags = $env:RUSTFLAGS; strip = $env:CARGO_PROFILE_RELEASE_STRIP; target = $env:CARGO_TARGET_DIR; clang = $env:LIBCLANG_PATH; at = Get-Location }
     try {
         # what it needs
         if (-not (Find-Compiler)) {
@@ -76,6 +76,16 @@ function Install-Unmeta([bool]$small, [string]$here) {
         $env:Path = "$env:USERPROFILE\.cargo\bin;$tools\cmake\bin;$env:Path"
         if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
             Get-Tool cmake '3.31.10' 'https://cmake.org/files/v3.31/cmake-3.31.10-windows-x86_64.zip' '13d1a463d7130df5339baedd63d8ae990aaf385062b2f42f372796143ae94086'
+        }
+        # the emulator's build wants these two. the smallest place that has them ready is python's package site
+        if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            Get-Tool ninja '1.13.2' 'https://files.pythonhosted.org/packages/3f/dd/3766b5f4d32e8a9b97d195496b0b01fbbe2e1a41669dab0cd6492a6ce199/ninja-1.13.2-py3-none-win_amd64.whl' '1293f4078278b70d0ee4b6cc8f3a9e030656c9b2f59909970343c4fe76070118'
+            $n = Get-ChildItem -Recurse (Join-Path $tools 'ninja') -Filter ninja.exe | Select-Object -First 1
+            $env:Path = "$($n.DirectoryName);$env:Path"
+        }
+        if (-not $env:LIBCLANG_PATH) {
+            Get-Tool libclang '18.1.1' 'https://files.pythonhosted.org/packages/0b/2d/3f480b1e1d31eb3d6de5e3ef641954e5c67430d5ac93b7fa7e07589576c7/libclang-18.1.1-py2.py3-none-win_amd64.whl' '4dd2d3b82fab35e2bf9ca717d7b63ac990a3519c7e312f19fa8e86dcc712f7fb'
+            $env:LIBCLANG_PATH = Join-Path $tools 'libclang\clang\native'
         }
         if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
             Say 'getting rust'
@@ -142,7 +152,7 @@ function Install-Unmeta([bool]$small, [string]$here) {
         }
     } finally {
         Set-Location $old.at
-        $env:Path = $old.path; $env:RUSTFLAGS = $old.flags; $env:CARGO_PROFILE_RELEASE_STRIP = $old.strip; $env:CARGO_TARGET_DIR = $old.target
+        $env:Path = $old.path; $env:RUSTFLAGS = $old.flags; $env:CARGO_PROFILE_RELEASE_STRIP = $old.strip; $env:CARGO_TARGET_DIR = $old.target; $env:LIBCLANG_PATH = $old.clang
         Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
     }
     Write-Host ''; Write-Host '  unmeta is installed' -ForegroundColor Cyan; Write-Host ''

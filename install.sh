@@ -7,6 +7,15 @@
 
 no() { echo "✗ $1" >&2; exit 1; }
 
+# the emulator's build reads c headers with this. it's only a library, so there's no command to look for
+libclang() {
+    local f
+    for f in "$LIBCLANG_PATH"/libclang* /usr/lib/llvm*/lib/libclang[-.]*so* /usr/lib/llvm/*/lib*/libclang[-.]*so* /usr/lib*/libclang[-.]*so* /usr/lib/*-linux-gnu/libclang[-.]*so* /usr/local/lib/libclang[-.]*so*; do
+        [ -e "$f" ] && return
+    done
+    return 1
+}
+
 # what the system itself has to have. everything else gets its own folder and nobody has to be admin for it
 basics() {
     if [ "$(uname -s)" = Darwin ]; then
@@ -19,11 +28,14 @@ basics() {
     fi
     local c missing= root= get
     for c in git curl tar make cc c++; do command -v $c >/dev/null || missing="$missing $c"; done
+    libclang || missing="$missing libclang"
     [ -n "$missing" ] || return 0
-    if command -v apt-get >/dev/null; then get="apt-get update -q && apt-get install -y -q git curl ca-certificates tar build-essential"
-    elif command -v dnf >/dev/null; then get="dnf install -y git curl tar make gcc gcc-c++"
-    elif command -v pacman >/dev/null; then get="pacman -S --needed --noconfirm git curl tar base-devel"
-    elif command -v zypper >/dev/null; then get="zypper --non-interactive install git curl tar gzip make gcc gcc-c++"
+    if command -v apt-get >/dev/null; then get="apt-get update -q && apt-get install -y -q git curl ca-certificates tar build-essential libclang-dev"
+    elif command -v dnf >/dev/null; then get="dnf install -y git curl tar make gcc gcc-c++ clang-libs clang-resource-filesystem"
+    elif command -v pacman >/dev/null; then 
+        # a fresh one has no list of packages yet. an old list isn't touched, arch breaks when only some things get updated
+        get="ls /var/lib/pacman/sync/*.db >/dev/null 2>&1 || pacman -Sy; pacman -S --needed --noconfirm git curl tar base-devel clang"
+    elif command -v zypper >/dev/null; then get="zypper --non-interactive install git curl tar gzip make gcc gcc-c++ clang-devel"
     else no "needs these, and doesn't know how to get them on this system:$missing"; fi
     echo "getting what's missing from your system:$missing"
     if [ "$(id -u)" != 0 ]; then
@@ -31,7 +43,7 @@ basics() {
         root=sudo; echo "that needs your password, sudo asks for it"
     fi
     $root sh -c "$get" </dev/null || no "couldn't install those. try it yourself, then run this again:$missing"
-    for c in $missing; do command -v $c >/dev/null || no "still no $c, install that first"; done
+    for c in $missing; do [ $c = libclang ] && libclang || command -v $c >/dev/null || no "still no $c, install that first"; done
 }
 
 # not next to the code? then get the code first, and go on with the install.sh in there
