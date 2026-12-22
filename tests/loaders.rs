@@ -258,6 +258,42 @@ fn fake_apk(name: &str, version: &str) -> (PathBuf, impl Fn(&str) -> String, Vec
     (d, apk, want)
 }
 
+/// every number in the elf headers set to something stupid, one at a time
+#[test]
+fn broken_elf_headers() {
+    let (b, name) = (clean().1.clone(), "broken_elf");
+    exact(build(name, "in_place", &["-O2"], &xor(&b)), &b);
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let p = |n: &str| d.join(n).display().to_string();
+    let so = fs::read(p("game.so")).unwrap();
+    let u64at = |o: usize| u64::from_le_bytes(so[o..o + 8].try_into().unwrap()) as usize;
+    let headers = u64at(32)..u64at(32) + so[56] as usize * 56;
+    let segment = |kind: u8| headers.clone().step_by(56).find(|&h| so[h..h + 4] == [kind, 0xe5 * (kind > 9) as u8, 0x74 * (kind > 9) as u8, 0x64 * (kind > 9) as u8]).unwrap();
+    let (dynamic, unwind) = (segment(2), segment(0x50));
+    let mut spots: Vec<(usize, usize)> = (32..64).step_by(8).chain(headers.clone().step_by(8)).map(|o| (o, 8)).collect();
+    spots.extend((u64at(dynamic + 8)..u64at(dynamic + 8) + u64at(dynamic + 32)).skip(8).step_by(16).map(|o| (o, 8)));
+    spots.extend([(u64at(unwind + 8) + 8, 4), (u64at(unwind + 8) + 12, 4)]);
+    let (so, b, p, spots) = (&so, &b, &p, &spots);
+    std::thread::scope(|scope| {
+        for t in 0..4 {
+            scope.spawn(move || {
+                let (lib, out) = (p(&format!("bad{t}.so")), p(&format!("out{t}.dat")));
+                for &(o, n) in spots.iter().skip(t).step_by(4) {
+                    for x in [u64::MAX, u64::MAX - 7, 1 << 63, 0x7fff_ffff] {
+                        let mut bad = so.clone();
+                        bad[o..o + n].copy_from_slice(&x.to_le_bytes()[..n]);
+                        fs::write(&lib, bad).unwrap();
+                        match unmeta(&lib, &p("meta.dat"), &out) {
+                            Ok(got) => assert!(got == *b, "{o:#x} = {x:#x}: wrong file"),
+                            Err(said) => assert!(said.contains("error: ") && !said.contains("panicked"), "{o:#x} = {x:#x}: {said}"),
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
 #[test]
 fn encrypted_apks() {
     for v in ["24.4", "31", "108"] {

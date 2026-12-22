@@ -2,13 +2,13 @@
 use std::collections::HashMap;
 
 pub fn u32at(b: &[u8], o: usize) -> u32 {
-    b.get(o..o + 4).map_or(0, |s| u32::from_le_bytes(s.try_into().unwrap()))
+    b.get(o..).and_then(|b| b.get(..4)).map_or(0, |s| u32::from_le_bytes(s.try_into().unwrap()))
 }
 pub fn u64at(b: &[u8], o: usize) -> u64 {
-    b.get(o..o + 8).map_or(0, |s| u64::from_le_bytes(s.try_into().unwrap()))
+    b.get(o..).and_then(|b| b.get(..8)).map_or(0, |s| u64::from_le_bytes(s.try_into().unwrap()))
 }
 fn u16at(b: &[u8], o: usize) -> u16 {
-    b.get(o..o + 2).map_or(0, |s| u16::from_le_bytes(s.try_into().unwrap()))
+    b.get(o..).and_then(|b| b.get(..2)).map_or(0, |s| u16::from_le_bytes(s.try_into().unwrap()))
 }
 
 /// fake import stubs sit here, 16 bytes each
@@ -47,8 +47,9 @@ impl Elf {
         let (phoff, phsz, phn) = (u64at(b, 32) as usize, u16at(b, 54) as usize, u16at(b, 56) as usize);
         let ph: Vec<_> = (0..phn)
             .map(|i| {
-                let p = phoff + i * phsz;
-                (u32at(b, p), u32at(b, p + 4), u64at(b, p + 8), u64at(b, p + 16), u64at(b, p + 32), u64at(b, p + 40))
+                let p = phoff.saturating_add(i * phsz);
+                let at = |o| p.saturating_add(o);
+                (u32at(b, p), u32at(b, at(4)), u64at(b, at(8)), u64at(b, at(16)), u64at(b, at(32)), u64at(b, at(40)))
             })
             .collect();
         let top = ph.iter().filter(|p| p.0 == PT_LOAD).map(|p| p.3.saturating_add(p.5)).max().ok_or("no segments")?;
@@ -61,8 +62,8 @@ impl Elf {
             if t != PT_LOAD {
                 continue;
             }
-            let src = b.get(off as usize..(off + fsz) as usize).ok_or("segment runs past the file")?;
-            image.get_mut(va as usize..(va + fsz) as usize).ok_or("bad segment")?.copy_from_slice(src);
+            let src = b.get(off as usize..off.saturating_add(fsz) as usize).ok_or("segment runs past the file")?;
+            image.get_mut(va as usize..va.saturating_add(fsz) as usize).ok_or("bad segment")?.copy_from_slice(src);
             if flags & 1 != 0 {
                 exec.push((va, va + msz));
             }
@@ -70,14 +71,12 @@ impl Elf {
 
         let mut dy: HashMap<u64, u64> = HashMap::new();
         if let Some(d) = ph.iter().find(|p| p.0 == PT_DYNAMIC) {
-            let mut o = d.3 as usize;
-            loop {
+            for o in (d.3 as usize..image.len()).step_by(16) {
                 let (tag, val) = (u64at(&image, o), u64at(&image, o + 8));
                 if tag == 0 {
                     break;
                 }
                 dy.insert(tag, val);
-                o += 16;
             }
         }
         let g = |t: u64| dy.get(&t).copied().unwrap_or(0) as usize;
@@ -103,12 +102,12 @@ impl Elf {
             let val = match info & 0xffff_ffff {
                 RELATIVE => LOAD_BASE.wrapping_add(add), // relative
                 257 | 1025 | 1026 => {
-                    let s = symtab + (info >> 32) as usize * 24;
-                    let value = u64at(&image, s + 8);
-                    if u16at(&image, s + 6) != 0 {
+                    let s = symtab.saturating_add((info >> 32) as usize * 24);
+                    let value = u64at(&image, s.saturating_add(8));
+                    if u16at(&image, s.saturating_add(6)) != 0 {
                         LOAD_BASE.wrapping_add(value).wrapping_add(add)
                     } else {
-                        let n = strtab + u32at(&image, s) as usize;
+                        let n = strtab.saturating_add(u32at(&image, s) as usize);
                         let name = cstr(&image, n);
                         let k = *slot.entry(name.clone()).or_insert_with(|| {
                             imports.push(name);
@@ -128,7 +127,7 @@ impl Elf {
         let (at, size) = (g(25), g(27));
         let mut init: Vec<u64> = (at..at.saturating_add(size).min(image.len())).step_by(8).map(|o| u64at(&image, o)).collect();
         if g(12) != 0 {
-            init.insert(0, LOAD_BASE + g(12) as u64);
+            init.insert(0, LOAD_BASE.wrapping_add(g(12) as u64));
         }
         init.retain(|a| exec.iter().any(|x| (x.0..x.1).contains(&a.wrapping_sub(LOAD_BASE))));
 
@@ -136,10 +135,12 @@ impl Elf {
         if let Some(e) = ph.iter().find(|p| p.0 == PT_EH_FRAME) {
             let h = e.3 as usize;
             // v1 + udata4 count + datarel|sdata4 table, what lld/gold/bfd emit
-            if image.get(h) == Some(&1) && image.get(h + 2..h + 4) == Some(&[0x03, 0x3b]) {
-                for i in 0..u32at(&image, h + 8) as usize {
-                    let rel = u32at(&image, h + 12 + i * 8) as i32 as i64;
-                    starts.push((e.3 as i64 + rel) as u64);
+            let table = image.get(h..).unwrap_or(&[]);
+            if table.first() == Some(&1) && table.get(2..4) == Some(&[0x03, 0x3b]) {
+                // the count can lie, the space it has can't
+                for i in 0..(u32at(table, 8) as usize).min(table.len() / 8) {
+                    let rel = u32at(table, 12 + i * 8) as i32 as i64;
+                    starts.push(e.3.wrapping_add_signed(rel));
                 }
             }
         }
@@ -158,6 +159,7 @@ impl Elf {
         starts.sort_unstable();
         starts.dedup();
         let end = exec.iter().map(|x| x.1).max().unwrap_or(0);
+        starts.retain(|s| *s < end);
         let funcs = (0..starts.len()).map(|i| (starts[i], *starts.get(i + 1).unwrap_or(&end))).collect();
         Ok(Elf { image, funcs, imports, init })
     }
