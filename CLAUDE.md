@@ -13,6 +13,7 @@ cargo test --release       # needs clang + lld + python3, a few seconds
 
 | file | job |
 |---|---|
+| `src/apk.rs` | get the two files out of an apk / xapk, even when the zip is broken on purpose |
 | `src/elf.rs` | load the .so, apply relocs (normal, RELR, android packed), list funcs + constructors |
 | `src/find.rs` | rank funcs that decrypt in a loop, and whoever calls them |
 | `src/emu.rs` | scout every guess to see who asks for the metadata file, then run that one for real |
@@ -30,6 +31,7 @@ good to know:
 - 24.x are different layouts that all say 24 in the file, we try each one
 - v38+ headers have row counts, and index sizes depend on them. with a shuffled header the search works those out as it
   goes (`Sizes`, `decided_by`). v106 and v107 are the same layout, only the header or `-m` can tell them apart. v104-107 field defaults can end with a marker row
+- `tests/fake/apk.py` packs a fake loader + encrypted metadata into an apk. new zip trick = new kind in there
 - `tests/samples.sh` grabs real files (v24.4, v31, v106, v108) from cpp2il. trust those over any spec
 - other projects are fine to read for layouts, never copy their code (il2cppinspectorredux is agpl)
 
