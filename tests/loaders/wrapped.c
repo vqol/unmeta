@@ -5,10 +5,10 @@ void *dlopen(const char *, int); void *dlsym(void *, const char *); int uncompre
 typedef u8 *(*read_t)(const char *, u32 *);
 #ifdef HELP
 static read_t old;
-static u8 *mine(const char *n, u32 *len) { u8 *b = old(n, len); if (!b || *(u32 *)b != 0x58424b50) return b;
+static u8 *mine(const char *n, u32 *len) { u8 *b = old(n, len); while (b && *(u32 *)b == 0x58424b50) {   // a box can have another box in it
   u32 inside = *(u32 *)(b + 4), size = *(u32 *)(b + 8); u8 *t = malloc(size), *o = malloc(inside); u64 got = inside;
   for (u32 i = 0; i < size; i++) t[i] = b[12 + i] ^ (u8)(i * 13 + 5);
-  if (uncompress(o, &got, t, size)) return 0; free(t); free(b); *len = got; return o; }
+  if (uncompress(o, &got, t, size)) return 0; free(t); free(b); *len = got; b = o; } return b; }
 #ifdef LINKED   // the game asks this lib for the file by itself
 static NI u8 *plain(const char *n, u32 *len) { int f = open(n, 0); if (f < 0) return 0; u8 *b = malloc(BOX); *len = read(f, b, BOX); return b; }
 __attribute__((visibility("default"))) u8 *read_file(const char *n, u32 *len) { old = plain; return mine(n, len); }

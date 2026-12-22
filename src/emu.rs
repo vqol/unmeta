@@ -927,7 +927,10 @@ impl<'a> Emu<'a> {
         let mut unpacked: Vec<Buffer> = s.sizes.iter().filter(|(at, n)| **at >= self.heap && **n >= 4096 && **n <= MAX_HEAP && uc.mem_read_as_vec(**at, 64).is_ok_and(|b| !b.starts_with(raw) && b.iter().any(|x| *x != 0)))
             .map(|(at, n)| Buffer(*at, *n)).collect();
         unpacked.sort_by_key(|b| (std::cmp::Reverse(b.1), b.0));
-        unpacked.truncate(3);
+        // a box in a box in a box: the file is smaller than all of them, but it's one of the last things the game made
+        let mut rest = unpacked.split_off(unpacked.len().min(3));
+        rest.sort_by_key(|b| std::cmp::Reverse(b.0));
+        unpacked.extend(rest.into_iter().take(9));
         let max_alloc = s.max_alloc;
         Ok(Some(Run { asked, unpacked, early: uc.get_data().early, images, pieces, in_place, stopped, max_alloc }))
     }

@@ -476,8 +476,45 @@ fn loader_in_two_libs() {
 }
 
 fn wrap(from: &str, to: &str) {
-    let py = "import sys,zlib,struct; b=open(sys.argv[1],'rb').read(); z=zlib.compress(b); open(sys.argv[2],'wb').write(b'PKBX'+struct.pack('<II',len(b),len(z))+bytes(x^(i*13+5&255) for i,x in enumerate(z)))";
-    sh("python3", &["-c".into(), py.into(), from.into(), to.into()]);
+    wrap_with(from, to, 6);
+}
+
+/// squash 0 = the box is bigger than what's in it
+fn wrap_with(from: &str, to: &str, squash: u8) {
+    let py = "import sys,zlib,struct; b=open(sys.argv[1],'rb').read(); z=zlib.compress(b,int(sys.argv[3])); open(sys.argv[2],'wb').write(b'PKBX'+struct.pack('<II',len(b),len(z))+bytes(x^(i*13+5&255) for i,x in enumerate(z)))";
+    sh("python3", &["-c".into(), py.into(), from.into(), to.into(), squash.to_string()]);
+}
+
+/// a box in a box in a box, and the file in the last one is encrypted too
+#[test]
+fn wrapped_more_than_once() {
+    let want = &clean().1;
+    for (times, squash) in [(2, 6), (2, 0), (3, 0), (4, 0)] {
+        let d = dir(&format!("wrapped_{times}_{squash}"));
+        let p = |n: &str| d.join(n).display().to_string();
+        fs::write(p("0.dat"), xor(want)).unwrap();
+        for i in 0..times {
+            wrap_with(&p(&format!("{i}.dat")), &p(&format!("{}.dat", i + 1)), squash);
+        }
+        let meta = p(&format!("{times}.dat"));
+        libs(&d, "wrapped", &[format!("-DSIZE={}", want.len()), format!("-DBOX={}", fs::metadata(&meta).unwrap().len()), "-DINNER".into(), "-O2".into()]);
+        println!("{times} boxes, squash {squash}");
+        exact(unmeta_apks(&[&p("libil2cpp.so"), &meta, &p("libhelp.so")], &p("out.dat")), want);
+    }
+    // a shuffled header and every section on its own, that one never sits in memory finished
+    for (times, squash) in [(2, 6), (2, 0), (3, 0), (4, 0)] {
+        let d = dir(&format!("wrapped_shuffled_{times}_{squash}"));
+        let p = |n: &str| d.join(n).display().to_string();
+        sh("python3", &[format!("{SRC}/fake/make.py"), made_up(&d, "31").0, p(""), "box".into()]);
+        fs::rename(p("global-metadata.dat"), p("0.dat")).unwrap();
+        for i in 0..times {
+            wrap_with(&p(&format!("{i}.dat")), &p(&format!("{}.dat", i + 1)), squash);
+        }
+        let (meta, want) = (p(&format!("{times}.dat")), fs::read(p("want.dat")).unwrap());
+        libs(&d, "wrapped", &[format!("-DSIZE={}", want.len()), format!("-DBOX={}", fs::metadata(&meta).unwrap().len()), "-DLINKED".into(), "-O2".into()]);
+        println!("shuffled, {times} boxes, squash {squash}");
+        exact(unmeta_apks(&[&p("libO2.so"), &meta, &p("libhelp.so")], &p("out.dat")), &want);
+    }
 }
 
 /// same, but what comes out still has a shuffled header and its own encryption for every section
