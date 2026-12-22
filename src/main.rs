@@ -7,8 +7,8 @@ mod schema;
 
 use std::{env, fs, process::exit, time::Instant};
 
-/// seconds. for trying every function when the good guesses are out
-const MAX_WILD: u64 = 120;
+/// seconds, for the whole search. it can go over by one try
+const MAX_TIME: u64 = 180;
 
 fn die(m: impl std::fmt::Display) -> ! {
     eprintln!("error: {m}");
@@ -91,18 +91,17 @@ fn main() {
     let how = |shortcut, watch| emu::How { shortcut, watch };
     // cheapest first, most games are done after the first one
     let tries = [how(true, false), how(false, false), how(true, true), how(false, true)];
-    let (mut last_asker, mut wild) = (None, None);
+    let (mut last_asker, mut wild) = (None, false);
     for (rank, f, how) in c.iter().enumerate().flat_map(|(i, f)| tries.map(|h| (i, *f, h))) {
         if rank >= good {
             // none of the guesses worked, so try everything. most funcs crash right away, so it's quicker than it sounds
-            let since = *wild.get_or_insert_with(|| {
+            if !std::mem::replace(&mut wild, true) {
                 println!("none of those worked, trying all {} other functions", c.len() - good);
-                Instant::now()
-            });
-            if since.elapsed().as_secs() > MAX_WILD {
-                gave_up = format!("\n       (stopped after {} of {} functions, {MAX_WILD} seconds is the limit)", rank, c.len());
-                break;
             }
+        }
+        if t0.elapsed().as_secs() > MAX_TIME {
+            gave_up = format!("\n       (stopped after {rank} of {} functions, {MAX_TIME} seconds is the limit)", c.len());
+            break;
         }
         if how.shortcut && !how.watch {
             last_asker = emu.asks(f).unwrap_or_else(|x| die(x)).then_some(f);

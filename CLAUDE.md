@@ -25,7 +25,7 @@ cargo test --release       # needs clang + lld + python3, a few seconds
 good to know:
 - it's for every apk, not just unity. `apk::look` says what any app is made with and which files are encrypted.
   unlocking is unity only so far, other kinds get added one at a time
-- when the good guesses fail it tries every function (2 min limit), and it takes a clean file from anywhere in the
+- when the good guesses fail it tries every function (3 min limit for the whole search), and it takes a clean file from anywhere in the
   game's memory. so the cipher doesn't matter, as long as the game decrypts the whole file at once
 - `tests/loaders/ciphers.c` has one of each common cipher. new cipher = new `#elif` in there
 - `emu.rs` tries 4 runs per loader: file handed over early or through the fake file api, each without and then

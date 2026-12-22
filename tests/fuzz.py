@@ -44,7 +44,7 @@ def go(i):
         for _ in range(r.choice([1,1,3,10])): b[r.choice([r.randrange(len(b)),r.randrange(at,len(b)),r.randrange(end,len(b))])]=junk(r)
         if r.random()<.1: b=b[:r.randrange(len(b))]
         open(p+'/g.apk','wb').write(b); args=[p+'/g.apk']
-    try: c=subprocess.run([BIN,*args,out],capture_output=True,timeout=60).returncode
+    try: c=subprocess.run([BIN,*args,out],capture_output=True,timeout=300).returncode
     except subprocess.TimeoutExpired: c='hang'
     wrote=os.path.exists(out)
     if c==0: res='exact' if want in (None,read(out)) else 'WRONG FILE'
