@@ -76,6 +76,56 @@ void hide(u8 *o, const u8 *s, u32 n) { EACH o[i] = (u8)(s[i] + (u8)(i >> 3)) ^ K
 #else
 NI void undo(u8 *o, const u8 *s, u32 n) { u8 *t = malloc(n); one(t, s, n); two(o, t, n); }
 #endif
+#elif defined(AES)          // plain c aes-128-cbc, tables built when it starts
+static u8 S[256], I[256];
+static u8 mul(u8 a, u8 b) { u8 r = 0; for (; b; b >>= 1) { if (b & 1) r ^= a; a = a << 1 ^ (a >> 7) * 27; } return r; }
+static void tables(void) { u8 p = 1, q = 1; do { p ^= p << 1 ^ (p >> 7) * 27; q ^= q << 1; q ^= q << 2; q ^= q << 4; q ^= (q >> 7) * 9; u8 x = q ^ (u8)(q << 1 | q >> 7) ^ (u8)(q << 2 | q >> 6) ^ (u8)(q << 3 | q >> 5) ^ (u8)(q << 4 | q >> 4) ^ 99; S[p] = x; I[x] = p; } while (p != 1); S[0] = 99; I[99] = 0; }
+static void keys(u8 *k) { u8 r = 1; for (int i = 0; i < 16; i++) k[i] = i * 17 + 3; for (int i = 16; i < 176; i += 4) { u8 t[4]; for (int j = 0; j < 4; j++) t[j] = k[i - 4 + j]; if (i % 16 == 0) { u8 a = t[0]; t[0] = S[t[1]] ^ r; t[1] = S[t[2]]; t[2] = S[t[3]]; t[3] = S[a]; r = mul(r, 2); } for (int j = 0; j < 4; j++) k[i + j] = k[i - 16 + j] ^ t[j]; } }
+#ifdef HOST
+void hide(u8 *o, const u8 *s, u32 n) { u8 k[176], c[16] = {0}; tables(); keys(k); memcpy(o, s, n);
+  for (u32 at = 0; at + 16 <= n; at += 16) { u8 b[16], t[16]; for (int i = 0; i < 16; i++) b[i] = s[at + i] ^ c[i] ^ k[i];
+    for (int r = 1; r <= 10; r++) { for (int i = 0; i < 16; i++) t[i] = S[b[(i + i % 4 * 4) % 16]]; for (int i = 0; i < 16; i++) { u8 *w = t + i / 4 * 4; b[i] = k[r * 16 + i] ^ (r == 10 ? t[i] : mul(w[i % 4], 2) ^ mul(w[(i + 1) % 4], 3) ^ w[(i + 2) % 4] ^ w[(i + 3) % 4]); } }
+    memcpy(c, b, 16); memcpy(o + at, b, 16); } }
+#else
+NI void block(u8 *o, const u8 *s, const u8 *k) { u8 b[16], t[16]; for (int i = 0; i < 16; i++) b[i] = s[i] ^ k[160 + i];
+  for (int r = 9; r >= 0; r--) { for (int i = 0; i < 16; i++) t[(i + i % 4 * 4) % 16] = I[b[i]]; for (int i = 0; i < 16; i++) t[i] ^= k[r * 16 + i]; for (int i = 0; i < 16; i++) { u8 *w = t + i / 4 * 4; b[i] = r ? mul(w[i % 4], 14) ^ mul(w[(i + 1) % 4], 11) ^ mul(w[(i + 2) % 4], 13) ^ mul(w[(i + 3) % 4], 9) : t[i]; } }
+  for (int i = 0; i < 16; i++) o[i] = b[i]; }
+NI void undo(u8 *o, const u8 *s, u32 n) { static u8 k[176]; tables(); keys(k); memcpy(o, s, n); for (u32 at = 0; at + 16 <= n; at += 16) { block(o + at, s + at, k); for (int i = 0; i < 16; i++) o[at + i] ^= at ? s[at - 16 + i] : 0; } }
+#endif
+#elif defined(ZLIB) || defined(ZSTREAM)   // squashed with real zlib, then xor'd. unpacked by android's own libz
+#ifdef HOST
+void hide(u8 *o, const u8 *s, u32 n) { EACH o[i] = s[i] ^ KEY2(i); }
+#else
+int uncompress(u8 *, u64 *, const u8 *, u64); int inflateInit2_(void *, int, const char *, int); int inflate(void *, int); int inflateEnd(void *);
+struct z { const u8 *in; u32 nin; u64 tin; u8 *out; u32 nout; u64 tout; u64 rest[8]; };
+NI void undo(u8 *o, const u8 *s, u32 n) { u8 *t = malloc(WHOLE); u64 got = n; for (u32 i = 0; i < WHOLE; i++) t[i] = s[i] ^ KEY2(i);
+#ifdef ZLIB
+  if (uncompress(o, &got, t, WHOLE) || got != n) o[0] = 0;
+#else   // small bites, like a game that streams it
+  struct z z = {0}; int r = inflateInit2_(&z, 15, "1.2.11", sizeof z); z.out = o;
+  for (u32 at = 0; at < WHOLE && r == 0;) { u32 k = WHOLE - at < 1000 ? WHOLE - at : 1000; z.in = t + at; z.nin = k; at += k;
+    do { z.nout = 700; r = inflate(&z, 0); } while (r == 0 && z.nout == 0); if (r == -5) r = 0; }   // -5 = wants more, not an error
+  if (r != 1 || z.tout != n || z.out != o + n || inflateEnd(&z)) o[0] = 0;
+#endif
+}
+#endif
+#elif defined(THREAD) || defined(ONCE)   // simple xor, but in a func that only android itself calls
+#ifdef HOST
+void hide(u8 *o, const u8 *s, u32 n) { EACH o[i] = s[i] ^ KEY2(i); }
+#else
+int pthread_create(u64 *, void *, void *(*)(void *), void *); int pthread_join(u64, void **); int pthread_once(int *, void (*)(void)); void pthread_exit(void *);
+struct job { u8 *o; const u8 *s; u32 n; }; static struct job J; static int once;
+NI void work(void *p) { struct job *j = p; for (u32 i = 0; i < j->n; i++) j->o[i] = j->s[i] ^ KEY2(i); }
+static void *thread(void *p) { work(p); pthread_exit(p); return 0; }
+static void first(void) { work(&J); }
+NI void undo(u8 *o, const u8 *s, u32 n) { struct job j = {o, s, n}; u64 t = 0; J = j;
+#ifdef THREAD
+  if (pthread_create(&t, 0, thread, &j) || !t || pthread_join(t, 0) || j.o != o) o[0] = 0;
+#else
+  pthread_once(&once, first);
+#endif
+}
+#endif
 #endif
 
 #ifdef HOST
