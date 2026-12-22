@@ -104,7 +104,7 @@ elif kind.startswith('any_'):   # not a game, just an app that hides its files. 
     elif k=='no_key': files.append(('assets/model.bin',os.urandom(5008)))
     else: sys.exit('no such kind: '+kind)
     files[0]=('classes.dex',dex(WORDS+s,arrays)); files+=extra
-elif kind.startswith('godot_'):   # my own empty project, exported by real godot 3.6, 4.4 and 4.8 with sha256("test") as the key
+elif kind.startswith('godot_'):   # an empty project, exported by real godot 3.6, 4.4 and 4.8 with sha256("test") as the key
     v=kind[6:]; z=zipfile.ZipFile(f'{here}/godot/{v}.zip'); files+=[(n,z.read(n)) for n in z.namelist()]
     z=zipfile.ZipFile(f'{here}/godot/want_{v.split("_")[0]}.zip'); want=[(n,z.read(n)) for n in z.namelist() if (v,n)!=('v48','data.json')]   # that one wasn't locked
     so=('libgodot_android.so',lib('-DBYTES='+','.join(map(str,hashlib.sha256(b'test').digest()))))
