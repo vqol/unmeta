@@ -175,7 +175,10 @@ pub fn for_version(ver: u32, header: impl Fn(usize) -> (usize, usize)) -> Vec<Sc
             let i = t.sec(sec)?;
             let (size, rows) = header(i);
             let known = t.secs[i].resize(&z).stride;
-            z[kind] = if rows == 0 { 2 } else { (size / rows).checked_sub(known).filter(|x| matches!(x, 1 | 2 | 4))? };
+            z[kind] = match size.checked_div(rows) {
+                None => 2,
+                Some(row) => row.checked_sub(known).filter(|x| matches!(x, 1 | 2 | 4))?,
+            };
         }
         t.secs = t.secs.iter().map(|s| s.resize(&z)).collect();
         Some(t)
