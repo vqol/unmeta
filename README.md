@@ -79,7 +79,14 @@ saying every file has a password. all tested with fake apks that `cargo test` bu
 
 ## on your computer
 
-`cargo run --release -p unmeta-desktop` opens a window: drop an app in, unlock it, look through the files, save the folder. only tried on linux so far.
+```
+./install.sh        # mac and linux. gets what's missing (asks first), builds it, installs it
+```
+
+you get an app with a window (drop an app in, unlock it, look through the files, save the folder) and an `unmeta` command for
+the terminal. run it again to update. only tried on linux so far.
+
+just want to try the window? `cargo run --release -p unmeta-desktop`
 
 ## on your phone
 
