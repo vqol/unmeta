@@ -13,8 +13,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// seconds, for finding keys
-const MAX_TIME: u64 = 180;
 /// smallest locked files of each kind we try keys on. more than one cause the smallest can be the odd one out
 const SAMPLES: usize = 3;
 
@@ -256,6 +254,7 @@ pub fn run(apks: &[impl Deref<Target = [u8]>], out: &Path, verbose: bool) -> Res
     match r {
         Ok(n) if n > 0 => {
             std::fs::rename(&part, out).map_err(|e| format!("{}: {e}", out.display()))?;
+            crate::tell(format_args!("left {}", locked - n));
             Ok((n, locked - n))
         }
         r => {
@@ -266,7 +265,7 @@ pub fn run(apks: &[impl Deref<Target = [u8]>], out: &Path, verbose: bool) -> Res
 }
 
 fn find_keys(samples: &Samples, code: &[Code], verbose: bool) -> Vec<Key> {
-    let stop = Instant::now() + Duration::from_secs(MAX_TIME);
+    let stop = Instant::now() + Duration::from_secs(crate::max_time());
     let mut found: Vec<Key> = vec![];
     if let Some(v) = samples.get(GODOT) {
         let keys = byte_keys(code);
@@ -379,6 +378,7 @@ impl<W: Write> Zip<W> {
     }
 
     fn add(&mut self, name: &str, b: &[u8]) -> std::io::Result<()> {
+        crate::tell(format_args!("got {} {}", b.len(), name.escape_debug()));
         // whoever unpacks it shouldn't get files outside the folder
         let name = name.split(['/', '\\']).filter(|p| !p.is_empty() && *p != "." && *p != "..").collect::<Vec<_>>().join("/").replace(':', "_");
         let packed = miniz_oxide::deflate::compress_to_vec(b, 6);

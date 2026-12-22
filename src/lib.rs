@@ -7,14 +7,32 @@ mod layout;
 mod schema;
 mod unlock;
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::{fs, process::exit, time::Instant};
 
 /// seconds, for the whole search. it can go over by one try
-const MAX_TIME: u64 = 180;
+static MAX_TIME: AtomicU64 = AtomicU64::new(180);
+/// an app is showing this to somebody, so also print lines it can read. they start with @
+static UI: AtomicBool = AtomicBool::new(false);
+
+fn tell(m: impl std::fmt::Display) {
+    if UI.load(Relaxed) {
+        println!("@{m}");
+    }
+}
+
+fn max_time() -> u64 {
+    MAX_TIME.load(Relaxed)
+}
 
 fn die(m: impl std::fmt::Display) -> ! {
     eprintln!("error: {m}");
     exit(1)
+}
+
+fn save(out: &str, version: &str, b: &[u8]) {
+    fs::write(out, b).unwrap_or_else(|e| die(format!("{out}: {e}")));
+    tell(format_args!("got {} global-metadata.dat v{version}", b.len()));
 }
 
 /// a normal file has favorite bytes, a properly encrypted one doesn't. needs 100 bytes or so to be sure
@@ -37,9 +55,17 @@ pub fn run(mut args: Vec<String>) {
         }
         args.drain(i..i + 2);
     }
-    let a: Vec<&String> = args.iter().filter(|a| *a != "-v").collect();
+    if let Some(i) = args.iter().position(|a| a == "-t") {
+        match args.get(i + 1).and_then(|v| v.parse().ok()).filter(|n: &u64| (1..=600).contains(n)) {
+            Some(n) => MAX_TIME.store(n * 60, Relaxed),
+            None => die("-t needs how many minutes it can take, 1 to 600"),
+        }
+        args.drain(i..i + 2);
+    }
+    UI.store(args.iter().any(|a| a == "--ui"), Relaxed);
+    let a: Vec<&String> = args.iter().filter(|a| *a != "-v" && *a != "--ui").collect();
     if a.is_empty() {
-        eprintln!("usage: unmeta <any.apk>    (just says what's in there)\n       unmeta <unity game.apk>... <out.dat> [-v] [-m version]\n       unmeta <any other app.apk>... <out.zip> [-v]\n       unmeta <libil2cpp.so> <global-metadata.dat> <out.dat> [-v] [-m version]");
+        eprintln!("usage: unmeta <any.apk>    (just says what's in there)\n       unmeta <unity game.apk>... <out.dat> [-v] [-t minutes] [-m version]\n       unmeta <any other app.apk>... <out.zip> [-v] [-t minutes]\n       unmeta <libil2cpp.so> <global-metadata.dat> <out.dat> [-v] [-m version]");
         exit(2)
     }
     let read = |p: &str| fs::read(p).unwrap_or_else(|e| die(format!("{p}: {e}")));
@@ -72,8 +98,9 @@ pub fn run(mut args: Vec<String>) {
     // already readable? still run every check, the magic alone proves nothing
     if let (layout::MAGIC, Ok(s)) = (elf::u32at(&meta, 0), layout::solve(&meta, Some(&[]), &[], None)) {
         if s.failed.is_empty() {
+            tell("plain");
             println!("metadata isn't encrypted (v{}, {} checks passed)", s.version, s.checks);
-            fs::write(out, &s.bytes).unwrap_or_else(|e| die(e));
+            save(out, &s.version, &s.bytes);
             return;
         }
     }
@@ -111,6 +138,7 @@ pub fn run(mut args: Vec<String>) {
     let mut emu = emu::Emu::new(&e, &meta).unwrap_or_else(|x| die(x));
     let how = |shortcut, watch| emu::How { shortcut, watch };
     // cheapest first, most games are done after the first one
+    let mut told = t0;
     let tries = [how(true, false), how(false, false), how(true, true), how(false, true)];
     let (mut last_asker, mut wild, mut early) = (None, false, true);
     for (rank, f, how) in c.iter().enumerate().flat_map(|(i, f)| tries.map(|h| (i, *f, h))) {
@@ -120,8 +148,12 @@ pub fn run(mut args: Vec<String>) {
                 println!("none of those worked, trying all {} other functions", c.len() - good);
             }
         }
-        if t0.elapsed().as_secs() > MAX_TIME {
-            gave_up = format!("\n       (stopped after {rank} of {} functions, {MAX_TIME} seconds is the limit)", c.len());
+        if told.elapsed().as_millis() > 100 {
+            tell(format_args!("try {} {}", rank + 1, if rank < good { good } else { c.len() }));
+            told = Instant::now();
+        }
+        if t0.elapsed().as_secs() > max_time() {
+            gave_up = format!("\n       (stopped after {rank} of {} functions, {} minutes is the limit)", c.len(), max_time() / 60);
             break;
         }
         if how.shortcut && !how.watch {
@@ -155,7 +187,7 @@ pub fn run(mut args: Vec<String>) {
             // the buffer can be longer than the file
             let end = s.sections.iter().map(|x| x.1 + x.2).max().unwrap_or(0).next_multiple_of(4).min(b.len());
             println!("v{}, {}, whole file was in memory", s.version, s.how);
-            fs::write(out, &s.bytes[..end]).unwrap_or_else(|e| die(e));
+            save(out, &s.version, &s.bytes[..end]);
             println!("ok, {} checks passed in {:.2}s -> {}", s.checks, t0.elapsed().as_secs_f32(), out);
             return;
         }
@@ -221,6 +253,7 @@ pub fn run(mut args: Vec<String>) {
                 }
                 if !s.rivals.is_empty() {
                     // running it again won't change that
+                    tell(format_args!("which {} {}", s.version, s.rivals.join(" ")));
                     die(format!("decrypted fine, but it could be v{} or v{} and the header doesn't say. if you know which, add -m <version>", s.version, s.rivals.join(" or v")))
                 }
                 if s.ties > 0 {
@@ -228,7 +261,7 @@ pub fn run(mut args: Vec<String>) {
                     note(3, format!("decrypted fine, but {} layouts fit equally well so I won't guess", s.ties + 1));
                     continue;
                 }
-                fs::write(out, &s.bytes).unwrap_or_else(|e| die(e));
+                save(out, &s.version, &s.bytes);
                 println!("ok, {} checks passed in {:.2}s -> {}", s.checks, t0.elapsed().as_secs_f32(), out);
                 return;
             }
