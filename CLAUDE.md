@@ -19,9 +19,15 @@ cargo test --release       # needs clang + lld + python3, a few seconds
 | `src/emu.rs` | scout every guess to see who asks for the metadata file, then run that one for real |
 | `src/schema.rs` | what every metadata version looks like: sections, order, columns, index sizes |
 | `src/layout.rs` | work out where each section is when the header lies, cross-check, write a clean header |
+| `android/` | the phone app: two java files around the same cli. no gradle, `build.sh` does it all |
 | `src/main.rs` | glue: tries runs cheapest first, stitches decrypted pieces together, decides if it's good enough |
 
 good to know:
+- it's for every apk, not just unity. `apk::look` says what any app is made with and which files are encrypted.
+  unlocking is unity only so far, other kinds get added one at a time
+- when the good guesses fail it tries every function (2 min limit), and it takes a clean file from anywhere in the
+  game's memory. so the cipher doesn't matter, as long as the game decrypts the whole file at once
+- `tests/loaders/ciphers.c` has one of each common cipher. new cipher = new `#elif` in there
 - `emu.rs` tries 4 runs per loader: file handed over early or through the fake file api, each without and then
   with memory watching. watching is ~4x slower so it goes last
 - a `Piece` is decrypted bytes + where they go in the file. `soft` = its edges mean nothing. `guess` = matched by
@@ -73,7 +79,8 @@ github actions:
 done: phase 1 (catch more loaders), 2 (more versions), 3 (apks), 4 (ci, fuzzing, release builds).
 
 5. **first public beta.** test real protected games, turn each failure into a fake loader, then tag it
-6. **more encryption.** loaders that decrypt only when needed, loaders in another .so, checks for emulators
+6. **more encryption.** common ciphers are done. next: loaders that decrypt only when needed, loaders in another .so,
+   checks for emulators, then apps that aren't unity (encrypted scripts first, packed java code after)
 7. **wrapped metadata (the big one).** the file sits in an outer encrypted container that gets unpacked before il2cpp
    sees it. let the game unpack it, same idea as always
 8. **link metadata to code.** find the registration structs, export script.json / il2cpp.h / dump.cs
