@@ -21,7 +21,8 @@ jobs:
             target
           key: ${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-debug
       - run: sudo apt-get update && sudo apt-get install -y clang lld cmake
-      - run: cargo clippy --release --locked --all-targets -- -D warnings
+      # only likely bugs fail it. new rust versions add new style opinions all the time, those are just advice
+      - run: cargo clippy --release --locked --all-targets -- -D clippy::correctness -D clippy::suspicious
       - run: tests/samples.sh "$RUNNER_TEMP/samples"
       - run: UNMETA_SAMPLES="$RUNNER_TEMP/samples" cargo test --release --locked
       # slower, but panics on number overflows that release quietly wraps
