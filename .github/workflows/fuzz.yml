@@ -1,0 +1,33 @@
+name: fuzz
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        default: "600"
+permissions:
+  contents: read
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-debug
+      - run: sudo apt-get update && sudo apt-get install -y clang lld cmake
+      - run: cargo build --locked
+      # new seeds every run, so every night tries something else
+      - run: python3 tests/fuzz.py target/debug/unmeta "$RUNNER_TEMP/fuzz" "$SECONDS_TO_RUN" "$((GITHUB_RUN_NUMBER * 1000000))"
+        env:
+          SECONDS_TO_RUN: ${{ inputs.seconds || '600' }}
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bad
+          path: ${{ runner.temp }}/fuzz/bad
