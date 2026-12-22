@@ -1,5 +1,5 @@
 #!/bin/bash
-# makes unmeta.apk. no gradle, it's two java files. usage: build.sh out.apk [version name] [version code]
+# makes unmeta.apk. no gradle, it's only a few java files. usage: build.sh out.apk [version name] [version code]
 # needs ANDROID_NDK_HOME, BUILD_TOOLS (folder with aapt2, d8..), ANDROID_JAR and java 17+
 # signs with KEYSTORE + KEYSTORE_PASS. without them it makes a throwaway test key
 set -e
