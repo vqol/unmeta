@@ -35,9 +35,11 @@ fn unlock(d: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
         assert!(!zip.exists(), "failed but still wrote a file:\n{said}");
         return Err(said);
     }
-    // python unpacks it, so it's not our own zip code agreeing with itself
+    // python unpacks it, so it's not our own zip code agreeing with itself. extractall, not the `-m zipfile` cli: that
+    // cli changed in python 3.14 and broke the build
     let to = d.join("got");
-    let o = Command::new("python3").args(["-m", "zipfile", "-e"]).arg(&zip).arg(&to).output().unwrap();
+    let code = "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])";
+    let o = Command::new("python3").args(["-I", "-c", code]).arg(&zip).arg(&to).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     Ok(files(&to))
 }
