@@ -22,7 +22,7 @@ irm https://raw.githubusercontent.com/vqol/unmeta/main/install.ps1 | iex
 
 <p align="center"><sub>a real install, sped up. yes, you can poke the logo while you wait.</sub></p>
 
-it gets everything it needs by itself, then you have the app and an `unmeta` command. that's a few GB, most of it java, jadx and
+it gets everything it needs by itself and uses what you already have, then you have the app and an `unmeta` command. that's a few GB, most of it java, jadx and
 ghidra for `--source`. don't want those? put `-s -- --small` behind `bash`. your system asks for your password or a yes when a compiler
 is missing, nothing else needs that. run the same line again to update, the app tells you when there's something new.
 
@@ -87,9 +87,17 @@ unmeta any.apk
 # a split game, any order
 unmeta base.apk split_config.arm64_v8a.apk out.dat
 
+# straight off your phone: list what's on it, then open one
+unmeta adb apps
+unmeta adb com.some.game out
+
 # or if you already have the two files
 unmeta libil2cpp.so global-metadata.dat out.dat
 ```
+
+`unmeta adb` gets apps from an android phone over a cable (turn on usb debugging) or wifi: `unmeta adb pair <address> <code>` the first
+time, the phone shows both under wireless debugging. it's "From a phone" in the app. it only looks at what's installed and copies the
+apks, nothing on the phone changes. needs google's adb, the installer gets it. tried with a pretend phone so far, not a real one.
 
 `unmeta --update` says if there's a newer one. unlocking never goes online, and the apps only ask github for the newest version
 number when they open (you can turn that off in settings).
