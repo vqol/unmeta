@@ -1,6 +1,7 @@
 mod apk;
 mod assets;
 mod cipher;
+mod csharp;
 mod dex;
 mod code;
 mod elf;
@@ -79,21 +80,21 @@ fn read_out(path: &std::path::Path) {
     }
 }
 
-/// (script.json, dump.cs): every c# method and where its code is
-fn names(so: &[u8], s: &layout::Solved) -> Result<(String, String), String> {
+/// finds out which code belongs to which c# method, then does something with that
+fn names(so: &[u8], s: &layout::Solved, and: &mut dyn FnMut(&link::Linked) -> Result<(), String>) -> Result<(), String> {
     let e = elf::Elf::load(so)?;
-    let say = |l: link::Linked| {
+    let mut say = |l: link::Linked| {
         let (n, all) = l.count();
-        println!("--readable: found the code of {n} methods out of {all}, it's in script.json and dump.cs{}", if l.knows_types() { "" } else { ". couldn't find the list of types, those are a ? in there" });
-        (l.script(), l.dump())
+        println!("found the code of {n} methods out of {all}{}", if l.knows_types() { "" } else { ". couldn't find the list of types, those are a ? now" });
+        and(&l)
     };
     let first = match link::link(&e, &e.image, s) {
-        Ok(l) => return Ok(say(l)),
+        Ok(l) => return say(l),
         Err(e) => e,
     };
     // some games only fill those in when they start
     let after = emu::Emu::new(&e, &[])?.image()?;
-    link::link(&e, &after, s).map(say).map_err(|_| first)
+    say(link::link(&e, &after, s).map_err(|_| first)?)
 }
 
 /// a unity game that got unlocked: just the metadata, or a folder with all of its code. gives back what else there is to say about it
@@ -115,13 +116,25 @@ fn save(out: &str, s: &layout::Solved, b: &[u8], so: &[u8], apks: &[memmap2::Mma
         let (n, left) = unlock::rest(apks, s, &mut to, stop, verbose)?;
         HOLD.store(0, Relaxed);
         code::copy(apks, &mut to, 5)?;
-        if READABLE.load(Relaxed) {
-            match names(so, s) {
-                Ok((script, dump)) => {
-                    to.add("script.json", script.as_bytes()).map_err(|e| e.to_string())?;
-                    to.add("dump.cs", dump.as_bytes()).map_err(|e| e.to_string())?;
+        if READABLE.load(Relaxed) || SOURCE.load(Relaxed) {
+            let r = names(so, s, &mut |l| {
+                if READABLE.load(Relaxed) {
+                    to.add("script.json", l.script().as_bytes()).map_err(|e| e.to_string())?;
+                    to.add("dump.cs", l.dump().as_bytes()).map_err(|e| e.to_string())?;
                 }
-                Err(e) => println!("--readable: can't tell which code belongs to which name: {e}"),
+                if SOURCE.load(Relaxed) {
+                    match source::csharp(so, l, &mut to, 5) {
+                        Ok(what) => println!("--source: {what}"),
+                        Err(e) => {
+                            tell(format_args!("need {e}"));
+                            println!("--source: {e}")
+                        }
+                    }
+                }
+                Ok(())
+            });
+            if let Err(e) = r {
+                println!("can't tell which code belongs to which name: {e}");
             }
         }
         to.finish()?;
@@ -276,7 +289,7 @@ pub fn run(mut args: Vec<String>) {
     SOURCE.store(args.iter().any(|a| a == "--source"), Relaxed);
     let a: Vec<&String> = args.iter().filter(|a| !matches!(a.as_str(), "-v" | "--ui" | "--look" | "--skip-locked" | "--readable" | "--assets" | "--source")).collect();
     if a.is_empty() {
-        eprintln!("usage: unmeta <any.apk>    (just says what's in there. several split ones: add --look)\n       unmeta <any.apk>... <folder> [-v] [-t minutes] [-m version] [--skip-locked]    (everything it runs, unlocked)\n       unmeta <unity game.apk>... <out.dat> [-v] [-t minutes] [-m version]\n       unmeta <any other app.apk>... <out.zip> [-v] [-t minutes]\n       unmeta <libil2cpp.so> <global-metadata.dat> <out.dat> [-v] [-m version]\n       unmeta --update    (is there a newer one?)");
+        eprintln!("usage: unmeta <any.apk>    (just says what's in there. several split ones: add --look)\n       unmeta <any.apk>... <folder> [-v] [-t minutes] [-m version] [--skip-locked]    (everything it runs, unlocked)\n           that folder can have more in it: --readable (listings), --source (.java and .cs, needs jadx and ghidra), --assets (pictures, models, sounds)\n       unmeta <unity game.apk>... <out.dat> [-v] [-t minutes] [-m version]\n       unmeta <any other app.apk>... <out.zip> [-v] [-t minutes]\n       unmeta <libil2cpp.so> <global-metadata.dat> <out.dat> [-v] [-m version]\n       unmeta --update    (is there a newer one?)");
         exit(2)
     }
     let read = |p: &str| fs::read(p).unwrap_or_else(|e| die(format!("{p}: {e}")));

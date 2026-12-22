@@ -613,24 +613,34 @@ impl Solved {
         String::from_utf8_lossy(&b[..b.iter().take(4096).position(|c| *c == 0).unwrap_or(0)]).into()
     }
 
-    /// every string in the game's c# code, with a zero behind each
-    pub fn literals(&self) -> Vec<u8> {
-        let (rows, data) = (self.sec("stringLiteral"), self.sec("stringLiteralData"));
-        // (length, start), newer ones only have the start and a row more at the end
-        let wide = self.schema.secs[0].col("length").is_some();
-        let n = rows.len() / if wide { 8 } else { 4 };
-        let mut out = vec![];
-        for i in 0..if wide { n } else { n.saturating_sub(1) } {
-            let (at, end) = if wide {
-                let at = u32at(rows, i * 8 + 4) as usize;
-                (at, at.saturating_add(u32at(rows, i * 8) as usize))
-            } else {
-                (u32at(rows, i * 4) as usize, u32at(rows, i * 4 + 4) as usize)
-            };
-            out.extend(data.get(at..end).unwrap_or(&[]));
-            out.push(0);
+    /// (length, start), newer ones only have the start and a row more at the end
+    fn wide(&self) -> bool {
+        self.schema.secs[0].col("length").is_some()
+    }
+
+    pub fn literal_count(&self) -> usize {
+        let n = self.sec("stringLiteral").len();
+        if self.wide() { n / 8 } else { (n / 4).saturating_sub(1) }
+    }
+
+    /// one string out of the game's c# code
+    pub fn literal(&self, i: usize) -> &[u8] {
+        let rows = self.sec("stringLiteral");
+        if i >= self.literal_count() {
+            return &[];
         }
-        out
+        let (at, end) = if self.wide() {
+            let at = u32at(rows, i * 8 + 4) as usize;
+            (at, at.saturating_add(u32at(rows, i * 8) as usize))
+        } else {
+            (u32at(rows, i * 4) as usize, u32at(rows, i * 4 + 4) as usize)
+        };
+        self.sec("stringLiteralData").get(at..end).unwrap_or(&[])
+    }
+
+    /// all of them, with a zero behind each
+    pub fn literals(&self) -> Vec<u8> {
+        (0..self.literal_count()).flat_map(|i| self.literal(i).iter().copied().chain([0])).collect()
     }
 
     /// `new byte[] {1, 2, 3}` in c# ends up in here, with every other constant

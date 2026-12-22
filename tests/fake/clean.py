@@ -1,9 +1,11 @@
-"""writes a small made-up metadata file that passes every check. usage: clean.py out.dat [version]
+"""writes a small made-up metadata file that passes every check. usage: clean.py out.dat [version] [changes.json]
 no game data in here, so it's safe to commit and to run in ci.
 rows are spelled out here on purpose instead of sharing tables with src/schema.rs, so a typo in one shows up"""
-import struct, sys
+import json, struct, sys
 ver = sys.argv[2] if len(sys.argv) > 2 else '31'
 V = float(ver); FILE = int(V)
+O = json.load(open(sys.argv[3])) if len(sys.argv) > 3 else {}   # other names and types for some of it, see game.py
+def get(what, i, d): return O.get(what, {}).get(str(i), d)
 NT, NM, NF, NP, NE, NPR = 60, 240, 300, 330, 7, 31        # types methods fields params events properties
 NA, NGP, NGC, NNT, NI, NV, NIO = 3, 9, 6, 11, 13, 53, 17  # assemblies, generics, nested, interfaces, vtable, offsets
 NX, NREF, NFR, NFD, NPD, NFM = 19, 4, 5, 15, 12, 8
@@ -19,6 +21,7 @@ def row(*cols):  # (value, bytes[, does this version have it])
 def rows(n, f): return b''.join(row(*f(i)) for i in range(n))
 strings, at = bytearray(b'\0'), {}
 def s(x):
+    x = get('names', x, x)
     if x not in at:
         at[x] = len(strings); strings.extend(x.encode() + b'\0')
     return at[x], 4
@@ -30,7 +33,7 @@ def share(total, parts):  # split total rows over parts owners -> (start, count)
 attr, rgctx = (-1, 4, V <= 24.0), [(-1, 4, V <= 24.1), (0, 4, V <= 24.1)]
 
 S = {}
-lits, litdata, lit = [f'literal number {i} ' * (i % 4 + 1) for i in range(37)], b'', b''
+lits, litdata, lit = [get('text', i, f'literal number {i} ' * (i % 4 + 1)) for i in range(37)], b'', b''
 for x in lits:
     lit += row((len(x), 4, V <= 31), (len(litdata), 4)); litdata += x.encode()
 if V >= 35: lit += row((len(litdata), 4))   # one extra to mark the end
@@ -42,15 +45,15 @@ S['props'] = rows(NPR, lambda i: [s(f'Prop{i}'), (0, ME), (-1, ME), (0, 4), attr
 own = {k: share(n, NT) for k, n in dict(f=NF, m=NM, e=NE, p=NPR, n=NNT, i=NI, v=NV, o=NIO).items()}
 powner, mowner = share(NP, NM), [i for i, (_, n) in enumerate(own['m']) for _ in range(n)]
 gmethod = {4: 2, 5: 3, 100: 4, 101: 5}   # methods 0-7 are on the two generic types
-S['methods'] = rows(NM, lambda i: [s(f'Method{i}'), (mowner[i], TD), (i % 72, TY),   # types 60+ are the odd ones, see link.py
+S['methods'] = rows(NM, lambda i: [s(f'Method{i}'), (mowner[i], TD), (get('returns', i, i % 72), TY),   # types 60+ are the odd ones, see link.py
     (0x08000000, 4, V >= 31), (powner[i][0], PA), attr, (gmethod.get(i, -1), GC),
-    *[(-1, 4, V <= 24.1)] * 3, *rgctx, (0x06000001 + i, 4), (6, 2), (0, 2), (0xffff, 2), (powner[i][1], 2)])
+    *[(-1, 4, V <= 24.1)] * 3, *rgctx, (0x06000001 + i, 4), (get('flags', i, 6), 2), (0, 2), (0xffff, 2), (powner[i][1], 2)])
 S['pdefault'] = rows(NPD, lambda i: [(i * 3, PA), (1, TY), (i * 4, DV)])
 S['fdefault'] = rows(NFD, lambda i: [(i * 5, FI), (1, TY), (48 + i * 4, DV)]) + (row((-1, FI), (-1, TY), (116, DV)) if FILE == 106 else b'')
 S['defaults'] = rows(29, lambda i: [(0x9E3779B9 * (i + 1), 4)])
 S['marshal'] = rows(NFM, lambda i: [(i * 7, FI), (1, TY), (4, 4)])
-S['params'] = rows(NP, lambda i: [s(f'param{i}'), (0x08000001 + i, 4), attr, (1, TY)])
-S['fields'] = rows(NF, lambda i: [s(f'field{i}'), (1, TY), attr, (0x04000001 + i, 4)])
+S['params'] = rows(NP, lambda i: [s(f'param{i}'), (0x08000001 + i, 4), attr, (get('params', i, 1), TY)])
+S['fields'] = rows(NF, lambda i: [s(f'field{i}'), (get('fields', i, 1), TY), attr, (0x04000001 + i, 4)])
 S['gparams'] = b''.join(row((c, GC), s('T'), (0, 2), (0, 2), (k, 2), (0, 2)) for c, (_, n) in enumerate(share(NGP, NGC)) for k in range(n))
 S['constraints'] = rows(3, lambda i: [(i, TY)])
 S['containers'] = rows(NGC, lambda i: [(i, 4), (share(NGP, NGC)[i][1], 2 if V >= 106 else 4), (0, 1 if V >= 106 else 4), (share(NGP, NGC)[i][0], GP)])
@@ -60,7 +63,7 @@ S['vtable'] = rows(NV, lambda i: [(0x60000001 + i * 2, 4)])
 S['ioffsets'] = rows(NIO, lambda i: [(i + 1, TY), (i, 4)])
 S['types'] = rows(NT, lambda i: [s(f'Type{i}'), s('Fake.Space'), attr, (i, TY), (i, 4, V <= 24.4), (-1, TY), (0, TY), (-1, 4, V <= 31), *rgctx, (i if i < 2 else -1, GC),
     (1, 4), *[(own[k][i][0], w) for k, w in zip('fmepnivo', (FI, ME, EV, PR, NE_, IF, 4, IF))], *[(own[k][i][1], 2) for k in 'mpfenvio'],
-    (0, 4), (0x02000001 + i, 4)])
+    (get('bits', i, 0), 4), (0x02000001 + i, 4)])
 if V <= 24.1: S['rgctx'] = b''
 if V >= 104: S['inline'] = b''
 attrs = [0x06000001 + i for i in range(23)]

@@ -1,0 +1,1430 @@
+//! ghidra's c to c# like somebody would write it. reads the c into a tree, throws out what il2cpp added, puts the real names in.
+//! what it can't turn into c# stays how the machine has it, and gets counted so the file can say so. it never fills in a guess
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt::Write;
+
+/// where the names come from
+pub trait Names {
+    /// (name, its type as a letter, class it's in, static)
+    fn field(&self, i: u32) -> Option<(String, String, u32, bool)>;
+    fn method(&self, i: u32) -> Option<Method>;
+    fn param(&self, i: u32) -> Option<(String, String)>;
+    fn class(&self, i: u32) -> Option<String>;
+    fn text(&self, i: u32) -> Option<String>;
+    /// a5 -> int[]
+    fn spell(&self, letter: &str) -> Option<String>;
+}
+
+pub struct Method {
+    pub name: String,
+    pub owner: u32,
+    pub fixed: bool,
+    pub takes: usize,
+    pub back: String,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+enum X {
+    Name(String),
+    Num(String),
+    /// done already, printed as it is
+    Text(String),
+    Un(&'static str, Box<X>),
+    Post(Box<X>, &'static str),
+    Bin(&'static str, Box<X>, Box<X>),
+    Call(Box<X>, Vec<X>),
+    At(Box<X>, Box<X>),
+    Dot(Box<X>, String),
+    Cast(String, Box<X>),
+    If(Box<X>, Box<X>, Box<X>),
+}
+
+#[derive(Clone, PartialEq, Debug)]
+enum S {
+    Do(X),
+    If(X, Vec<S>, Vec<S>),
+    While(X, Vec<S>),
+    Until(Vec<S>, X),
+    For(Option<X>, Option<X>, Option<X>, Vec<S>),
+    Switch(X, Vec<S>),
+    Case(Option<X>),
+    Return(Option<X>),
+    Goto(String),
+    Label(String),
+    Break,
+    Continue,
+}
+
+const OPS: [&str; 33] = ["<<=", ">>=", "->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "::",
+    "+", "-", "*", "/", "%", "&", "|", "^", "<", ">", "="];
+const BASE: [&str; 30] = ["void", "bool", "char", "uchar", "sbyte", "byte", "short", "ushort", "int", "uint", "long", "ulong", "longlong", "ulonglong", "float", "double",
+    "undefined", "undefined1", "undefined2", "undefined3", "undefined4", "undefined5", "undefined6", "undefined7", "undefined8", "code", "STR", "wchar16", "int3", "uint3"];
+
+#[derive(Clone, PartialEq, Debug)]
+enum T {
+    Word(String),
+    Num(String),
+    Text(String),
+    Op(&'static str),
+    One(char),
+}
+
+fn cut(c: &str) -> Option<Vec<T>> {
+    let b: Vec<char> = c.chars().collect();
+    let (mut i, mut out) = (0, vec![]);
+    while i < b.len() {
+        let c = b[i];
+        let from = i;
+        if c.is_whitespace() {
+            i += 1;
+        } else if c == '/' && b.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i < b.len() && !(b[i] == '*' && b.get(i + 1) == Some(&'/')) {
+                i += 1;
+            }
+            i += 2;
+        } else if c == '/' && b.get(i + 1) == Some(&'/') {
+            while i < b.len() && b[i] != '\n' {
+                i += 1;
+            }
+        } else if c.is_ascii_digit() {
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == '.' || matches!(b[i], '+' | '-') && matches!(b[i - 1], 'e' | 'E') && b.get(from + 1) != Some(&'x')) {
+                i += 1;
+            }
+            out.push(T::Num(b[from..i].iter().collect()));
+        } else if c.is_alphanumeric() || matches!(c, '_' | '$') {
+            while i < b.len() && (b[i].is_alphanumeric() || matches!(b[i], '_' | '$')) {
+                i += 1;
+            }
+            out.push(T::Word(b[from..i].iter().collect()));
+        } else if matches!(c, '"' | '\'') {
+            i += 1;
+            while i < b.len() && b[i] != c {
+                i += if b[i] == '\\' { 2 } else { 1 };
+            }
+            i += 1;
+            out.push(T::Text(b.get(from..i)?.iter().collect()));
+        } else if let Some(o) = OPS.iter().find(|o| o.chars().enumerate().all(|(k, x)| b.get(i + k) == Some(&x))) {
+            i += o.len();
+            out.push(T::Op(o));
+        } else {
+            i += 1;
+            out.push(T::One(c));
+        }
+    }
+    Some(out)
+}
+
+/// how strong it holds on to what's next to it
+fn power(op: &str) -> u8 {
+    match op {
+        "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" => 1,
+        "||" => 3,
+        "&&" => 4,
+        "|" => 5,
+        "^" => 6,
+        "&" => 7,
+        "==" | "!=" => 8,
+        "<" | ">" | "<=" | ">=" => 9,
+        "<<" | ">>" => 10,
+        "+" | "-" => 11,
+        "*" | "/" | "%" => 12,
+        _ => 0,
+    }
+}
+
+struct Read {
+    t: Vec<T>,
+    at: usize,
+    deep: usize,
+}
+
+impl Read {
+    fn peek(&self) -> Option<&T> {
+        self.t.get(self.at)
+    }
+    fn one(&mut self, c: char) -> bool {
+        let hit = self.peek() == Some(&T::One(c));
+        self.at += hit as usize;
+        hit
+    }
+    fn op(&mut self, o: &str) -> bool {
+        let hit = matches!(self.peek(), Some(T::Op(x)) if *x == o);
+        self.at += hit as usize;
+        hit
+    }
+    fn word(&mut self, w: &str) -> bool {
+        let hit = matches!(self.peek(), Some(T::Word(x)) if x == w);
+        self.at += hit as usize;
+        hit
+    }
+    fn need(&mut self, c: char) -> Option<()> {
+        self.one(c).then_some(())
+    }
+
+    /// `T_30 *`, or nothing and it stays where it was
+    fn kind(&mut self) -> Option<String> {
+        let from = self.at;
+        let mut out = match self.peek() {
+            Some(T::Word(w)) if BASE.contains(&&w[..]) || ["T_", "A_", "K_", "S_"].iter().any(|p| w.starts_with(p)) => w.clone(),
+            _ => return None,
+        };
+        self.at += 1;
+        while self.op("*") {
+            out.push('*');
+        }
+        if self.at == from { None } else { Some(out) }
+    }
+
+    fn expr(&mut self, least: u8) -> Option<X> {
+        // somebody could make one that's a million deep
+        self.deep += 1;
+        let x = if self.deep > 200 { None } else { self.expr_in(least) };
+        self.deep -= 1;
+        x
+    }
+
+    fn expr_in(&mut self, least: u8) -> Option<X> {
+        let mut a = self.unary()?;
+        let mut n = 0;
+        loop {
+            // a + a + a + .. is deep too, just to the other side
+            n += 1;
+            if n > 500 {
+                return None;
+            }
+            if least <= 2 && self.one('?') {
+                let b = self.expr(1)?;
+                self.need(':')?;
+                a = X::If(Box::new(a), Box::new(b), Box::new(self.expr(2)?));
+                continue;
+            }
+            let Some(T::Op(o)) = self.peek() else { return Some(a) };
+            let o = *o;
+            let p = power(o);
+            if p == 0 || p < least {
+                return Some(a);
+            }
+            self.at += 1;
+            // = goes right to left
+            let b = self.expr(if p == 1 { 1 } else { p + 1 })?;
+            a = X::Bin(o, Box::new(a), Box::new(b));
+        }
+    }
+
+    fn unary(&mut self) -> Option<X> {
+        self.deep += 1;
+        let x = if self.deep > 200 { None } else { self.unary_in() };
+        self.deep -= 1;
+        x
+    }
+
+    fn unary_in(&mut self) -> Option<X> {
+        for o in ["*", "&", "-", "++", "--"] {
+            if self.op(o) {
+                return Some(X::Un(o, Box::new(self.unary()?)));
+            }
+        }
+        for o in ['!', '~'] {
+            if self.one(o) {
+                return Some(X::Un(if o == '!' { "!" } else { "~" }, Box::new(self.unary()?)));
+            }
+        }
+        let from = self.at;
+        if self.one('(') {
+            if let Some(k) = self.kind() {
+                if self.one(')') {
+                    return Some(X::Cast(k, Box::new(self.unary()?)));
+                }
+            }
+            self.at = from;
+        }
+        let mut a = match self.t.get(self.at)?.clone() {
+            T::Word(w) => {
+                self.at += 1;
+                X::Name(w)
+            }
+            T::Num(n) => {
+                self.at += 1;
+                X::Num(n)
+            }
+            T::Text(s) => {
+                self.at += 1;
+                X::Text(s)
+            }
+            T::One('(') => {
+                self.at += 1;
+                let x = self.expr(1)?;
+                self.need(')')?;
+                x
+            }
+            _ => return None,
+        };
+        let mut n = 0;
+        loop {
+            n += 1;
+            if n > 200 {
+                return None;
+            }
+            if self.one('(') {
+                let mut args = vec![];
+                while !self.one(')') {
+                    args.push(self.expr(1)?);
+                    if !self.one(',') {
+                        self.need(')')?;
+                        break;
+                    }
+                }
+                a = X::Call(Box::new(a), args);
+            } else if self.one('[') {
+                let i = self.expr(1)?;
+                self.need(']')?;
+                a = X::At(Box::new(a), Box::new(i));
+            } else if self.op("->") || self.one('.') {
+                let Some(T::Word(w)) = self.peek().cloned() else { return None };
+                self.at += 1;
+                a = X::Dot(Box::new(a), w);
+            } else if self.op("++") {
+                a = X::Post(Box::new(a), "++");
+            } else if self.op("--") {
+                a = X::Post(Box::new(a), "--");
+            } else {
+                return Some(a);
+            }
+        }
+    }
+
+    /// what's between { and }, or just one
+    fn body(&mut self) -> Option<Vec<S>> {
+        if !self.one('{') {
+            let mut one = vec![];
+            self.line(&mut one)?;
+            return Some(one);
+        }
+        let mut out = vec![];
+        while !self.one('}') {
+            self.line(&mut out)?;
+        }
+        Some(out)
+    }
+
+    fn line(&mut self, out: &mut Vec<S>) -> Option<()> {
+        self.deep += 1;
+        let r = if self.deep > 200 { None } else { self.line_in(out) };
+        self.deep -= 1;
+        r
+    }
+
+    fn line_in(&mut self, out: &mut Vec<S>) -> Option<()> {
+        if self.one(';') {
+            return Some(());
+        }
+        if self.peek() == Some(&T::One('{')) {
+            out.extend(self.body()?);
+            return Some(());
+        }
+        let s = if self.word("if") {
+            self.need('(')?;
+            let c = self.expr(1)?;
+            self.need(')')?;
+            let yes = self.body()?;
+            let no = if self.word("else") { self.body()? } else { vec![] };
+            S::If(c, yes, no)
+        } else if self.word("while") {
+            self.need('(')?;
+            let c = self.expr(1)?;
+            self.need(')')?;
+            S::While(c, self.body()?)
+        } else if self.word("do") {
+            let b = self.body()?;
+            self.word("while").then_some(())?;
+            self.need('(')?;
+            let c = self.expr(1)?;
+            self.need(')')?;
+            self.need(';')?;
+            if c == X::Name("true".into()) { S::While(c, b) } else { S::Until(b, c) }
+        } else if self.word("for") {
+            self.need('(')?;
+            let mut part = |end: char| -> Option<Option<X>> {
+                if self.one(end) {
+                    return Some(None);
+                }
+                let mut x = self.expr(1)?;
+                while self.one(',') {
+                    x = X::Bin(",", Box::new(x), Box::new(self.expr(1)?));
+                }
+                self.need(end)?;
+                Some(Some(x))
+            };
+            let (a, b, c) = (part(';')?, part(';')?, part(')')?);
+            S::For(a, b, c, self.body()?)
+        } else if self.word("switch") {
+            self.need('(')?;
+            let c = self.expr(1)?;
+            self.need(')')?;
+            S::Switch(c, self.body()?)
+        } else if self.word("case") {
+            let c = self.expr(3)?;
+            self.need(':')?;
+            S::Case(Some(c))
+        } else if self.word("default") {
+            self.need(':')?;
+            S::Case(None)
+        } else if self.word("return") {
+            let x = if self.peek() == Some(&T::One(';')) { None } else { Some(self.expr(1)?) };
+            self.need(';')?;
+            S::Return(x)
+        } else if self.word("goto") {
+            let Some(T::Word(w)) = self.peek().cloned() else { return None };
+            self.at += 1;
+            self.need(';')?;
+            S::Goto(w)
+        } else if self.word("break") {
+            self.need(';')?;
+            S::Break
+        } else if self.word("continue") {
+            self.need(';')?;
+            S::Continue
+        } else if let (Some(T::Word(w)), Some(T::One(':'))) = (self.peek().cloned(), self.t.get(self.at + 1)) {
+            self.at += 2;
+            S::Label(w)
+        } else {
+            let x = self.expr(1)?;
+            self.need(';')?;
+            S::Do(x)
+        };
+        out.push(s);
+        Some(())
+    }
+}
+
+// little helpers for looking at a tree
+
+fn each_x(x: &X, f: &mut dyn FnMut(&X)) {
+    f(x);
+    match x {
+        X::Un(_, a) | X::Post(a, _) | X::Dot(a, _) | X::Cast(_, a) => each_x(a, f),
+        X::Bin(_, a, b) | X::At(a, b) => {
+            each_x(a, f);
+            each_x(b, f);
+        }
+        X::Call(a, all) => {
+            each_x(a, f);
+            all.iter().for_each(|x| each_x(x, f));
+        }
+        X::If(a, b, c) => [a, b, c].into_iter().for_each(|x| each_x(x, f)),
+        X::Name(_) | X::Num(_) | X::Text(_) => {}
+    }
+}
+
+/// inside first, then itself
+fn change_x(x: &mut X, f: &mut dyn FnMut(&mut X)) {
+    match x {
+        X::Un(_, a) | X::Post(a, _) | X::Dot(a, _) | X::Cast(_, a) => change_x(a, f),
+        X::Bin(_, a, b) | X::At(a, b) => {
+            change_x(a, f);
+            change_x(b, f);
+        }
+        X::Call(a, all) => {
+            change_x(a, f);
+            all.iter_mut().for_each(|x| change_x(x, f));
+        }
+        X::If(a, b, c) => [a, b, c].into_iter().for_each(|x| change_x(x, f)),
+        X::Name(_) | X::Num(_) | X::Text(_) => {}
+    }
+    f(x);
+}
+
+fn each(b: &[S], f: &mut dyn FnMut(&X)) {
+    for s in b {
+        match s {
+            S::Do(x) | S::Case(Some(x)) | S::Return(Some(x)) => each_x(x, f),
+            S::If(c, a, b) => {
+                each_x(c, f);
+                each(a, f);
+                each(b, f);
+            }
+            S::While(c, b) | S::Switch(c, b) => {
+                each_x(c, f);
+                each(b, f);
+            }
+            S::Until(b, c) => {
+                each(b, f);
+                each_x(c, f);
+            }
+            S::For(a, b, c, d) => {
+                [a, b, c].into_iter().flatten().for_each(|x| each_x(x, f));
+                each(d, f);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn change(b: &mut [S], f: &mut dyn FnMut(&mut X)) {
+    for s in b {
+        match s {
+            S::Do(x) | S::Case(Some(x)) | S::Return(Some(x)) => change_x(x, f),
+            S::If(c, a, b) => {
+                change_x(c, f);
+                change(a, f);
+                change(b, f);
+            }
+            S::While(c, b) | S::Switch(c, b) => {
+                change_x(c, f);
+                change(b, f);
+            }
+            S::Until(b, c) => {
+                change(b, f);
+                change_x(c, f);
+            }
+            S::For(a, b, c, d) => {
+                [a, b, c].into_iter().flatten().for_each(|x| change_x(x, f));
+                change(d, f);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// every list of lines, the ones inside first
+fn lists(b: &mut Vec<S>, f: &mut dyn FnMut(&mut Vec<S>)) {
+    for s in b.iter_mut() {
+        match s {
+            S::If(_, a, b) => {
+                lists(a, f);
+                lists(b, f);
+            }
+            S::While(_, b) | S::Switch(_, b) | S::Until(b, _) | S::For(_, _, _, b) => lists(b, f),
+            _ => {}
+        }
+    }
+    f(b);
+}
+
+fn name(x: &X) -> Option<&str> {
+    match x {
+        X::Name(n) => Some(n),
+        _ => None,
+    }
+}
+
+/// str_12 -> 12
+fn id(s: &str, start: &str) -> Option<u32> {
+    s.strip_prefix(start)?.parse().ok()
+}
+
+fn zero(x: &X) -> bool {
+    match x {
+        X::Num(n) => n == "0" || n == "0x0",
+        X::Text(s) => s == "'\\0'",
+        X::Cast(_, x) => zero(x),
+        _ => false,
+    }
+}
+
+/// il2cpp's own helpers. they never have a name
+fn helper(x: &X) -> bool {
+    matches!(x, X::Call(f, _) if name(f).is_some_and(|n| !["m_", "same_", "NEON_", "SUB", "ZEXT", "SEXT", "CONCAT", "Math"].iter().any(|p| n.starts_with(p))))
+}
+
+/// one that throws
+fn stops(x: &S) -> bool {
+    matches!(x, S::Do(X::Call(f, _)) if name(f).is_some_and(|n| n.starts_with("stop_")))
+}
+
+fn uses(b: &[S], what: &X) -> usize {
+    let mut n = 0;
+    each(b, &mut |x| n += (x == what) as usize);
+    n
+}
+
+struct Work<'a> {
+    n: &'a dyn Names,
+    /// what ghidra says every variable is
+    kinds: HashMap<String, String>,
+    /// what's not c# yet
+    odd: BTreeSet<&'static str>,
+    taken: HashSet<String>,
+    class: u32,
+    /// what the method takes, with this
+    given: HashSet<String>,
+}
+
+/// what comes out for one method
+pub struct Done {
+    pub body: String,
+    /// empty = all of it is c#
+    pub odd: Vec<&'static str>,
+}
+
+/// None = this isn't c it can read
+pub fn translate(c: &str, class: u32, n: &dyn Names) -> Option<Done> {
+    // nobody wrote a method that long
+    if c.len() > 300_000 {
+        return None;
+    }
+    let t = cut(c)?;
+    let open = t.iter().position(|x| *x == T::One('{'))?;
+    let mut r = Read { t, at: 0, deep: 0 };
+    let mut kinds = HashMap::new();
+    // `int m_12(T_30 *this,int p_4)`
+    let from = r.t[..open].iter().position(|x| *x == T::One('('))?;
+    r.at = from + 1;
+    while r.at < open {
+        match (r.kind(), r.peek().cloned()) {
+            (Some(k), Some(T::Word(w))) => {
+                kinds.insert(w, k);
+            }
+            _ => break,
+        }
+        r.at += 1;
+        r.one(',');
+    }
+    let given = kinds.keys().cloned().collect();
+    r.at = open + 1;
+    // variables are all at the top
+    loop {
+        let from = r.at;
+        let Some(k) = r.kind() else { break };
+        let Some(T::Word(w)) = r.peek().cloned() else {
+            r.at = from;
+            break;
+        };
+        r.at += 1;
+        let mut k = k;
+        while r.one('[') {
+            r.at += 1;
+            r.need(']')?;
+            k.push_str("[]");
+        }
+        if !r.one(';') {
+            r.at = from;
+            break;
+        }
+        kinds.insert(w, k);
+    }
+    r.at -= 1;
+    r.t[r.at] = T::One('{');
+    let mut b = r.body()?;
+    if r.at != r.t.len() {
+        return None;
+    }
+    let mut w = Work { n, kinds, odd: BTreeSet::new(), taken: HashSet::new(), class, given };
+    w.clean(&mut b);
+    let names = w.names(&mut b);
+    let mut body = String::new();
+    w.lines(&b, 0, &names, &mut body);
+    Some(Done { body, odd: w.odd.into_iter().collect() })
+}
+
+impl Work<'_> {
+    /// il2cpp's own stuff goes, one kind at a time
+    fn clean(&mut self, b: &mut Vec<S>) {
+        // several places jump to the one throw at the end
+        let mut throws = HashMap::new();
+        lists(b, &mut |b| {
+            for i in 1..b.len() {
+                if let (S::Label(l), true) = (&b[i - 1], stops(&b[i])) {
+                    throws.insert(l.clone(), b[i].clone());
+                }
+            }
+        });
+        lists(b, &mut |b| {
+            for s in b.iter_mut() {
+                if let Some(t) = if let S::Goto(l) = s { throws.get(l) } else { None } {
+                    *s = t.clone();
+                }
+            }
+        });
+        let mut left = HashSet::new();
+        lists(b, &mut |b| left.extend(b.iter().filter_map(|s| if let S::Goto(l) = s { Some(l.clone()) } else { None })));
+        lists(b, &mut |b| {
+            b.retain(|s| !matches!(s, S::Label(l) if !left.contains(l)));
+            b.retain(|s| !set_up(s));
+        });
+        self.points(b);
+        self.copies(b);
+        lists(b, &mut |b| b.retain(|s| !set_up(s)));
+        // `if (x != null) { all of it } throw` is `if (x == null) throw; all of it`
+        lists(b, &mut |b| {
+            for i in 0..b.len() {
+                let last = i + 2 == b.len() && stops(&b[i + 1]);
+                match &mut b[i] {
+                    S::If(X::Bin(o, x, z), yes, no) if last && no.is_empty() && *o == "!=" && zero(z) && matches!(yes.last(), Some(S::Return(_))) => {
+                        let throw = S::If(X::Bin("==", x.clone(), z.clone()), vec![b[i + 1].clone()], vec![]);
+                        let S::If(_, yes, _) = b.remove(i) else { unreachable!() };
+                        b.pop();
+                        b.push(throw);
+                        b.extend(yes);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        lists(b, &mut |b| {
+            // else behind a throw isn't one
+            let mut i = 0;
+            while i < b.len() {
+                if let S::If(_, yes, no) = &mut b[i] {
+                    if yes.len() == 1 && stops(&yes[0]) && !no.is_empty() {
+                        let no = std::mem::take(no);
+                        b.splice(i + 1..i + 1, no);
+                    }
+                }
+                i += 1;
+            }
+            // c# checks these by itself, but only drop the check when what's behind it really uses the thing
+            let mut i = 0;
+            while i < b.len() {
+                let gone = match &b[i] {
+                    S::If(c, yes, no) if yes.len() == 1 && no.is_empty() && stops(&yes[0]) => implied(c, &b[i + 1..]),
+                    _ => false,
+                };
+                if gone { drop(b.remove(i)) } else { i += 1 }
+            }
+        });
+        change(b, &mut simpler);
+        self.better_kinds(b);
+        change(b, &mut |x| {
+            // (int)x when x is one
+            if let X::Cast(k, a) = x {
+                let same = self.kind(a).as_ref() == Some(k) || matches!((&k[..], &**a), ("int", X::Num(_)));
+                if same {
+                    *x = std::mem::replace(a, X::Num("0".into()));
+                }
+            }
+        });
+        lists(b, &mut bigger);
+        self.once(b);
+        lists(b, &mut |b| b.iter_mut().for_each(shorter));
+        if b.last() == Some(&S::Return(None)) {
+            b.pop();
+        }
+    }
+
+    /// `p = &a; if (..) p = &b; use(*p)` is just `p = a; ..`
+    fn points(&mut self, b: &mut [S]) {
+        let all: Vec<String> = self.kinds.keys().filter(|k| self.kinds[*k].ends_with("**")).cloned().collect();
+        for v in all {
+            let me = X::Name(v.clone());
+            let (mut set, mut read) = (0, 0);
+            each(b, &mut |x| match x {
+                X::Bin("=", a, to) if **a == me && matches!(&**to, X::Un("&", _)) => set += 1,
+                X::Un("*", a) if **a == me => read += 1,
+                _ => {}
+            });
+            if set == 0 || set + read != uses(b, &me) {
+                continue;
+            }
+            change(b, &mut |x| {
+                let new = match x {
+                    X::Bin("=", a, to) if **a == me => match &**to {
+                        X::Un("&", of) => X::Bin("=", a.clone(), of.clone()),
+                        _ => return,
+                    },
+                    X::Un("*", a) if **a == me => me.clone(),
+                    _ => return,
+                };
+                *x = new;
+            });
+            if let Some(k) = self.kinds.get_mut(&v) {
+                k.pop();
+            }
+        }
+    }
+
+    /// a variable that's only another name for something that never changes
+    fn copies(&mut self, b: &mut Vec<S>) {
+        let mut set: HashMap<String, Vec<X>> = HashMap::new();
+        let mut never = HashSet::new();
+        each(b, &mut |x| match x {
+            X::Bin("=", a, to) => {
+                if let Some(n) = name(a) {
+                    set.entry(n.into()).or_default().push((**to).clone());
+                }
+            }
+            X::Un("&" | "++" | "--", a) | X::Post(a, _) => never.extend(name(a).map(String::from)),
+            X::Bin(o, a, _) if power(o) == 1 => never.extend(name(a).map(String::from)),
+            _ => {}
+        });
+        // n = list.Length never changes either, as long as list doesn't
+        for (v, to) in &set {
+            let [len @ X::Dot(list, l)] = &to[..] else { continue };
+            let once = |n: &str| !never.contains(n) && set.get(n).map_or(0, |s| s.len()) == !self.given.contains(n) as usize;
+            if l == "Length" && name(list).is_some_and(once) && once(v) && self.kinds.contains_key(v) {
+                let me = X::Name(v.clone());
+                lists(b, &mut |b| b.retain(|s| !matches!(s, S::Do(X::Bin("=", a, _)) if **a == me)));
+                change(b, &mut |x| if *x == me { *x = len.clone() });
+            }
+        }
+        for (v, to) in &set {
+            let [X::Name(of)] = &to[..] else { continue };
+            let fixed = ["cls_", "str_"].iter().any(|p| of.starts_with(p)) || self.given.contains(of) && !set.contains_key(of) && !never.contains(of);
+            if !fixed || never.contains(v) || !self.kinds.contains_key(v) || self.given.contains(v) {
+                continue;
+            }
+            let (me, to) = (X::Name(v.clone()), X::Name(of.clone()));
+            lists(b, &mut |b| b.retain(|s| !matches!(s, S::Do(X::Bin("=", a, x)) if **a == me && **x == to)));
+            change(b, &mut |x| if *x == me { *x = to.clone() });
+        }
+    }
+
+    /// `v = something; return v;` doesn't need the v
+    fn once(&mut self, b: &mut Vec<S>) {
+        let mut n: HashMap<String, usize> = HashMap::new();
+        each(b, &mut |x| if let X::Name(v) = x { *n.entry(v.clone()).or_default() += 1 });
+        lists(b, &mut |b| {
+            let mut i = 0;
+            while i + 1 < b.len() {
+                let S::Do(X::Bin("=", v, val)) = &b[i] else {
+                    i += 1;
+                    continue;
+                };
+                let fits = name(v).is_some_and(|v| self.kinds.contains_key(v) && !self.given.contains(v) && n[v] == 2) && match &b[i + 1] {
+                    S::Return(Some(x)) => x == &**v,
+                    // the left side can't have anything in it that could change the value
+                    S::Do(X::Bin("=", to, x)) => x == v && matches!(&**to, X::Dot(a, _) if name(a).is_some()),
+                    _ => false,
+                };
+                if !fits {
+                    i += 1;
+                    continue;
+                }
+                let val = (**val).clone();
+                b.remove(i);
+                match &mut b[i] {
+                    S::Return(x) => *x = Some(val),
+                    S::Do(X::Bin(_, _, x)) => **x = val,
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    fn kind(&self, x: &X) -> Option<String> {
+        Some(match x {
+            X::Name(n) if n.starts_with("str_") => "STR*".into(),
+            X::Name(n) => self.kinds.get(n)?.clone(),
+            X::Cast(k, _) => k.clone(),
+            X::Dot(a, f) => match id(f, "f_") {
+                Some(i) => c_kind(&self.n.field(i)?.1)?,
+                None if f == "Length" => "int".into(),
+                None => return self.kind(a).filter(|_| false),
+            },
+            X::At(a, _) => {
+                let X::Dot(a, items) = &**a else { return None };
+                (items == "items").then_some(())?;
+                c_kind(self.kind(a)?.strip_prefix("A_")?.strip_suffix('*')?)?
+            }
+            X::Call(f, _) => match name(f)? {
+                "Math.Max" => "int".into(),
+                n => c_kind(&self.n.method(id(n, "m_")?)?.back)?,
+            },
+            X::Bin("+" | "-" | "*" | "&", a, b) => {
+                let (a, b) = (self.kind(a), self.kind(b));
+                match (a, b) {
+                    (Some(a), Some(b)) if a == b => a,
+                    (Some(a), None) | (None, Some(a)) => a,
+                    _ => return None,
+                }
+            }
+            X::Bin("==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||", ..) | X::Un("!", _) => "bool".into(),
+            _ => return None,
+        })
+    }
+
+    /// ghidra calls things uint or undefined8 when it can't tell. what goes in there says more
+    fn better_kinds(&mut self, b: &[S]) {
+        for _ in 0..3 {
+            let mut set: HashMap<String, Vec<Option<String>>> = HashMap::new();
+            let mut raw = HashSet::new();
+            each(b, &mut |x| match x {
+                X::Bin("=", a, to) => {
+                    if let (Some(n), false) = (name(a), zero(to)) {
+                        set.entry(n.into()).or_default().push(self.kind(to));
+                    }
+                }
+                // these mean something else without a sign
+                X::Bin("<" | ">" | "<=" | ">=" | "/" | "%" | ">>", a, b) => raw.extend([a, b].into_iter().filter_map(|x| name(x)).map(String::from)),
+                _ => {}
+            });
+            for (v, all) in set {
+                let Some(old) = self.kinds.get(&v) else { continue };
+                let size = match &old[..] {
+                    "uint" | "undefined4" => 4,
+                    "undefined8" | "ulong" | "void*" => 8,
+                    _ => continue,
+                };
+                let Some(Some(k)) = all.first() else { continue };
+                let fits = match &k[..] {
+                    "int" | "float" => size == 4,
+                    "long" | "double" => size == 8,
+                    k => size == 8 && k.ends_with('*') && k != "void*",
+                };
+                // its own old kind can be in there, from `x = x + 1`
+                if fits && !raw.contains(&v) && all.iter().all(|x| x.as_ref() == Some(k)) {
+                    self.kinds.insert(v, k.clone());
+                }
+            }
+        }
+    }
+
+    /// iVar1 -> num. gives back what every one is called, and where it gets declared
+    fn names(&mut self, b: &mut [S]) -> HashMap<String, String> {
+        let mut seen = vec![];
+        each(b, &mut |x| if let X::Name(n) = x {
+            if self.kinds.contains_key(n) && !seen.contains(n) {
+                seen.push(n.clone());
+            }
+        });
+        let mut out = HashMap::new();
+        if self.given.contains("this") {
+            out.insert("this".into(), "this".into());
+        }
+        for v in seen.iter().filter(|v| self.given.contains(*v)) {
+            if let Some((n, _)) = id(v, "p_").and_then(|i| self.n.param(i)) {
+                self.taken.insert(n.clone());
+                out.insert(v.clone(), n);
+            }
+        }
+        for v in &seen {
+            if out.contains_key(v) || odd_name(v) {
+                continue;
+            }
+            let start = match &self.kinds[v][..] {
+                // it goes into some method, so that one's name for it fits
+                _ if v.starts_with("p_") => id(v, "p_").and_then(|i| self.n.param(i)).map_or("num".into(), |p| p.0),
+                "bool" => "flag".into(),
+                "float" | "double" => "value".into(),
+                "STR*" => "text".into(),
+                k if k.starts_with("A_") => "list".into(),
+                k if k.starts_with("T_") => {
+                    let n = id(k.trim_end_matches('*'), "T_").and_then(|i| self.n.class(i)).unwrap_or_default();
+                    let n: String = n.chars().filter(|c| c.is_alphanumeric() || *c == '_').collect();
+                    let mut c = n.chars();
+                    c.next().map_or("thing".into(), |f| f.to_lowercase().collect::<String>() + c.as_str())
+                }
+                k if k.ends_with('*') => "thing".into(),
+                _ => "num".to_string(),
+            };
+            let free = (1..).map(|i| if i == 1 { start.clone() } else { format!("{start}{i}") }).find(|n| !self.taken.contains(n)).unwrap();
+            self.taken.insert(free.clone());
+            out.insert(v.clone(), free);
+        }
+        out
+    }
+
+    fn odd(&mut self, why: &'static str) {
+        self.odd.insert(why);
+    }
+
+    fn spell(&mut self, k: &str) -> String {
+        let base = k.trim_end_matches('*');
+        let s = match (base, k.len() - base.len()) {
+            ("STR", 1) => Some("string".into()),
+            ("void", 1) => Some("object".into()),
+            ("longlong", 0) => Some("long".into()),
+            ("ulonglong", 0) => Some("ulong".into()),
+            ("wchar16", 0) => Some("char".into()),
+            ("char", 0) => Some("sbyte".into()),
+            ("uchar", 0) => Some("byte".into()),
+            (_, 1) if base.starts_with("T_") => id(base, "T_").and_then(|i| self.n.class(i)),
+            (_, 0) if base.starts_with("T_") => id(base, "T_").and_then(|i| self.n.class(i)),
+            (_, 1) if base.starts_with("A_") => self.n.spell(&format!("a{}", &base[2..])),
+            (_, 0) if BASE.contains(&base) && !base.starts_with("undefined") && !matches!(base, "code" | "void" | "STR") => Some(base.into()),
+            _ => None,
+        };
+        s.unwrap_or_else(|| {
+            self.odd("a type nobody knows");
+            k.into()
+        })
+    }
+
+    fn lines(&mut self, b: &[S], deep: usize, names: &HashMap<String, String>, out: &mut String) {
+        let mut known = HashSet::new();
+        self.block(b, deep, names, &mut known, out);
+    }
+
+    /// known = already declared
+    fn block(&mut self, b: &[S], deep: usize, names: &HashMap<String, String>, known: &mut HashSet<String>, out: &mut String) {
+        let pad = "    ".repeat(deep);
+        // when a variable is only used in one line's inside, it can wait til then
+        let mine: Vec<String> = names.keys().filter(|v| !self.given.contains(*v) && !known.contains(*v)).filter(|v| {
+            let me = X::Name(v.to_string());
+            let mut used = b.iter().filter(|s| uses(std::slice::from_ref(s), &me) > 0);
+            match (used.next(), used.next()) {
+                (Some(s), None) => !waits(s, &me),
+                (Some(_), Some(_)) => true,
+                _ => false,
+            }
+        }).cloned().collect();
+        let mut first: Vec<(usize, String)> = mine.into_iter().map(|v| (b.iter().position(|s| uses(std::slice::from_ref(s), &X::Name(v.clone())) > 0).unwrap(), v)).collect();
+        first.sort_by(|a, b| (a.0, &names[&a.1]).cmp(&(b.0, &names[&b.1])));
+        let mut added = vec![];
+        for (i, s) in b.iter().enumerate() {
+            let mut lead = String::new();
+            for (_, v) in first.iter().filter(|f| f.0 == i) {
+                let kind = self.kinds[v].clone();
+                let kind = self.spell(&kind);
+                match s {
+                    S::Do(X::Bin("=", a, to)) if name(a) == Some(v) && uses(&[S::Do((**to).clone())], a) == 0 => lead = kind + " ",
+                    S::For(Some(X::Bin("=", a, _)), ..) if name(a) == Some(v) && b[i + 1..].iter().all(|s| uses(std::slice::from_ref(s), a) == 0) => lead = kind + " ",
+                    _ => drop(writeln!(out, "{pad}{kind} {};", names[v])),
+                }
+                known.insert(v.clone());
+                added.push(v.clone());
+            }
+            self.one(s, deep, &lead, names, known, out);
+        }
+        added.iter().for_each(|v| {
+            known.remove(v);
+        });
+    }
+
+    fn one(&mut self, s: &S, deep: usize, lead: &str, names: &HashMap<String, String>, known: &mut HashSet<String>, out: &mut String) {
+        let pad = "    ".repeat(deep);
+        let mut inside = |me: &mut Self, b: &[S], out: &mut String| me.block(b, deep + 1, names, known, out);
+        match s {
+            S::Do(_) if stops(s) => {
+                self.odd("it stops with an error, no idea which one");
+                let _ = writeln!(out, "{pad}throw new Exception();");
+            }
+            S::Do(x) => {
+                let x = self.x(x, 0, names);
+                let _ = writeln!(out, "{pad}{lead}{x};");
+            }
+            S::If(c, yes, no) => {
+                let c = self.x(c, 0, names);
+                let _ = writeln!(out, "{pad}if ({c}) {{");
+                inside(self, yes, out);
+                if let [S::If(..)] = &no[..] {
+                    let mut rest = String::new();
+                    self.one(&no[0], deep, "", names, known, &mut rest);
+                    // a variable up there would need a line of its own, but those come from block()
+                    let _ = write!(out, "{pad}}} else {}", rest.trim_start());
+                    return;
+                }
+                if !no.is_empty() {
+                    let _ = writeln!(out, "{pad}}} else {{");
+                    inside(self, no, out);
+                }
+                let _ = writeln!(out, "{pad}}}");
+            }
+            S::While(c, b) => {
+                let c = self.x(c, 0, names);
+                let _ = writeln!(out, "{pad}while ({c}) {{");
+                inside(self, b, out);
+                let _ = writeln!(out, "{pad}}}");
+            }
+            S::Until(b, c) => {
+                let _ = writeln!(out, "{pad}do {{");
+                inside(self, b, out);
+                let c = self.x(c, 0, names);
+                let _ = writeln!(out, "{pad}}} while ({c});");
+            }
+            S::For(a, c, e, b) => {
+                let mut part = |x: &Option<X>| x.as_ref().map_or(String::new(), |x| self.x(x, 0, names));
+                let (a, c, e) = (part(a), part(c), part(e));
+                let _ = writeln!(out, "{pad}for ({lead}{a}; {c}; {e}) {{");
+                inside(self, b, out);
+                let _ = writeln!(out, "{pad}}}");
+            }
+            S::Switch(c, b) => {
+                let c = self.x(c, 0, names);
+                let _ = writeln!(out, "{pad}switch ({c}) {{");
+                inside(self, b, out);
+                let _ = writeln!(out, "{pad}}}");
+            }
+            S::Case(Some(c)) => {
+                let c = self.x(c, 0, names);
+                let _ = writeln!(out, "{pad}case {c}:");
+            }
+            S::Case(None) => drop(writeln!(out, "{pad}default:")),
+            S::Return(None) => drop(writeln!(out, "{pad}return;")),
+            S::Return(Some(x)) => {
+                let x = self.x(x, 0, names);
+                let _ = writeln!(out, "{pad}return {x};");
+            }
+            S::Goto(l) => {
+                self.odd("jumps that were loops or ifs once");
+                let _ = writeln!(out, "{pad}goto {l};");
+            }
+            S::Label(l) => drop(writeln!(out, "{}{l}:", "    ".repeat(deep.saturating_sub(1)))),
+            S::Break => drop(writeln!(out, "{pad}break;")),
+            S::Continue => drop(writeln!(out, "{pad}continue;")),
+        }
+    }
+
+    fn list(&mut self, all: &[X], names: &HashMap<String, String>) -> String {
+        all.iter().map(|x| self.x(x, 1, names)).collect::<Vec<_>>().join(", ")
+    }
+
+    /// `this.name` only when there's something else with that name around
+    fn mine(&self, n: String) -> String {
+        if self.taken.contains(&n) { format!("this.{n}") } else { n }
+    }
+
+    fn short(&self, class: u32) -> String {
+        self.n.class(class).unwrap_or_else(|| "?".into())
+    }
+
+    /// outer = how strong what's around it is, so it knows if it needs ( )
+    fn x(&mut self, x: &X, outer: u8, names: &HashMap<String, String>) -> String {
+        const TOP: u8 = 14;
+        match x {
+            X::Name(n) => {
+                if let Some(n) = names.get(n) {
+                    return n.clone();
+                }
+                if let Some(t) = id(n, "str_").and_then(|i| self.n.text(i)) {
+                    return quote(&t);
+                }
+                if let Some(c) = id(n, "cls_") {
+                    self.odd("il2cpp's own calls");
+                    return format!("typeof({})", self.short(c));
+                }
+                if !matches!(&n[..], "true" | "false" | "Math.Max" | "Mathf.Sqrt" | "Mathf.Abs") {
+                    self.odd(if n.starts_with("func_0x") || n.starts_with("FUN_") || n == "method" { "il2cpp's own calls" } else { "leftovers from the machine code" });
+                }
+                n.clone()
+            }
+            X::Num(n) => number(n),
+            X::Text(s) => s.clone(),
+            X::Un(o, a) => {
+                if matches!(*o, "*" | "&") {
+                    self.odd("memory it reads without saying what's there");
+                }
+                let a = self.x(a, 13, names);
+                let s = if a.starts_with(*o) { format!("{o}({a})") } else { format!("{o}{a}") };
+                if outer > 13 { format!("({s})") } else { s }
+            }
+            X::Post(a, o) => format!("{}{o}", self.x(a, TOP, names)),
+            X::Bin(o, a, b) => {
+                let p = power(o);
+                // null, not 0
+                let null = |me: &Self, x: &X, other: &X| zero(x) && me.kind(other).is_some_and(|k| k.ends_with('*'));
+                let (an, bn) = (null(self, a, b), null(self, b, a));
+                let sa = if an { "null".into() } else { self.x(a, if p == 1 { 2 } else { p }, names) };
+                let sb = if bn { "null".into() } else { self.x(b, if p == 1 { 1 } else { p + 1 }, names) };
+                let s = if *o == "," { format!("{sa}, {sb}") } else { format!("{sa} {o} {sb}") };
+                if p < outer { format!("({s})") } else { s }
+            }
+            X::If(c, a, b) => {
+                let s = format!("{} ? {} : {}", self.x(c, 3, names), self.x(a, 2, names), self.x(b, 2, names));
+                if outer > 2 { format!("({s})") } else { s }
+            }
+            X::Cast(k, a) => {
+                if zero(a) && k.ends_with('*') {
+                    return "null".into();
+                }
+                if k.ends_with('*') && self.kind(a).is_none_or(|x| !x.ends_with('*')) {
+                    self.odd("memory it reads without saying what's there");
+                }
+                let s = format!("({}){}", self.spell(k), self.x(a, 13, names));
+                if outer > 13 { format!("({s})") } else { s }
+            }
+            X::At(a, i) => {
+                let a = match &**a {
+                    X::Dot(a, items) if items == "items" => a,
+                    a => a,
+                };
+                // an index is an int, ghidra likes to say so
+                let i = match &**i {
+                    X::Cast(k, i) if matches!(&k[..], "int" | "long" | "ulong" | "uint") && !matches!(&**i, X::Bin(..)) => i,
+                    i => i,
+                };
+                format!("{}[{}]", self.x(a, TOP, names), self.x(i, 0, names))
+            }
+            X::Dot(a, f) => {
+                let Some((n, _, owner, fixed)) = id(f, "f_").and_then(|i| self.n.field(i)) else {
+                    if f != "Length" {
+                        self.odd("leftovers from the machine code");
+                    }
+                    return format!("{}.{f}", self.x(a, TOP, names));
+                };
+                if fixed {
+                    // cls_3->statics->f_7
+                    if let X::Dot(k, s) = &**a {
+                        if s == "statics" && name(k) == Some(&format!("cls_{owner}")) {
+                            return if owner == self.class { n } else { format!("{}.{n}", self.short(owner)) };
+                        }
+                    }
+                    self.odd("leftovers from the machine code");
+                }
+                if name(a) == Some("this") {
+                    return self.mine(n);
+                }
+                format!("{}.{n}", self.x(a, TOP, names))
+            }
+            X::Call(f, args) => {
+                let m = name(f).and_then(|n| id(n, "m_")).and_then(|i| self.n.method(i));
+                let Some(m) = m else {
+                    if name(f).is_some_and(|n| n.starts_with("same_")) {
+                        self.odd("calls to code that a few methods share");
+                    }
+                    return format!("{}({})", self.x(f, TOP, names), self.list(args, names));
+                };
+                // the last one is always il2cpp's
+                if args.len() != m.takes + !m.fixed as usize + 1 {
+                    self.odd("calls where it can't tell what goes in");
+                    return format!("{}.{}({})", self.short(m.owner), m.name, self.list(args, names));
+                }
+                let args = &args[..args.len() - 1];
+                let (of, args) = if m.fixed { (None, args) } else { (args.first(), &args[1.min(args.len())..]) };
+                let to = match of {
+                    None if m.owner == self.class => String::new(),
+                    None => self.short(m.owner) + ".",
+                    Some(X::Name(n)) if n == "this" => String::new(),
+                    Some(x) => self.x(x, TOP, names) + ".",
+                };
+                match (m.name.strip_prefix("get_"), m.name.strip_prefix("set_"), args) {
+                    (Some(p), _, []) => format!("{to}{p}"),
+                    (_, Some(p), [v]) => {
+                        let s = format!("{to}{p} = {}", self.x(v, 1, names));
+                        if outer > 0 { format!("({s})") } else { s }
+                    }
+                    _ => format!("{to}{}({})", m.name, self.list(args, names)),
+                }
+            }
+        }
+    }
+}
+
+/// `if (!ready) { get everything this method needs; ready = true; }`, or `if (!Thing.started) start(Thing)`. c# does both by itself
+fn set_up(s: &S) -> bool {
+    let S::If(c, yes, no) = s else { return false };
+    if !no.is_empty() || yes.is_empty() {
+        return false;
+    }
+    let X::Bin("==", flag, z) = c else { return false };
+    if !zero(z) {
+        return false;
+    }
+    if let X::Dot(k, f) = &**flag {
+        let of = |s: &S| matches!(s, S::Do(x) if helper(x) && matches!(x, X::Call(_, a) if a.first() == Some(k)));
+        return f.starts_with("started") && name(k).is_some_and(|n| n.starts_with("cls_")) && yes.len() == 1 && of(&yes[0]);
+    }
+    let flag = match &**flag {
+        X::Bin("&", a, one) if matches!(&**one, X::Num(n) if n == "1") => a,
+        f => f,
+    };
+    let is_flag = name(flag).is_some_and(|n| !n.starts_with("p_") && !n.starts_with("this") && !local(n));
+    let mut done = false;
+    is_flag && yes.iter().all(|s| match s {
+        S::Do(X::Bin("=", a, to)) if **a == *flag => {
+            done = matches!(&**to, X::Num(n) if n == "1" || n == "0x1") || matches!(&**to, X::Text(t) if t == "'\\x01'") || **to == X::Name("true".into());
+            done
+        }
+        S::Do(X::Bin("=", a, to)) => name(a) == Some("method") && name(to).is_some_and(|n| n.starts_with("extraout_")),
+        S::Do(x) if helper(x) => matches!(x, X::Call(_, a) if a.first().is_none_or(|a| matches!(a, X::Un("&", _) | X::Num(_)))),
+        _ => false,
+    }) && done
+}
+
+/// a variable ghidra made up: iVar1, pTVar12, extraout_x0
+fn local(n: &str) -> bool {
+    odd_name(n) || n.trim_end_matches(|c: char| c.is_ascii_digit()).ends_with("Var") || n.starts_with("local_")
+}
+
+/// what was in a register, and nobody said why
+fn odd_name(n: &str) -> bool {
+    n == "method" || ["extraout", "unaff_", "in_", "auVar"].iter().any(|p| n.starts_with(p))
+}
+
+/// `if (c) throw` that c# does without being asked: x is null and x.something comes right after, or i is outside of list and there's list[i]
+fn implied(c: &X, rest: &[S]) -> bool {
+    let mut hit = false;
+    match c {
+        X::Bin("==", x, z) if zero(z) => each(rest, &mut |y| match y {
+            X::Dot(a, _) => hit |= a == x,
+            // x.Method()
+            X::Call(f, args) => hit |= name(f).is_some_and(|n| n.starts_with("m_")) && args.first() == Some(x),
+            _ => {}
+        }),
+        // it's written both ways around
+        X::Bin("<=", n, i) | X::Bin(">=", i, n) => {
+            if let X::Dot(list, l) = bare(n) {
+                if l == "Length" {
+                    each(rest, &mut |y| if let X::At(a, k) = y {
+                        hit |= matches!(&**a, X::Dot(a, f) if a == list && f == "items") && bare(k) == bare(i);
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+    hit
+}
+
+fn bare(x: &X) -> &X {
+    match x {
+        X::Cast(k, x) if !k.ends_with('*') => bare(x),
+        x => x,
+    }
+}
+
+/// same thing, but how a person says it
+fn simpler(x: &mut X) {
+    let new = match x {
+        // x & ~(x >> 31) is what "not below 0" ends up as
+        X::Bin("&", a, b) => match &**b {
+            X::Bin("^", s, all) if matches!(&**all, X::Num(n) if n.eq_ignore_ascii_case("0xffffffffu") || n.eq_ignore_ascii_case("0xffffffff")) => match &**s {
+                X::Bin(">>", s, n) if bare(s) == bare(a) && **n == X::Num("0x1f".into()) => X::Call(Box::new(X::Name("Math.Max".into())), vec![bare(a).clone(), X::Num("0".into())]),
+                _ => return,
+            },
+            _ => return,
+        },
+        // 0 < x
+        X::Bin(o @ ("<" | ">" | "<=" | ">="), a, b) if matches!(**a, X::Num(_)) && !matches!(**b, X::Num(_)) => {
+            X::Bin(match *o { "<" => ">", ">" => "<", "<=" => ">=", _ => "<=" }, b.clone(), a.clone())
+        }
+        X::Call(f, args) if args.len() == 3 => {
+            let of = |x: &X| Box::new(float(x));
+            let (a, b, c) = (of(&args[0]), of(&args[1]), of(&args[2]));
+            match name(f) {
+                Some("NEON_fmadd") => X::Bin("+", Box::new(X::Bin("*", a, b)), c),
+                Some("NEON_fmsub") => X::Bin("-", c, Box::new(X::Bin("*", a, b))),
+                Some("NEON_fnmsub") => X::Bin("-", Box::new(X::Bin("*", a, b)), c),
+                _ => return,
+            }
+        }
+        X::Call(f, args) if args.len() == 1 => match name(f) {
+            Some("SQRT") => X::Call(Box::new(X::Name("Mathf.Sqrt".into())), args.clone()),
+            Some("ABS") => X::Call(Box::new(X::Name("Mathf.Abs".into())), args.clone()),
+            _ => return,
+        },
+        // people write * 8, the chip does << 3
+        X::Bin("<<", a, n) if !matches!(**a, X::Num(_)) => match &**n {
+            X::Num(n) if n.parse::<u32>().is_ok_and(|n| n <= 10) => X::Bin("*", a.clone(), Box::new(X::Num((1 << n.parse::<u32>().unwrap()).to_string()))),
+            _ => return,
+        },
+        // a + -3
+        X::Bin("+", a, b) => match &**b {
+            X::Num(n) if n.starts_with('-') => X::Bin("-", a.clone(), Box::new(X::Num(n[1..].into()))),
+            X::Un("-", b) => X::Bin("-", a.clone(), b.clone()),
+            _ => return,
+        },
+        _ => return,
+    };
+    *x = new;
+}
+
+
+/// 0x3f000000 where only a float can be is 0.5
+fn float(x: &X) -> X {
+    match x {
+        X::Num(n) => match n.strip_prefix("0x").and_then(|h| u32::from_str_radix(h, 16).ok()).map(f32::from_bits) {
+            Some(f) if f.is_finite() => X::Text(format!("{f}f")),
+            _ => x.clone(),
+        },
+        _ => x.clone(),
+    }
+}
+
+/// `n = a - b; if (n != 0 && b <= a)` is how the chip says a > b
+fn bigger(b: &mut Vec<S>) {
+    for i in 1..b.len() {
+        let (before, after) = b.split_at_mut(i);
+        let (S::Do(X::Bin("=", n, d)), S::If(c, ..)) = (&before[i - 1], &mut after[0]) else { continue };
+        let X::Bin("-", big, small) = &**d else { continue };
+        let hit = match &*c {
+            X::Bin("&&", x, y) => matches!((&**x, &**y), (X::Bin("!=", x, z), X::Bin("<=", s, l)) if x == n && zero(z) && s == small && l == big),
+            _ => false,
+        };
+        if hit {
+            *c = X::Bin(">", big.clone(), small.clone());
+        }
+    }
+}
+
+/// x = x + 1 is x++
+fn shorter(s: &mut S) {
+    let S::Do(X::Bin("=", a, b)) = s else { return };
+    let X::Bin(o, l, r) = &**b else { return };
+    // nothing in there that does something twice
+    let mut calls = false;
+    each_x(a, &mut |x| calls |= matches!(x, X::Call(..)));
+    if calls || l != a {
+        return;
+    }
+    let one = matches!(&**r, X::Num(n) if n == "1" || n == "0x1");
+    *s = S::Do(match (*o, one) {
+        ("+", true) => X::Post(a.clone(), "++"),
+        ("-", true) => X::Post(a.clone(), "--"),
+        ("+", _) => X::Bin("+=", a.clone(), r.clone()),
+        ("-", _) => X::Bin("-=", a.clone(), r.clone()),
+        ("*", _) => X::Bin("*=", a.clone(), r.clone()),
+        _ => return,
+    });
+}
+
+/// everything about this variable is inside of the line's { }, and it doesn't carry over from one round of a loop to the next
+fn waits(s: &S, me: &X) -> bool {
+    let fresh = |b: &[S]| {
+        let first = b.iter().find(|s| uses(std::slice::from_ref(s), me) > 0);
+        matches!(first, Some(S::Do(X::Bin("=", a, to))) if **a == *me && uses(&[S::Do((**to).clone())], me) == 0)
+    };
+    let in_x = |x: &X| uses(&[S::Do(x.clone())], me) > 0;
+    match s {
+        // `} else if (` has no room for it
+        S::If(c, a, b) => !in_x(c) && (uses(a, me) == 0 || uses(b, me) == 0) && !matches!(&b[..], [S::If(..)] if uses(b, me) > 0),
+        S::While(c, b) => !in_x(c) && fresh(b),
+        _ => false,
+    }
+}
+
+fn number(n: &str) -> String {
+    let (h, end) = match n.strip_prefix("0x") {
+        Some(h) => (h.trim_end_matches(['U', 'u', 'L', 'l']), true),
+        None => return n.trim_end_matches(['U', 'u']).into(),
+    };
+    match u64::from_str_radix(h, 16) {
+        // big ones are flags or colors most of the time, those read better like this
+        Ok(v) if end && v < 0x10000 => v.to_string(),
+        Ok(v) if h.len() == 8 && v > 0xffff_0000 => (v as u32 as i32).to_string(),
+        _ => format!("0x{h}"),
+    }
+}
+
+/// what ghidra calls the type behind one of our letters
+fn c_kind(l: &str) -> Option<String> {
+    let (c, rest) = (l.chars().next()?, l.get(1..)?);
+    Some(match c {
+        'v' => "void".into(),
+        'b' => "bool".into(),
+        '1' => "sbyte".into(),
+        '2' => "byte".into(),
+        '3' => "short".into(),
+        'h' | '4' => "ushort".into(),
+        '5' => "int".into(),
+        '6' => "uint".into(),
+        '7' => "long".into(),
+        '8' => "ulong".into(),
+        'f' => "float".into(),
+        'd' => "double".into(),
+        't' => "STR*".into(),
+        'o' => "void*".into(),
+        'c' => format!("T_{rest}*"),
+        's' => format!("T_{rest}"),
+        'a' => format!("A_{rest}*"),
+        _ => return None,
+    })
+}
+
+pub fn quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => drop(write!(out, "\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}

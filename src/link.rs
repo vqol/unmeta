@@ -2,15 +2,17 @@
 //!
 //! il2cpp has a table for every dll: its name, how many funcs, and where they are. and one with every type. the metadata
 //! says what all of that has to be, so a table only counts when every name and number fits. nothing in here is a guess
+use crate::csharp;
 use crate::elf::{cstr, u32at, u64at, Elf, LOAD_BASE};
 use crate::layout::Solved;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 const NONE: u32 = u32::MAX;
 
 pub struct Linked<'a> {
+    e: &'a Elf,
     b: &'a [u8],
     s: &'a Solved,
     /// where the code of every method is, same order as in the metadata. None = it has no code
@@ -18,6 +20,8 @@ pub struct Linked<'a> {
     types: Option<Types>,
     /// type definition -> the one it's inside of
     outer: HashMap<u32, u32>,
+    /// field -> its class
+    field_owner: Vec<u32>,
 }
 
 /// il2cpp's own list of types. fields and methods only say "number 1234 in there"
@@ -26,6 +30,8 @@ struct Types {
     count: u64,
     /// for every type definition: a pointer to where its fields are in an object
     offsets: u64,
+    /// same for how big one is
+    sizes: u64,
     /// "ref" is one bit, and it moved once
     by_ref: u32,
     /// generic types point at the real one. before v27 it's a number
@@ -84,7 +90,11 @@ pub fn link<'a>(e: &'a Elf, b: &'a [u8], s: &'a Solved) -> Result<Linked<'a>, St
     let nested: Vec<u32> = s.rows("nestedTypes", ["type"]).map(|r| r[0]).collect();
     let outer = s.rows("typeDefinitions", ["nestedTypes", "nestedCount"]).enumerate().filter(|(_, r)| r[0] != NONE)
         .flat_map(|(i, r)| nested.iter().skip(r[0] as usize).take(r[1] as usize).map(move |t| (*t, i as u32))).collect();
-    Ok(Linked { b, s, methods, types: types_table(b, s), outer })
+    let mut field_owner = vec![NONE; s.rows("fields", ["name"]).count()];
+    for (i, [first, n]) in s.rows("typeDefinitions", ["fields", "fieldCount"]).enumerate() {
+        field_owner.iter_mut().skip(first as usize).take(n as usize).for_each(|o| *o = i as u32);
+    }
+    Ok(Linked { e, b, s, methods, types: types_table(b, s), outer, field_owner })
 }
 
 /// two lists in a row have one entry for every type definition, and somewhere before those is the one with all types.
@@ -96,7 +106,7 @@ fn types_table(b: &[u8], s: &Solved) -> Option<Types> {
     let word = |at: u64| u64at(b, at as usize);
     let mut hit = None;
     for at in (0..(b.len() as u64).saturating_sub(32)).step_by(8).filter(|at| word(*at) == n && word(at + 16) == n) {
-        let (Some(offsets), Some(_)) = (follow(b, at + 8), follow(b, at + 24)) else { continue };
+        let (Some(offsets), Some(sizes)) = (follow(b, at + 8), follow(b, at + 24)) else { continue };
         for back in (2..14).map(|i| at.checked_sub(i * 8)) {
             let Some((back, list)) = back.and_then(|x| Some((x, follow(b, x + 8)?))) else { continue };
             let count = word(back);
@@ -116,13 +126,44 @@ fn types_table(b: &[u8], s: &Solved) -> Option<Types> {
             }
             // newer ones use the top bit for "it's a struct", and that pushed "ref" down
             let new = own.iter().any(|r| get(r[0]).is_some_and(|t| t.1 >> 16 & 0xff == 0x11 && t.1 >> 31 == 1));
-            let t = Types { at: list, count, offsets, by_ref: if new { 1 << 29 } else { 1 << 30 }, pointers: s.number() >= 27 };
+            let t = Types { at: list, count, offsets, sizes, by_ref: if new { 1 << 29 } else { 1 << 30 }, pointers: s.number() >= 27 };
             if hit.replace(t).is_some_and(|old: Types| old.at != list) {
                 return None;
             }
         }
     }
     hit
+}
+
+impl csharp::Names for Linked<'_> {
+    fn field(&self, i: u32) -> Option<(String, String, u32, bool)> {
+        let [name, of] = self.s.row("fields", i, ["name", "type"])?;
+        // fields don't say whose they are, but they're in order
+        let owner = *self.field_owner.get(i as usize)?;
+        Some((self.s.string(name), self.letter(of), owner, self.bits(of) & 0x10 != 0))
+    }
+    fn method(&self, i: u32) -> Option<csharp::Method> {
+        let [name, owner, flags, takes, back] = self.s.row("methods", i, ["name", "owner", "flags", "paramCount", "return"])?;
+        Some(csharp::Method { name: self.s.string(name), owner, fixed: flags & 0x10 != 0, takes: takes as usize, back: self.letter(back) })
+    }
+    fn param(&self, i: u32) -> Option<(String, String)> {
+        let [name, of] = self.s.row("parameters", i, ["name", "type"])?;
+        Some((self.s.string(name), self.letter(of)))
+    }
+    fn class(&self, i: u32) -> Option<String> {
+        Some(short(&self.type_name(i)))
+    }
+    fn text(&self, i: u32) -> Option<String> {
+        String::from_utf8(self.s.literal(i as usize).to_vec()).ok()
+    }
+    fn spell(&self, l: &str) -> Option<String> {
+        let (c, rest) = (l.chars().next()?, l.get(1..)?);
+        Some(match c {
+            'c' | 's' => csharp::Names::class(self, rest.parse().ok()?)?,
+            'a' => csharp::Names::spell(self, rest)? + "[]",
+            _ => ["void", "bool", "char", "sbyte", "byte", "short", "ushort", "int", "uint", "long", "ulong", "float", "double", "string", "object"]["vbh12345678fdto".find(c)?].into(),
+        })
+    }
 }
 
 impl Linked<'_> {
@@ -241,37 +282,354 @@ impl Linked<'_> {
 
     /// every class with its fields and methods, close to how it was written
     pub fn dump(&self) -> String {
-        let s = self.s;
         let mut out = String::new();
-        let params: Vec<[u32; 2]> = s.rows("parameters", ["name", "type"]).collect();
-        let fields: Vec<[u32; 2]> = s.rows("fields", ["name", "type"]).collect();
-        let methods: Vec<[u32; 6]> = s.rows("methods", ["name", "return", "params", "paramCount", "flags", "container"]).collect();
-        for [image, first, n] in s.rows("images", ["name", "types", "typeCount"]) {
-            let _ = writeln!(out, "// {}", s.string(image));
+        for [image, first, n] in self.s.rows("images", ["name", "types", "typeCount"]) {
+            let _ = writeln!(out, "// {}", self.s.string(image));
             for i in (0..n).map_while(|k| first.checked_add(k)) {
-                let Some([flags, bits, parent, f0, m0, fn_, mn]) = s.row("typeDefinitions", i, ["flags", "bits", "parent", "fields", "methods", "fieldCount", "methodCount"]) else { break };
-                let what = if flags & 0x20 != 0 { "interface" } else if bits & 2 != 0 { "enum" } else if bits & 1 != 0 { "struct" } else { "class" };
-                let from = if what == "class" && parent != NONE { self.type_at(parent) } else { "object".into() };
-                let _ = writeln!(out, "\n{}{}{what} {}{}\n{{", access(flags & 7, true), if what == "class" && flags & 0x180 == 0x180 { "static " } else if what == "class" && flags & 0x80 != 0 { "abstract " } else { "" },
-                    self.type_name(i), if matches!(&from[..], "object" | "?") { String::new() } else { format!(" : {from}") });
-                let offsets = self.types.as_ref().and_then(|t| follow(self.b, t.offsets + i as u64 * 8));
-                for k in 0..fn_ {
-                    let Some([name, of]) = f0.checked_add(k).and_then(|f| fields.get(f as usize)) else { break };
-                    let at = offsets.map(|o| u32at(self.b, (o + k as u64 * 4) as usize)).filter(|_| what != "enum");
-                    let _ = writeln!(out, "    {} {};{}", self.type_at(*of), s.string(*name), at.map_or(String::new(), |a| format!(" // {a:#x}")));
-                }
-                for k in 0..mn {
-                    let Some((m, [name, back, p0, pn, flags, container])) = m0.checked_add(k).and_then(|m| Some((m, methods.get(m as usize)?))) else { break };
-                    let args: Vec<String> = (0..*pn).map_while(|k| params.get(p0.checked_add(k)? as usize)).map(|p| format!("{} {}", self.type_at(p[1]), s.string(p[0]))).collect();
-                    let kind = if flags & 0x10 != 0 { "static " } else if what != "interface" && flags & 0x400 != 0 { "abstract " } else if flags & 0x140 == 0x140 { "virtual " } else if flags & 0x40 != 0 { "override " } else { "" };
-                    let at = self.methods[m as usize].map_or("no code".into(), |a| format!("{a:#x}"));
-                    let _ = writeln!(out, "    {}{kind}{} {}{}({}); // {at}", access(flags & 7, false), self.type_at(*back), s.string(*name), self.generics(*container), args.join(", "));
-                }
-                out.push_str("}\n");
+                let Some(c) = self.class(i, &|_| None, false) else { break };
+                let _ = write!(out, "\n{c}");
             }
             out.push('\n');
         }
         out
+    }
+
+    /// body = what goes in a method, if somebody knows
+    fn class(&self, i: u32, body: &dyn Fn(u32) -> Option<String>, near: bool) -> Option<String> {
+        // Fake.Space.Player is just Player when it's in a file of its own
+        let say = |n: String| if near { short(&n) } else { n };
+        let s = self.s;
+        let mut out = String::new();
+        let [flags, bits, parent, f0, m0, fn_, mn] = s.row("typeDefinitions", i, ["flags", "bits", "parent", "fields", "methods", "fieldCount", "methodCount"])?;
+        let what = if flags & 0x20 != 0 { "interface" } else if bits & 2 != 0 { "enum" } else if bits & 1 != 0 { "struct" } else { "class" };
+        let from = if what == "class" && parent != NONE { say(self.type_at(parent)) } else { "object".into() };
+        let _ = writeln!(out, "{}{}{what} {}{}\n{{", access(flags & 7, true), if what == "class" && flags & 0x180 == 0x180 { "static " } else if what == "class" && flags & 0x80 != 0 { "abstract " } else { "" },
+            say(self.type_name(i)), if matches!(&from[..], "object" | "?") { String::new() } else { format!(" : {from}") });
+        let offsets = self.types.as_ref().and_then(|t| follow(self.b, t.offsets + i as u64 * 8));
+        for k in 0..fn_ {
+            let Some([name, of]) = f0.checked_add(k).and_then(|f| s.row("fields", f, ["name", "type"])) else { break };
+            let at = offsets.map(|o| u32at(self.b, (o + k as u64 * 4) as usize)).filter(|_| what != "enum");
+            let kind = match self.bits(of) {
+                b if b & 0x40 != 0 => "const ",
+                b if b & 0x10 != 0 => "static ",
+                _ => "",
+            };
+            let _ = writeln!(out, "    {}{} {};{}", if what == "enum" { "" } else { kind }, say(self.type_at(of)), s.string(name), at.map_or(String::new(), |a| format!(" // {a:#x}")));
+        }
+        for m in (0..mn).map_while(|k| m0.checked_add(k)) {
+            let Some([name, back, p0, pn, flags, container]) = s.row("methods", m, ["name", "return", "params", "paramCount", "flags", "container"]) else { break };
+            let args: Vec<String> = (0..pn).map_while(|k| s.row("parameters", p0.checked_add(k)?, ["name", "type"])).map(|p| format!("{} {}", say(self.type_at(p[1])), s.string(p[0]))).collect();
+            let kind = if flags & 0x10 != 0 { "static " } else if what != "interface" && flags & 0x400 != 0 { "abstract " } else if flags & 0x140 == 0x140 { "virtual " } else if flags & 0x40 != 0 { "override " } else { "" };
+            let at = self.methods[m as usize].map_or("no code".into(), |a| format!("{a:#x}"));
+            let head = format!("    {}{kind}{} {}{}({})", access(flags & 7, false), say(self.type_at(back)), s.string(name), self.generics(container), args.join(", "));
+            let _ = match body(m) {
+                None => writeln!(out, "{head}; // {at}"),
+                Some(b) => writeln!(out, "\n{head} // {at}\n    {{\n{b}    }}"),
+            };
+        }
+        out.push_str("}\n");
+        Some(out)
+    }
+
+    /// what il2cpp says about a type besides which one it is
+    fn bits(&self, i: u32) -> u32 {
+        self.types.as_ref().and_then(|t| follow(self.b, t.at + i as u64 * 8).filter(|_| (i as u64) < t.count)).map_or(0, |p| u32at(self.b, p as usize + 8))
+    }
+
+    /// a file for every class of these dlls, with the c# that ghidra's c turned into. (name, text), and (all c#, only partly, not at all)
+    pub fn sources(&self, wanted: &dyn Fn(&str) -> bool, c: &HashMap<u32, String>) -> (Vec<(String, String)>, [usize; 3]) {
+        let (mut out, n) = (vec![], Cell::new([0; 3]));
+        for [image, first, count] in self.s.rows("images", ["name", "types", "typeCount"]) {
+            let dll = self.s.string(image);
+            if !wanted(&dll) {
+                continue;
+            }
+            for i in (0..count).map_while(|k| first.checked_add(k)) {
+                let body = |m: u32| {
+                    self.methods[m as usize]?;
+                    let mut n1 = n.get();
+                    let done = c.get(&m).and_then(|c| csharp::translate(c, i, self));
+                    let text = match &done {
+                        Some(d) if d.odd.is_empty() => {
+                            n1[0] += 1;
+                            d.body.clone()
+                        }
+                        Some(d) => {
+                            n1[1] += 1;
+                            format!("// not all c# yet: {}\n{}", d.odd.join(", "), d.body)
+                        }
+                        None => {
+                            n1[2] += 1;
+                            "// couldn't get this one\n".into()
+                        }
+                    };
+                    n.set(n1);
+                    Some(text.lines().map(|l| if l.is_empty() { "\n".into() } else { format!("        {l}\n") }).collect())
+                };
+                let Some(mut text) = self.class(i, &body, true) else { break };
+                let name = self.type_name(i);
+                // what it's inside of, or the namespace
+                let plain = name.split('<').next().unwrap_or("");
+                if let Some((space, _)) = plain.rsplit_once('.') {
+                    text = format!("{} {space}{}\n\n{text}", if self.outer.contains_key(&i) { "// inside of" } else { "namespace" }, if self.outer.contains_key(&i) { "" } else { ";" });
+                }
+                out.push((format!("{}/{}.cs", dll.trim_end_matches(".dll"), name.replace('.', "/")), text));
+            }
+        }
+        (out, n.get())
+    }
+
+    /// what ghidra has to know, see unmeta_ghidra.java. every type is a letter: c12 = an object of class 12, s12 = struct 12, a5 = int[]
+    pub fn feed(&self, wanted: &dyn Fn(&str) -> bool) -> String {
+        let s = self.s;
+        let mut out = String::new();
+        let Some(t) = &self.types else { return out };
+        let word = |p: u64, i: u64| follow(self.b, p + i * 8);
+        let fields: Vec<u32> = s.rows("fields", ["type"]).map(|r| r[0]).collect();
+        let params: Vec<u32> = s.rows("parameters", ["type"]).map(|r| r[0]).collect();
+        let defs: Vec<[u32; 5]> = s.rows("typeDefinitions", ["bits", "fields", "fieldCount", "container", "parent"]).collect();
+        // (where, type, which field) of the ones in an object or the static ones
+        let layout = |i: usize, fixed: bool| -> Vec<(u32, String, u32)> {
+            let Some(o) = word(t.offsets, i as u64) else { return vec![] };
+            (0..defs[i][2]).filter_map(|k| {
+                let f = defs[i][1].checked_add(k)?;
+                let of = *fields.get(f as usize)?;
+                let bits = self.bits(of);
+                // 0x40 = const, those are nowhere
+                (bits & 0x40 == 0 && (bits & 0x10 != 0) == fixed).then(|| (u32at(self.b, (o + k as u64 * 4) as usize), self.letter(of), f))
+            }).filter(|x| x.0 < 1 << 20).collect()
+        };
+        for (i, d) in defs.iter().enumerate() {
+            // Thing<T>: how that looks inside depends on the T
+            if d[3] != NONE {
+                continue;
+            }
+            let value = d[0] & 1 != 0;
+            let size = word(t.sizes, i as u64).map_or(0, |p| u32at(self.b, p as usize));
+            let mut own = layout(i, false);
+            if value {
+                // these numbers count from the start of a boxed one
+                let Some(size) = size.checked_sub(16).filter(|z| (1..=1 << 16).contains(z)) else { continue };
+                let _ = writeln!(out, "T\t{i}\t{size}");
+                own.iter_mut().for_each(|f| f.0 = f.0.wrapping_sub(16));
+            } else {
+                if !(16..=1 << 20).contains(&size) {
+                    continue;
+                }
+                let _ = writeln!(out, "T\t{i}\t{size}\nH\t{i}");
+                // what it got from its parents
+                let mut up = d[4];
+                for _ in 0..32 {
+                    let Some(p) = self.class_of(up).filter(|p| defs.get(*p as usize).is_some_and(|d| d[3] == NONE)) else { break };
+                    own.extend(layout(p as usize, false));
+                    up = defs[p as usize][4];
+                }
+            }
+            for (at, of, f) in own {
+                let _ = writeln!(out, "F\t{i}\t{at}\t{of}\t{f}");
+            }
+            for (at, of, f) in layout(i, true) {
+                let _ = writeln!(out, "G\t{i}\t{at}\t{of}\t{f}");
+            }
+        }
+        for (at, what) in self.slots() {
+            let _ = writeln!(out, "L\t{at}\t{what}");
+        }
+        let mut want = vec![false; defs.len()];
+        for [name, first, n] in s.rows("images", ["name", "types", "typeCount"]) {
+            if wanted(&s.string(name)) {
+                want.iter_mut().skip(first as usize).take(n as usize).for_each(|w| *w = true);
+            }
+        }
+        let mut same: HashMap<u64, u32> = HashMap::new();
+        self.methods.iter().flatten().for_each(|m| *same.entry(*m).or_default() += 1);
+        for (m, ([owner, back, p0, pn, flags], at)) in s.rows("methods", ["owner", "return", "params", "paramCount", "flags"]).zip(&self.methods).enumerate() {
+            let Some(at) = at else { continue };
+            let mine = want.get(owner as usize) == Some(&true);
+            if same[at] > 1 {
+                // the linker made one out of a few that do the same. can't tell which one a call means
+                let _ = writeln!(out, "M\t{at}\tsame_{at:x}\t0\t?");
+                continue;
+            }
+            let _ = write!(out, "M\t{at}\tm_{m}\t{}\t{}", mine as u8, self.letter(back));
+            if flags & 0x10 == 0 {
+                let value = defs.get(owner as usize).is_some_and(|d| d[0] & 1 != 0);
+                // structs: 27 has some that get it with the header and some without
+                let _ = write!(out, "\t{}\tthis", if !value { format!("c{owner}") } else if s.number() > 27 { format!("ps{owner}") } else { "o".into() });
+            }
+            for k in 0..pn {
+                let Some(p) = p0.checked_add(k).filter(|p| (*p as usize) < params.len()) else { break };
+                let _ = write!(out, "\t{}\tp_{p}", self.letter(params[p as usize]));
+            }
+            // every one of them gets this behind the rest
+            out.push_str("\to\tmethod\n");
+        }
+        let (stops, stubs) = self.ends();
+        // `return other(x);` is only a jump, looks like the other one is a part of this one
+        let mut starts: Vec<u64> = self.e.funcs.iter().map(|f| f.0).chain(self.methods.iter().flatten().copied()).chain(stubs.iter().map(|s| s.0)).chain(stops.iter().copied()).collect();
+        starts.sort_unstable();
+        starts.dedup();
+        for at in s.rows("methods", ["owner"]).zip(&self.methods).filter(|(r, _)| want.get(r[0] as usize) == Some(&true)).filter_map(|(_, at)| *at) {
+            let end = starts.get(starts.partition_point(|s| *s <= at)).copied().unwrap_or(0).min(self.b.len() as u64);
+            for a in (at..end).step_by(4) {
+                if matches!(step(u32at(self.b, a as usize), a), Step::Jump(t) if t != at && starts.binary_search(&t).is_ok()) {
+                    let _ = writeln!(out, "B\t{a}");
+                }
+            }
+        }
+        for at in stops {
+            let _ = writeln!(out, "N\t{at}");
+        }
+        for (at, to) in stubs {
+            let _ = writeln!(out, "J\t{at}\t{to}");
+        }
+        out
+    }
+
+    /// (funcs that never come back, like the one that throws, and little ones that only jump to another one: from, to)
+    fn ends(&self) -> (Vec<u64>, Vec<(u64, u64)>) {
+        let code = |a: u64| a % 4 == 0 && self.e.exec.iter().any(|x| (x.0..x.1).contains(&a));
+        let word = |a: u64| u32at(self.b, a as usize);
+        let mut called: Vec<u64> = self.e.exec.iter().flat_map(|x| (x.0.next_multiple_of(4)..x.1).step_by(4)).filter_map(|a| match step(word(a), a) {
+            Step::Call(t) | Step::Jump(t) => Some(t),
+            _ => None,
+        }).filter(|t| code(*t)).collect();
+        called.sort_unstable();
+        called.dedup();
+        let (mut stops, mut stubs) = (HashSet::new(), vec![]);
+        for &t in &called {
+            let at = t + 4 * (word(t) == 0xd503_245f) as u64;
+            let (page, load, jump) = (word(at), word(at + 4), word(at + 12));
+            // adrp x16; ldr x17, [x16, ..]; add; br x17. the linker makes one of these for everything that could be in another lib
+            if page & 0x9f00_001f != 0x9000_0010 || load & 0xffc0_03ff != 0xf940_0211 || jump != 0xd61f_0220 {
+                continue;
+            }
+            let far = ((page >> 5 & 0x7_ffff) << 2 | page >> 29 & 3) as i32;
+            let slot = (at & !0xfff).wrapping_add_signed(((far << 11 >> 11) as i64) << 12) + (load >> 10 & 0xfff) as u64 * 8;
+            if slot + 8 > self.b.len() as u64 {
+                continue;
+            }
+            let to = u64at(self.b, slot as usize);
+            match to.checked_sub(LOAD_BASE).filter(|p| code(*p)) {
+                Some(p) => stubs.push((t, p)),
+                None => {
+                    let what = to.checked_sub(crate::elf::IMPORT_BASE).and_then(|i| self.e.imports.get(i as usize / 16));
+                    if what.is_some_and(|n| matches!(&n[..], "__cxa_throw" | "__cxa_rethrow" | "__cxa_bad_cast" | "__stack_chk_fail" | "abort" | "exit" | "_exit" | "_Unwind_Resume" | "_ZSt9terminatev" | "__cxa_pure_virtual" | "longjmp" | "siglongjmp" | "__assert2")) {
+                        stops.insert(t);
+                    }
+                }
+            }
+        }
+        let jumps: HashMap<u64, u64> = stubs.iter().copied().collect();
+        called.extend(jumps.values());
+        called.sort_unstable();
+        called.dedup();
+        // it doesn't when no way through it gets to a return. one of those can be why the next one doesn't
+        for _ in 0..6 {
+            let new: Vec<u64> = called.iter().copied().filter(|t| !stops.contains(t)).filter(|t| {
+                let (mut todo, mut seen) = (vec![*t], HashSet::new());
+                while let Some(mut a) = todo.pop() {
+                    while seen.insert(a) {
+                        if !code(a) || seen.len() > 2000 || stops.contains(&a) && a == *t {
+                            return false;
+                        }
+                        if let Some(to) = jumps.get(&a) {
+                            a = *to;
+                            continue;
+                        }
+                        match step(word(a), a) {
+                            Step::End => break,
+                            Step::Back => return false,
+                            Step::Call(t) if stops.contains(&t) => break,
+                            Step::Jump(t) if stops.contains(&t) => break,
+                            Step::Jump(t) => a = t,
+                            Step::Maybe(t) => {
+                                todo.push(t);
+                                a += 4;
+                            }
+                            _ => a += 4,
+                        }
+                    }
+                }
+                true
+            }).collect();
+            if new.is_empty() {
+                break;
+            }
+            stops.extend(new);
+        }
+        let mut stops: Vec<u64> = stops.into_iter().collect();
+        stops.sort_unstable();
+        (stops, stubs)
+    }
+
+    /// newer games keep "which string is this" in the lib til they need it: what kind, and its number
+    fn slots(&self) -> Vec<(u64, String)> {
+        // nobody checked how a real one above 31 does it. same for where a class has its statics, that comes from these too
+        if !(27..=31).contains(&self.s.number()) {
+            return vec![];
+        }
+        let (strings, methods) = (self.s.literal_count(), self.methods.len());
+        (0..self.b.len() as u64 / 8).filter_map(|i| {
+            let v = u64at(self.b, i as usize * 8);
+            let (kind, n) = (v >> 29, (v as u32 & 0x1fff_ffff) >> 1);
+            if v & 1 == 0 || !(1..=6).contains(&kind) {
+                return None;
+            }
+            let what = match kind {
+                1 => format!("cls_{}", self.class_of(n)?),
+                3 if (n as usize) < methods => format!("mth_{n}"),
+                5 if (n as usize) < strings => format!("str_{n}"),
+                _ => return None,
+            };
+            Some((i * 8, what))
+        }).collect()
+    }
+
+    /// type number -> class number, when it's just a class
+    fn class_of(&self, i: u32) -> Option<u32> {
+        let t = self.types.as_ref()?;
+        let at = follow(self.b, t.at.checked_add(i as u64 * 8)?).filter(|_| (i as u64) < t.count)?;
+        matches!(u32at(self.b, at as usize + 8) >> 16 & 0xff, 0x11 | 0x12).then(|| u64at(self.b, at as usize) as u32)
+    }
+
+    fn letter(&self, i: u32) -> String {
+        let at = self.types.as_ref().and_then(|t| follow(self.b, t.at + i as u64 * 8).filter(|_| (i as u64) < t.count));
+        at.map_or("?".into(), |at| self.letter_at(at, 0))
+    }
+
+    fn letter_at(&self, at: u64, deep: u32) -> String {
+        let Some(t) = &self.types else { return "?".into() };
+        let (data, bits) = (u64at(self.b, at as usize), u32at(self.b, at as usize + 8));
+        let inside = || data.checked_sub(LOAD_BASE).filter(|p| *p < self.b.len() as u64 && deep < 8).map_or("?".into(), |p| self.letter_at(p, deep + 1));
+        let l = match bits >> 16 & 0xff {
+            k @ 0x01..=0x0e => ["v", "b", "h", "1", "2", "3", "4", "5", "6", "7", "8", "f", "d", "t"][k as usize - 1].into(),
+            0x0f => format!("p{}", inside()),
+            0x11 | 0x12 => match self.s.row("typeDefinitions", data as u32, ["bits", "fields"]) {
+                // an enum is the number in its first field
+                Some([b, f]) if b & 2 != 0 && deep < 8 => {
+                    let of = self.s.row("fields", f, ["type"]).and_then(|r| follow(self.b, t.at + r[0] as u64 * 8).filter(|_| (r[0] as u64) < t.count));
+                    of.map_or("?".into(), |p| self.letter_at(p, deep + 1))
+                }
+                Some([b, _]) => format!("{}{data}", if b & 1 != 0 { "s" } else { "c" }),
+                None => "?".into(),
+            },
+            0x14 | 0x1c => "o".into(),
+            // List<int> is an object, Nullable<int> isn't
+            0x15 => {
+                let of = data.checked_sub(LOAD_BASE).filter(|p| *p < self.b.len() as u64);
+                let of = of.and_then(|g| if t.pointers { follow(self.b, g).map(|p| u64at(self.b, p as usize) as u32) } else { Some(u32at(self.b, g as usize)) });
+                match of.and_then(|d| self.s.row("typeDefinitions", d, ["bits"])) {
+                    Some([b]) if b & 1 == 0 => "o".into(),
+                    _ => "?".into(),
+                }
+            }
+            0x18 => "7".into(),
+            0x19 => "8".into(),
+            0x1d => format!("a{}", inside()),
+            _ => "?".into(),
+        };
+        if bits & t.by_ref != 0 { format!("p{l}") } else { l }
     }
 
     /// (with code, all of them)
@@ -281,6 +639,55 @@ impl Linked<'_> {
 
     pub fn knows_types(&self) -> bool {
         self.types.is_some()
+    }
+}
+
+/// List<Fake.Space.Player> -> List<Player>
+fn short(n: &str) -> String {
+    let mut out = String::new();
+    let mut word = String::new();
+    for c in n.chars() {
+        match c {
+            '.' => word.clear(),
+            '<' | '>' | ',' | ' ' | '[' | ']' | '*' => {
+                out += &std::mem::take(&mut word);
+                out.push(c);
+            }
+            c => word.push(c),
+        }
+    }
+    out + &word
+}
+
+/// where an instruction goes next
+enum Step {
+    Next,
+    Call(u64),
+    Jump(u64),
+    /// there or on
+    Maybe(u64),
+    /// returns, or jumps to who knows where
+    Back,
+    /// crashes on purpose
+    End,
+}
+
+fn step(w: u32, at: u64) -> Step {
+    let far = |shift: u32, bits: u32| at.wrapping_add_signed(((w << (32 - shift - bits)) as i32 >> (32 - bits)) as i64 * 4);
+    match w {
+        _ if w >> 26 == 0b100101 => Step::Call(far(0, 26)),
+        _ if w >> 26 == 0b000101 => Step::Jump(far(0, 26)),
+        // b.cond, cbz, cbnz
+        _ if w >> 24 == 0x54 || w >> 25 & 0x3f == 0x1a => Step::Maybe(far(5, 19)),
+        // tbz, tbnz
+        _ if w >> 25 & 0x3f == 0x1b => Step::Maybe(far(5, 14)),
+        // blr comes back
+        _ if w & 0xffff_fc1f == 0xd63f_0000 => Step::Next,
+        // every other kind of br, ret, eret
+        _ if w >> 25 == 0x6b => Step::Back,
+        // brk, udf
+        _ if w & 0xffe0_001f == 0xd420_0000 || w >> 16 == 0 => Step::End,
+        _ => Step::Next,
     }
 }
 

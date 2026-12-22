@@ -581,6 +581,113 @@ fn names_for_the_code() {
     }
 }
 
+/// what tests/fake/game.py has to come out as. not word for word what's in WANT there, but it does the same
+const PLAYER: &str = r#"// put back together from the machine code. it does the same, but comments and the names of variables were gone
+namespace Fake.Space;
+
+public class Player : Type0<T, T>
+{
+    int health; // 0x10
+    float speed; // 0x14
+    string name; // 0x18
+    Enemy target; // 0x20
+    int[] scores; // 0x28
+
+    public int TakeDamage(int amount)
+    {
+        int num = health - amount;
+        num = Math.Max(num, 0);
+        health = num;
+        return num;
+    }
+
+    public void Attack(int power)
+    {
+        target.Hit(power * 2);
+    }
+"#;
+const ENEMY: &str = r#"
+    public int Hit(int damage)
+    {
+        int amount = damage - armor;
+        if (damage > armor) {
+            owner.TakeDamage(amount);
+            hits++;
+        }
+        return armor;
+    }
+
+    public string Title(int n)
+    {
+        string text = "the \"big\" boss";
+        if (n < 10) {
+            text = "boss";
+        }
+        return text;
+    }
+
+    public void Move(float by)
+    {
+        x = by * 0.5f + x;
+        Counter.count++;
+    }
+
+    public int Power(int n)
+    {
+        return n + stats.dex * stats.str;
+    }
+}
+"#;
+
+/// c# out of machine code. real ghidra only when it's here (GHIDRA_INSTALL_DIR), everybody else gets what it said about the same lib
+#[cfg(unix)]
+#[test]
+fn code_through_ghidra() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = dir("ghidra");
+    let p = |n: &str| d.join(n).display().to_string();
+    sh("python3", &[format!("{SRC}/fake/game.py"), p(""), "31".into()]);
+    let save = |home: &str, to: &str| {
+        let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).args([p("game.so"), p("game.dat"), p(to), "--source".into()]).env("GHIDRA_INSTALL_DIR", home).output().unwrap();
+        assert!(o.status.success(), "{o:?}");
+        assert!(!d.join(to).join("ghidra.tmp").exists());
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    let read = |to: &str, n: &str| {
+        let s = fs::read_to_string(d.join(to).join("source/csharp/Assembly-CSharp/Fake/Space").join(n)).unwrap();
+        // where a method is depends on the compiler
+        s.lines().map(|l| if l.contains('(') { l.split(" // 0x").next().unwrap() } else { l }.to_string() + "\n").collect::<String>()
+    };
+    let good = |to: &str, said: String| {
+        assert!(said.contains("--source: 20 c# files") && said.contains(" 0 didn't work"), "{said}");
+        let (player, enemy) = (read(to, "Player.cs"), read(to, "Enemy.cs"));
+        assert!(player.starts_with(PLAYER), "{player}");
+        assert!(player.ends_with("    public static bool IsAlive(Player p)\n    {\n        return p.health > 0;\n    }\n}\n"), "{player}");
+        // this loop is too tangled for it, so it has to say so
+        assert!(player.contains("public int Total(int start)\n    {\n        // not all c# yet: "), "{player}");
+        assert!(enemy.ends_with(ENEMY), "{enemy}");
+        assert!(!d.join(to).join("source/csharp/mscorlib").exists() && !d.join(to).join("source/csharp/UnityEngine.CoreModule").exists());
+    };
+    let pretend = |name: &str, code: &str| {
+        fs::create_dir_all(d.join(name).join("support")).unwrap();
+        let f = d.join(name).join("support/analyzeHeadless");
+        // the 11th thing it gets is where the answer goes
+        fs::write(&f, format!("#!/bin/sh\nfrom={SRC}/fake/ghidra.txt\nshift 10\n{code}")).unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+        p(name)
+    };
+    good("one", save(&pretend("good", "echo '@ghidra 50 80'; cat $from > $1"), "one"));
+    // half an answer is no answer
+    let said = save(&pretend("half", "head -c 5000 $from > $1; echo 'ERROR it broke'; exit 1"), "two");
+    assert!(said.contains("ghidra stopped in the middle") && said.contains("it broke") && !d.join("two/source").exists(), "{said}");
+    let said = save(&pretend("late", "sed 's/end 80 80/end 60 80/' $from > $1"), "three");
+    assert!(said.contains("ran out of time with 20 left"), "{said}");
+    assert!(save("/not/there", "four").contains("isn't installed"));
+    if let Ok(home) = std::env::var("GHIDRA_INSTALL_DIR") {
+        good("real", save(&home, "real"));
+    }
+}
+
 /// the metadata isn't always the only locked thing
 #[test]
 fn other_locked_files_in_a_unity_game() {

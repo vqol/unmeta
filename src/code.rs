@@ -28,7 +28,7 @@ pub fn safe_name(name: &str) -> String {
 
 /// everything goes in "name.part" first, so there's never a half finished one that looks done
 pub struct Folder {
-    part: PathBuf,
+    pub part: PathBuf,
     to: PathBuf,
     /// lowercase, since some disks think A and a are the same
     names: HashSet<String>,
@@ -135,9 +135,15 @@ pub fn copy(apks: &[impl Deref<Target = [u8]>], to: &mut Folder, step: usize) ->
     if crate::SOURCE.load(std::sync::atomic::Ordering::Relaxed) {
         // same here
         match crate::source::java(&to.part, step) {
-            Ok(Some(what)) => println!("--source: {what}"),
+            Ok(Some((n, what))) => {
+                to.files += n;
+                println!("--source: {what}")
+            }
             Ok(None) => println!("--source: no java code in this one"),
-            Err(e) => println!("--source: {e}"),
+            Err(e) => {
+                crate::tell(format_args!("need {e}"));
+                println!("--source: {e}")
+            }
         }
     }
     Ok(())

@@ -1,15 +1,18 @@
 """makes a fake libil2cpp.so that belongs to clean.py's metadata: a func for every method, and the tables il2cpp has to find them.
-usage: link.py outdir version [bad|late]. writes game.so and want.json, where the addresses come from the linker and not from us.
+usage: link.py outdir version [bad|late|circle|game.json]. writes game.so and want.json, where the addresses come from the linker and not from us.
 bad = one table has a func too few, late = the tables only get filled in when the lib starts,
 circle = a generic type that's full of itself, spelling that out would never end"""
 import json, os, re, subprocess, sys
 out, ver = sys.argv[1:3]; how = sys.argv[3] if len(sys.argv) > 3 else ''; V = float(ver)
+O = json.load(open(how)) if how.endswith('.json') else {}   # real code for some of the methods, see game.py
+def get(what, i, d): return O.get(what, {}).get(str(i), d)
 NT, NM, NA, NF = 60, 240, 3, 300
 share = lambda total, n: [total // n + (i < total % n) for i in range(n)]
 starts = lambda parts: [sum(parts[:i]) for i in range(len(parts))]
 types, methods = share(NT, NA), share(NM, NT)
 c = ['typedef unsigned long u64; typedef unsigned int u32; typedef void (*fn)(void);', '#define E __attribute__((visibility("default")))']
-for i in range(NM): c.append(f'E int m{i}(int x) {{ return x * {i + 3}; }}')
+c.append(O.get('before', ''))
+for i in range(NM): c.append(get('code', i, f'E int m{i}(int x) {{ return x * {i + 3}; }}'))
 c.append('struct module { const char *name; u64 count; const fn *methods; u64 rest[4]; };')
 modules = []
 for a in range(NA):
@@ -17,25 +20,25 @@ for a in range(NA):
     lo, hi = starts(methods)[first], starts(methods)[last - 1] + methods[last - 1]
     # tokens in the fake metadata don't start over for every dll, so the ones before it are empty. method 7 is abstract
     c.append(f'static fn list{a}[] = {{' + ','.join('0' if i < lo or i == 7 else f'(fn)m{i}' for i in range(hi)) + '};')
-    c.append(f'struct module mod{a} = {{"Assembly{a}.dll", {hi - (how == "bad" and a == 1)}, list{a}}};'); modules.append(f'&mod{a}')
+    c.append(f'struct module mod{a} = {{"{get("names", f"Assembly{a}.dll", f"Assembly{a}.dll")}", {hi - (how == "bad" and a == 1)}, list{a}}};'); modules.append(f'&mod{a}')
 # il2cpp's types: what it is, and a number or pointer that goes with it
 new = V >= 29   # one bit moved when "is it a struct" got its own
 ref = 1 << (29 if new else 30)
 c.append('struct type { u64 data; u32 bits; }; struct inst { u64 n; const struct type *const *args; }; struct generic { u64 type; const struct inst *a, *b; }; struct array { const struct type *of; unsigned char rank; };')
 for i in range(NT): c.append(f'struct type t{i} = {{{i}, {0x11 if i % 5 == 4 else 0x12}u << 16{" | 1u << 31" if new and i % 5 == 4 else ""}}};')
-prim = {60: 1, 61: 8, 62: 0xe, 68: 0x1c, 71: 2}
+prim = {60: 1, 61: 8, 62: 0xe, 68: 0x1c, 71: 2, 72: 0xc, 74: 0xa}
 for i, k in prim.items(): c.append(f'struct type t{i} = {{0, {k}u << 16}};')
 if how == 'circle': c.append('extern struct type t64; const struct type *const args[] = {' + ','.join(['&t64'] * 64) + '}; const struct inst pair = {64, args};')
 else: c.append('const struct type *const args[] = {&t61, &t62}; const struct inst pair = {2, args};')
 c.append('const struct array grid = {&t61, 2};')
 c.append(f'const struct generic gen = {{{"(u64)&t0" if V >= 27 else "0"}, &pair, 0}};')
-c.append('struct type t63 = {(u64)&t3, 0x1du << 16}, t64 = {(u64)&gen, 0x15u << 16}, t65 = {0, 0x13u << 16}, t66 = {(u64)&t61, 0xfu << 16}, t67 = {0, 8u << 16 | %uu}, t69 = {(u64)&grid, 0x14u << 16}, t70 = {2, 0x1eu << 16};' % ref)
-c.append('const struct type *const all[] = {' + ','.join(f'&t{i}' for i in range(72)) + '};')
+c.append('struct type t63 = {(u64)&t3, 0x1du << 16}, t64 = {(u64)&gen, 0x15u << 16}, t65 = {0, 0x13u << 16}, t66 = {(u64)&t61, 0xfu << 16}, t67 = {0, 8u << 16 | %uu}, t69 = {(u64)&grid, 0x14u << 16}, t70 = {2, 0x1eu << 16}, t73 = {(u64)&t61, 0x1du << 16}, t75 = {0, 8u << 16 | 0x10};' % ref)
+c.append('const struct type *const all[] = {' + ','.join(f'&t{i}' for i in range(76)) + '};')
 fields = share(NF, NT)
-for i in range(NT): c.append(f'const int off{i}[] = {{' + ','.join(str(16 + 8 * k) for k in range(fields[i])) + '};')
-c.append('const int *const offs[] = {' + ','.join(f'off{i}' for i in range(NT)) + '}; const int size[4] = {16, 16, 0, 0}; const int *const sizes[] = {' + ','.join(['size'] * NT) + '};')
+for i in range(NT): c.append(f'const int off{i}[] = {{' + ','.join(str(x) for x in get('offsets', i, [16 + 8 * k for k in range(fields[i])])) + '};')
+c.append('const int *const offs[] = {' + ','.join(f'off{i}' for i in range(NT)) + '}; const int size[4] = {16, 16, 0, 0}; ' + ''.join(f'const int size{i}[4] = {{{n}, {n - 16}, 0, 0}}; ' for i, n in O.get('sizes', {}).items()) + 'const int *const sizes[] = {' + ','.join(f'size{i}' if str(i) in O.get('sizes', {}) else 'size' for i in range(NT)) + '};')
 c.append('struct module *mods[] = {' + ','.join(modules) + '};')
-c.append(f'const u64 code_registration[] = {{0, 0, 0, 0, {NA}, (u64)mods}}; const u64 metadata_registration[] = {{1, (u64)&gen, 1, (u64)&pair, 0, 0, 72, (u64)all, 0, 0, {NT}, (u64)offs, {NT}, (u64)sizes, 0, 0}};')
+c.append(f'const u64 code_registration[] = {{0, 0, 0, 0, {NA}, (u64)mods}}; const u64 metadata_registration[] = {{1, (u64)&gen, 1, (u64)&pair, 0, 0, 76, (u64)all, 0, 0, {NT}, (u64)offs, {NT}, (u64)sizes, 0, 0}};')
 if how == 'late': c.append('__attribute__((constructor)) static void fill(void) { for (int i = 0; i < 3; i++) mods[i]->count ^= 0x5555; }')
 src = '\n'.join(c)
 if how == 'late': src = re.sub(r'(struct module mod\d = \{"[^"]*", )(\d+)', lambda m: m[1] + str(int(m[2]) ^ 0x5555), src)
@@ -45,5 +48,5 @@ at = {l.split()[2]: int(l.split()[0], 16) for l in subprocess.run(['nm', '-D', '
 owner = [t for t, n in enumerate(methods) for _ in range(n)]
 generic = {0: '<T, T>', 1: '<T, T>'}   # their names in the metadata are all T
 nested = {40 + i: i for i in range(11)}
-def name(t): return (name(nested[t]) + '.' if t in nested else 'Fake.Space.') + f'Type{t}' + generic.get(t, '')
-json.dump([dict(Address=at[f'm{i}'], Name=f'{name(owner[i])}$$Method{i}') for i in range(NM) if i != 7], open(out + '/want.json', 'w'))
+def name(t): return (name(nested[t]) + '.' if t in nested else 'Fake.Space.') + get('names', f'Type{t}', f'Type{t}') + generic.get(t, '')
+json.dump([dict(Address=at[f'm{i}'], Name=f'{name(owner[i])}$${get("names", f"Method{i}", f"Method{i}")}') for i in range(NM) if i != 7], open(out + '/want.json', 'w'))
