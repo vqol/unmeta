@@ -1,4 +1,9 @@
 target/
-/kord/
-/gilla/
+# game files never go in here
+/games/
+*.apk
+*.apks
+*.xapk
+*.so
+*.dat
 /samples/
