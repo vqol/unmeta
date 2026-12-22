@@ -7,8 +7,25 @@ on:
 permissions:
   contents: read
 jobs:
+  # finds out in a few seconds, not after everything's built
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          grep -qx "version = \"$v\"" desktop/Cargo.toml || { echo "::error::Cargo.toml and desktop/Cargo.toml have different versions"; exit 1; }
+          [ "$GITHUB_REF_TYPE" != tag ] || [ "$GITHUB_REF_NAME" = "v$v" ] || { echo "::error::the tag is $GITHUB_REF_NAME but Cargo.toml says $v"; exit 1; }
+      # a throwaway key would mean nobody can ever update the app
+      - if: github.ref_type == 'tag'
+        run: '[ -n "$ANDROID_KEY" ] || { echo "::error::no ANDROID_KEY secret yet, android/key.sh makes one"; exit 1; }'
+        env:
+          ANDROID_KEY: ${{ secrets.ANDROID_KEY }}
+
   # one fake encrypted apk + the right answer, so every build gets tried on the system it's for
   sample:
+    needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -45,7 +62,7 @@ jobs:
       - uses: actions/checkout@v7
       - if: runner.os == 'Windows' # so nobody has to install the visual c++ runtime
         run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
-      - run: cargo build --release --locked
+      - run: cargo build --release --locked -p unmeta -p unmeta-desktop
       - uses: actions/download-artifact@v8
         with:
           name: sample
@@ -53,19 +70,63 @@ jobs:
       - run: |
           target/release/unmeta${{ matrix.exe }} sample/game.apk out.dat
           cmp out.dat sample/want.dat
+          # the window is the same program with a window, and this is how it runs its own engine
+          target/release/unmeta-app${{ matrix.exe }} --engine sample/game.apk out2.dat
+          cmp out2.dat sample/want.dat
       - run: |
           d=unmeta-${{ matrix.name }}
           mkdir $d
           cp target/release/unmeta${{ matrix.exe }} README.md LICENSE $d/
           cp ~/.cargo/registry/src/*/unicorn-engine-sys-*/COPYING $d/LICENSE-GPL2
+          if [ "$RUNNER_OS" = macOS ]; then
+            desktop/mac.sh target/release/unmeta-app $d/unmeta.app
+            test -s $d/unmeta.app/Contents/Resources/icon.icns
+            codesign --force --sign - $d/unmeta.app # no real apple id behind it, but without this macs call it damaged
+            codesign --verify --strict $d/unmeta.app
+          else
+            cp target/release/unmeta-app${{ matrix.exe }} $d/
+          fi
           if [ "$RUNNER_OS" = Windows ]; then 7z a $d.zip $d; else tar czf $d.tar.gz $d; fi
       - uses: actions/upload-artifact@v7
         with:
           name: unmeta-${{ matrix.name }}
           path: unmeta-${{ matrix.name }}.*
 
+  android:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y clang cmake
+      - run: rustup target add aarch64-linux-android
+      - run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          IFS=. read -r a b c <<< "$v"
+          export BUILD_TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)"
+          export ANDROID_JAR="$ANDROID_HOME/platforms/android-36/android.jar"
+          if [ -n "$ANDROID_KEY" ]; then
+            export KEYSTORE="$RUNNER_TEMP/key.p12" KEYSTORE_PASS=unmeta
+            base64 -d <<< "$ANDROID_KEY" > "$KEYSTORE"
+          else
+            echo "::warning::no ANDROID_KEY secret, so this one gets a throwaway key and isn't saved"
+          fi
+          android/build.sh unmeta-android.apk "$v" $((a * 1000000 + b * 1000 + c))
+          rm -f "$RUNNER_TEMP/key.p12"
+          "$BUILD_TOOLS/apksigner" verify --print-certs unmeta-android.apk
+          [ -n "$ANDROID_KEY" ] && echo "signed=1" >> "$GITHUB_OUTPUT" || true
+        id: apk
+        env:
+          ANDROID_KEY: ${{ secrets.ANDROID_KEY }}
+      - if: steps.apk.outputs.signed
+        uses: actions/upload-artifact@v7
+        with:
+          name: unmeta-android
+          path: unmeta-android.apk
+
   # the emulator is gpl-2, so whoever gets a build also gets the exact source of everything in it
   source:
+    needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -84,7 +145,7 @@ jobs:
 
   draft:
     if: github.ref_type == 'tag'
-    needs: [build, source]
+    needs: [build, android, source]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

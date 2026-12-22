@@ -372,35 +372,11 @@ tools() {
 # ---- putting it where it goes
 
 mac_app() { # program, where
-    local new="$2/.unmeta-new.app" to="$2/unmeta.app" v
+    local new="$2/.unmeta-new.app" to="$2/unmeta.app"
     if [ -e "$to" ] && ! grep -q io.github.vqol.unmeta "$to/Contents/Info.plist" 2>/dev/null; then
         die "$to is there already and it's not this unmeta" "move it somewhere else and run this again"
     fi
-    v=$(sed -n 's/^version = "\(.*\)"/\1/p' desktop/Cargo.toml | head -1)
-    rm -rf "$new"; mkdir -p "$new/Contents/MacOS" "$new/Contents/Resources" && cp "$1" "$new/Contents/MacOS/unmeta-app" || return 1
-    cat >"$new/Contents/Info.plist" <<P
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>io.github.vqol.unmeta</string>
-<key>CFBundleName</key><string>unmeta</string>
-<key>CFBundleExecutable</key><string>unmeta-app</string>
-<key>CFBundleIconFile</key><string>icon</string>
-<key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>$v</string>
-<key>CFBundleVersion</key><string>$v</string>
-<key>NSHighResolutionCapable</key><true/>
-</dict></plist>
-P
-    # only looks, so it's fine when this doesn't work
-    local set="$new/icon.iconset" s
-    mkdir -p "$set"
-    for s in 16 32 128 256; do
-        sips -z $s $s android/res/drawable-nodpi/mark.png --out "$set/icon_${s}x$s.png"
-        sips -z $((s * 2)) $((s * 2)) android/res/drawable-nodpi/mark.png --out "$set/icon_${s}x$s@2x.png"
-    done >/dev/null 2>&1
-    iconutil -c icns "$set" -o "$new/Contents/Resources/icon.icns" >/dev/null 2>&1
-    rm -rf "$set" "$to" && mv "$new" "$to"
+    desktop/mac.sh "$1" "$new" && rm -rf "$to" && mv "$new" "$to"
 }
 
 place() {
