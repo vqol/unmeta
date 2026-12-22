@@ -1,5 +1,6 @@
 mod apk;
 mod cipher;
+mod dex;
 mod code;
 mod elf;
 mod emu;
@@ -18,6 +19,8 @@ use std::{fs, process::exit, sync::Mutex, time::Instant};
 static MAX_TIME: AtomicU64 = AtomicU64::new(180);
 /// an app is showing this to somebody, so also print lines it can read. they start with @
 static UI: AtomicBool = AtomicBool::new(false);
+/// -readable: also write a readable listing next to every .dex
+static READABLE: AtomicBool = AtomicBool::new(false);
 
 fn tell(m: impl std::fmt::Display) {
     if UI.load(Relaxed) {
@@ -49,6 +52,18 @@ fn die(m: impl std::fmt::Display) -> ! {
 }
 
 /// a unity game that got unlocked: just the metadata, or a folder with all of its code
+/// -readable was asked for: turn every .dex in the output folder into a readable listing beside it
+fn read_out(path: &std::path::Path) {
+    if !READABLE.load(Relaxed) {
+        return;
+    }
+    match code::readable(path) {
+        Ok(0) => println!("--readable: no .dex to list (native .so is the ghidra/ida step, not done here)"),
+        Ok(n) => println!("--readable: wrote a listing for {n} .dex file{}", if n == 1 { "" } else { "s" }),
+        Err(e) => eprintln!("--readable: {e}"),
+    }
+}
+
 fn save(out: &str, version: &str, b: &[u8], so: &[u8], apks: &[memmap2::Mmap]) {
     tell(format_args!("got {} global-metadata.dat v{version}", b.len()));
     let path = std::path::Path::new(out);
@@ -65,7 +80,8 @@ fn save(out: &str, version: &str, b: &[u8], so: &[u8], apks: &[memmap2::Mmap]) {
         code::copy(apks, &mut to, 5)?;
         to.finish()
     });
-    r.unwrap_or_else(|e| die(e))
+    r.unwrap_or_else(|e| die(e));
+    read_out(path);
 }
 
 /// a normal file has favorite bytes, a properly encrypted one doesn't. needs 100 bytes or so to be sure
@@ -96,7 +112,8 @@ pub fn run(mut args: Vec<String>) {
         args.drain(i..i + 2);
     }
     UI.store(args.iter().any(|a| a == "--ui"), Relaxed);
-    let a: Vec<&String> = args.iter().filter(|a| !matches!(a.as_str(), "-v" | "--ui" | "--look" | "--skip-locked")).collect();
+    READABLE.store(args.iter().any(|a| a == "--readable"), Relaxed);
+    let a: Vec<&String> = args.iter().filter(|a| !matches!(a.as_str(), "-v" | "--ui" | "--look" | "--skip-locked" | "--readable")).collect();
     if a.is_empty() {
         eprintln!("usage: unmeta <any.apk>    (just says what's in there. several split ones: add --look)\n       unmeta <any.apk>... <folder> [-v] [-t minutes] [-m version] [--skip-locked]    (everything it runs, unlocked)\n       unmeta <unity game.apk>... <out.dat> [-v] [-t minutes] [-m version]\n       unmeta <any other app.apk>... <out.zip> [-v] [-t minutes]\n       unmeta <libil2cpp.so> <global-metadata.dat> <out.dat> [-v] [-m version]");
         exit(2)
@@ -118,6 +135,9 @@ pub fn run(mut args: Vec<String>) {
     }
     let path = std::path::Path::new(out);
     let folder = code::is_folder(path);
+    if READABLE.load(Relaxed) && !folder {
+        die("--readable writes listings into a folder, so the output name can't end in .dat or .zip");
+    }
     if folder {
         code::Folder::free(path).unwrap_or_else(|e| die(e));
     }
@@ -134,6 +154,7 @@ pub fn run(mut args: Vec<String>) {
             println!("{}", apk::look(&apks).unwrap_or_else(|e| die(e)).join("\n"));
             if !unity || skip {
                 let (n, left) = unlock::run(&apks, path, skip, verbose).unwrap_or_else(|e| die(e));
+                read_out(path);
                 let what = if n == 0 { "nothing to unlock, saved its code".into() } else { format!("unlocked {n} file{}", if n == 1 { "" } else { "s" }) };
                 return println!("ok, {what}{} in {:.2}s -> {out}", if left > 0 { format!(", {left} still locked") } else { String::new() }, t0.elapsed().as_secs_f32());
             }
