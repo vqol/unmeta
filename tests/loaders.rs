@@ -424,8 +424,9 @@ fn several_apks() {
 fn looks_at_any_apk() {
     let (_, apk, _) = fake_apk("looks", "31");
     for (kind, want) in [
-        ("normal", "made with: unity (il2cpp)\n"),
-        ("split", "made with: unity (il2cpp)\n"),
+        ("normal", "made with: unity (il2cpp)\nglobal-metadata.dat is encrypted\n"),
+        ("split", "made with: unity (il2cpp)\nglobal-metadata.dat is encrypted\n"),
+        ("only_code", "made with: unity (il2cpp)\n"),
         ("not_unity", "made with: plain java / kotlin\n"),
         ("flutter", "made with: flutter\n"),
         ("locked", "made with: cocos\n1 .dex file isn't really .dex inside, probably encrypted: classes2.dex\n2 .lua files aren't really .lua inside, probably encrypted: assets/a.lua ...\n"),

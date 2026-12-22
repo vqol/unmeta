@@ -72,3 +72,13 @@ fn says_when_it_cant() {
     let said = unlock(&fake("nothing_locked")).unwrap_err();
     assert!(said.contains("error: nothing in this app looks locked"), "{said}");
 }
+
+/// the phone and desktop apps read these lines
+#[test]
+fn talks_to_the_ui() {
+    let d = fake("half");
+    let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).arg(d.join("app.apk")).arg(d.join("out.zip")).args(["--ui", "-t", "1"]).output().unwrap();
+    let said = String::from_utf8_lossy(&o.stdout).into_owned();
+    let told: Vec<&str> = said.lines().filter(|l| l.starts_with('@')).collect();
+    assert_eq!(told, ["@made cocos", "@locked 2 jsc", "@got 53 assets/src/settings.js", "@left 1"], "{said}");
+}

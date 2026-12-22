@@ -225,6 +225,12 @@ pub fn look(apks: &[impl std::ops::Deref<Target = [u8]>]) -> Result<Vec<String>,
                 }
                 return Ok(());
             }
+            if e.name.ends_with(META.as_bytes()) {
+                if u32at(&head(e, total), 0) != crate::layout::MAGIC {
+                    locked.entry("global-metadata.dat".into()).or_insert((0, String::new())).0 += 1;
+                }
+                return Ok(());
+            }
             if e.size > 0 && crate::godot::is_blob(&head(e, total), e.size) {
                 locked.entry("godot".into()).or_insert((0, name.escape_debug().to_string())).0 += 1;
                 return Ok(());
@@ -239,8 +245,12 @@ pub fn look(apks: &[impl std::ops::Deref<Target = [u8]>]) -> Result<Vec<String>,
             Ok(())
         })?;
     }
-    let mut out = vec![format!("made with: {}", MADE_WITH.get(made).map_or("no idea", |m| m.1))];
+    let made = MADE_WITH.get(made).map_or("no idea", |m| m.1);
+    crate::tell(format_args!("made {made}"));
+    locked.iter().for_each(|(ext, (n, _))| crate::tell(format_args!("locked {n} {ext}")));
+    let mut out = vec![format!("made with: {made}")];
     out.extend(locked.into_iter().map(|(ext, (n, first))| match n {
+        _ if ext == "global-metadata.dat" => "global-metadata.dat is encrypted".into(),
         _ if ext == "godot" => format!("{n} file{} locked with godot's own encryption: {first}{}", if n == 1 { " is" } else { "s are" }, if n == 1 { "" } else { " ..." }),
         1 => format!("1 .{ext} file isn't really .{ext} inside, probably encrypted: {first}"),
         _ => format!("{n} .{ext} files aren't really .{ext} inside, probably encrypted: {first} ..."),
