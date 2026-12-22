@@ -18,7 +18,7 @@ pub fn familiar(b: &[u8]) -> bool {
 /// could these first bytes be the start of a normal file? quick, lets a few wrong ones through
 pub fn starts_ok(b: &[u8]) -> bool {
     let n = b.len().min(4);
-    matches!(&b[..n], b"PK\x03\x04" | b"\x89PNG" | b"dex\n" | b"\x7fELF" | b"SQLi" | b"RIFF" | b"OggS" | b"\0asm") || b.starts_with(b"\xff\xd8\xff") || b.starts_with(&[0x1f, 0x8b, 8])
+    matches!(&b[..n], b"PK\x03\x04" | b"\x89PNG" | b"dex\n" | b"\x7fELF" | b"SQLi" | b"RIFF" | b"OggS" | b"\0asm" | b"\x1bLua" | b"MZ\x90\0" | b"\xc6\x1f\xbc\x03") || b.starts_with(b"\xff\xd8\xff") || b.starts_with(b"\x1bLJ") || b.starts_with(&[0x1f, 0x8b, 8])
         || b.iter().all(|c| *c >= 32 && *c != 127 || b"\t\r\n".contains(c))
 }
 
@@ -52,7 +52,74 @@ fn checks_out(b: &[u8]) -> bool {
         }
         Some(b"\x7fELF") => b.get(4..7).is_some_and(|x| matches!(x, [1 | 2, 1, 1])) && b.get(8..16) == Some(&[0; 8]) && b.get(16..18) == Some(&[3, 0]),
         Some([0xff, 0xd8, 0xff, _]) => b.ends_with(&[0xff, 0xd9]) && matches!(b.get(6..10), Some(b"JFIF" | b"Exif")),
+        Some(b"MZ\x90\0") => is_dll(b),
+        // react native's compiled js: says how long it is, and ends with a hash of everything before
+        Some(b"\xc6\x1f\xbc\x03") => b.len() > 56 && len(32) == b.len() && b[b.len() - 20..] == Sha1::digest(&b[..b.len() - 20])[..],
         Some([0x1f, 0x8b, 8, _]) => crate::unlock::gunzip(b).is_some(),
+        _ => false,
+    }
+}
+
+/// compilers all put the same 120 bytes in front, that's longer than any key we try. behind it a list of parts that has to
+/// end where the file does
+fn is_dll(b: &[u8]) -> bool {
+    const FRONT: [u8; 32] = *b"MZ\x90\0\x03\0\0\0\x04\0\0\0\xff\xff\0\0\xb8\0\0\0\0\0\0\0\x40\0\0\0\0\0\0\0";
+    const STUB: &[u8] = b"\x0e\x1f\xba\x0e\0\xb4\x09\xcd\x21\xb8\x01\x4c\xcd\x21This program cannot be run in DOS mode.\r\r\n$\0\0\0\0\0\0\0";
+    let at = u32at(b, 60) as usize;
+    if !b.starts_with(&FRONT) || b.get(32..60) != Some(&[0; 28]) || b.get(64..128) != Some(STUB) || b.get(at..at.saturating_add(4)) != Some(b"PE\0\0") {
+        return false;
+    }
+    let word = |o: usize| u32at(b, o) as usize & 0xffff;
+    let (n, first) = (word(at + 6), at + 24 + word(at + 20));
+    let end = (0..n).map(|i| (u32at(b, first + i * 40 + 16) as usize).saturating_add(u32at(b, first + i * 40 + 20) as usize)).max();
+    // a signature can go behind the last one
+    end.is_some_and(|e| e <= b.len() && b.len() - e < 1 << 16)
+}
+
+/// compiled lua starts with a dozen bytes that are always the same. says nothing about the rest, so only good enough when
+/// one wrong bit in the key would've broken those too
+fn is_lua(b: &[u8]) -> bool {
+    if let Some(mut r) = b.strip_prefix(b"\x1bLJ") {
+        // luajit: what's in it, maybe a name, then parts with their length in front. a zero ends it
+        let next = |r: &mut &[u8]| {
+            let mut v = 0usize;
+            for i in 0..5 {
+                let (x, rest) = r.split_first()?;
+                *r = rest;
+                v |= (*x as usize & 127) << (7 * i);
+                if x & 128 == 0 {
+                    return Some(v);
+                }
+            }
+            None
+        };
+        let skip = |r: &mut &[u8]| {
+            let n = next(r)?;
+            *r = r.get(n..)?;
+            Some(n)
+        };
+        if !matches!(r.first(), Some(1 | 2)) {
+            return false;
+        }
+        r = &r[1..];
+        let Some(flags) = next(&mut r).filter(|f| *f < 16) else { return false };
+        if flags & 2 == 0 && skip(&mut r).is_none() {
+            return false;
+        }
+        return loop {
+            match skip(&mut r) {
+                Some(0) => break r.is_empty(),
+                Some(_) => {}
+                None => break false,
+            }
+        };
+    }
+    let size = |b: Option<&u8>| matches!(b, Some(4 | 8));
+    match b.get(4..6) {
+        Some([0x51, 0]) => b.get(6..8) == Some(&[1, 4]) && size(b.get(8)) && b.get(9..12) == Some(&[4, 8, 0]),
+        Some([0x52, 0]) => b.get(6..8) == Some(&[1, 4]) && size(b.get(8)) && b.get(9..18) == Some(b"\x04\x08\0\x19\x93\r\n\x1a\n"),
+        Some([0x53, 0]) => b.get(6..13) == Some(b"\x19\x93\r\n\x1a\n\x04") && size(b.get(13)) && b.get(14..17) == Some(&[4, 8, 8]),
+        Some([0x54, 0]) => b.get(6..15) == Some(b"\x19\x93\r\n\x1a\n\x04\x08\x08"),
         _ => false,
     }
 }
@@ -189,6 +256,9 @@ pub fn proven(name: &str, b: &[u8], strict: bool) -> bool {
     // json has to be json, whatever else it could pass as
     if checks_out(b) || is_json(b) || is_xml(b) {
         return true;
+    }
+    if !strict && (b.starts_with(b"\x1bLua") || b.starts_with(b"\x1bLJ")) {
+        return is_lua(b);
     }
     // random bytes are text about 1 in 3 times each, so 40 in a row never happens
     !strict && b.len() >= 40 && is_text(b) && ext(name) != "json"
