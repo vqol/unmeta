@@ -15,13 +15,13 @@ curl -fsSL https://raw.githubusercontent.com/vqol/unmeta/main/install.sh | bash
 <p align="center"><sub>a real install, sped up. yes, you can poke the logo while you wait.</sub></p>
 
 mac and linux. it asks before it gets anything that's missing, then you have the app and an `unmeta` command. run the same line
-again to update. only tried on linux so far.
+again to update, the app tells you when there's something new.
 
 <details>
 <summary><b>other ways to get it</b></summary>
 <br>
 
-- grab a build from [releases](https://github.com/vqol/unmeta/releases), for linux, windows or mac (apple silicon). macs block apps that aren't signed, so there run `xattr -d com.apple.quarantine unmeta` once
+- grab a build from [releases](https://github.com/vqol/unmeta/releases), for linux, windows, mac (apple silicon) or android. macs block apps apple doesn't know, so there run `xattr -dr com.apple.quarantine` and the folder's name once
 - already have the code? `./install.sh` does the same with that
 - only the command: `cargo build --release`, needs cmake and pkg-config. it ends up in `target/release/unmeta`
 - only the window: `cargo run --release -p unmeta-desktop`
@@ -43,7 +43,10 @@ again to update. only tried on linux so far.
 |---|---|---|
 | says what an app is made with and which files are locked | finds the way in by itself, and checks every file before it says it's done | folders, tabs, search, code colors, raw bytes and pictures. save it all when you're happy |
 
-there's a **phone app** too. `android/build.sh` makes an app that lists what you've got installed. tap one, it unlocks it right there and you can look through the files. no root, no internet permission. tried on a virtual phone with fake games so far.
+there's a **phone app** too. `android/build.sh` makes an app that lists what you've got installed. tap one, it unlocks it right there and you can look through the files. no root. tried on a virtual phone with fake games so far.
+
+> [!NOTE]
+> **the phone app is limited.** it unlocks and shows files, but phones are slower, so stubborn games can run out of time there. big or tricky game? use the desktop one.
 
 ## one promise
 
@@ -72,6 +75,9 @@ unmeta base.apk split_config.arm64_v8a.apk out.dat
 # or if you already have the two files
 unmeta libil2cpp.so global-metadata.dat out.dat
 ```
+
+`unmeta --update` says if there's a newer one. unlocking never goes online, and the apps only ask github for the newest version
+number when they open (you can turn that off in settings).
 
 `-v` shows what it's doing. `-t 10` lets it search for 10 minutes, it's 3 if you don't say. `-m` is only for when it asks: v106 and v107 are the same besides the number, so if the
 header doesn't say which, you have to.
