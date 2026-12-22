@@ -26,6 +26,8 @@ pub struct Run {
     doing: String,
     pub version: Option<String>,
     pub plain: bool,
+    /// what it couldn't do, and what it needs for that
+    pub need: Vec<String>,
     /// versions it can't tell apart
     pub which: Vec<String>,
     /// None = still going
@@ -91,6 +93,7 @@ impl Run {
             "left" => self.left = n,
             "files" => self.files = n,
             "plain" => self.plain = true,
+            "need" => self.need.push(sentence(rest)),
             "which" => self.which = rest.split(' ').map(|s| s.into()).collect(),
             "got" => {
                 self.version = second.strip_prefix("global-metadata.dat v").map(|v| v.into());
@@ -151,7 +154,8 @@ impl Run {
                     None => format!("{} unlocked, every one checked. ", count(n, "file")),
                 };
                 let left = if self.left > 0 { format!("{} {} still locked. ", self.left, if self.left == 1 { "is" } else { "are" }) } else { String::new() };
-                (head, format!("{unlocked}{left}The folder has {}, {}.", count(self.files, "file"), size(folder)))
+                let need: String = self.need.iter().map(|n| format!("{n} ")).collect();
+                (head, format!("{unlocked}{left}{need}The folder has {}, {}.", count(self.files, "file"), size(folder)))
             }
             State::Failed => ("Couldn't unlock it", sentence(self.error.as_deref().unwrap_or("it stopped without saying why"))),
         };

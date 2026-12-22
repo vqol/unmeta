@@ -39,6 +39,8 @@ struct Settings {
     readable: usize,
     /// 1 = also pictures, models and sounds
     assets: usize,
+    /// 1 = also real code, with jadx and ghidra
+    source: usize,
     /// 1 = ask github for a newer version when it opens
     updates: usize,
     recent: Vec<Vec<PathBuf>>,
@@ -57,6 +59,7 @@ impl Settings {
             limit: num("limit").min(2),
             readable: num("readable").min(1),
             assets: num("assets").min(1),
+            source: num("source").min(1),
             updates: s.and_then(|s| s.get_string("updates")).is_none_or(|v| v != "0") as usize,
             recent: recent.lines().map(|l| l.split('\t').map(PathBuf::from).collect()).take(RECENT).collect(),
         }
@@ -68,6 +71,7 @@ impl Settings {
         s.set_string("limit", self.limit.to_string());
         s.set_string("readable", self.readable.to_string());
         s.set_string("assets", self.assets.to_string());
+        s.set_string("source", self.source.to_string());
         s.set_string("updates", self.updates.to_string());
         s.set_string("recent", self.recent.iter().map(|f| f.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>().join("\n"));
     }
@@ -187,6 +191,9 @@ impl App {
         }
         if self.set.assets == 1 {
             args.push("--assets".into());
+        }
+        if self.set.source == 1 {
+            args.push("--source".into());
         }
         args.extend(more.iter().map(|s| s.to_string()));
         self.start(args, true, ctx);
@@ -320,7 +327,7 @@ impl App {
                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
                     ui.add(egui::Label::new(l.bold(&format!("{}: {}", self.name(), head.to_lowercase()), 22.0)).truncate());
                     let say = if self.note.is_empty() { l.text(&sub, 14.5).color(l.dim) } else { l.text(&self.note, 14.5).color(l.accent_text()) };
-                    ui.add(egui::Label::new(say).truncate());
+                    ui.add(egui::Label::new(say).truncate()).on_hover_text(&sub);
                 });
             });
         });
@@ -435,6 +442,7 @@ impl App {
         card(ui, "Accent color", "", &mut |ui| l.accents(ui, &mut self.set.accent));
         card(ui, "Give up after", "Stubborn apps need longer.", &mut |ui| l.choice(ui, &["3 min", "10 min", "30 min"], &mut self.set.limit));
         card(ui, "Readable code", "Also saves the code as text: java listings, and for unity games every class with where its code is. Takes longer and more space.", &mut |ui| l.choice(ui, &["Off", "On"], &mut self.set.readable));
+        card(ui, "Source code", "Turns the code back into something you can read: .java files with jadx, and .cs files with ghidra for Unity games. You need to have those two installed. Big games can take half an hour.", &mut |ui| l.choice(ui, &["Off", "On"], &mut self.set.source));
         card(ui, "Pictures, models and sounds", "Also saves what the app shows and plays. Unity games have theirs packed, those come out as png and obj. Takes longer and a lot more space.", &mut |ui| l.choice(ui, &["Off", "On"], &mut self.set.assets));
         let was = self.set.updates;
         card(ui, "Updates", "Asks GitHub for the newest version when it opens. That's the only time it goes online.", &mut |ui| l.choice(ui, &["Off", "On"], &mut self.set.updates));
