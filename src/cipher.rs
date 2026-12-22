@@ -65,7 +65,10 @@ impl Block {
     }
 }
 
-/// what cbc starts with
+/// more start values than this times every key takes forever
+const MANY_IVS: usize = 2000;
+
+/// what cbc and ctr start with
 #[derive(Clone, PartialEq, Debug)]
 pub enum Iv {
     /// first block of the file
@@ -77,6 +80,7 @@ pub enum Iv {
 pub enum Mode {
     Ecb,
     Cbc(Iv),
+    Ctr(Iv),
     /// 12 bytes nonce in front, 16 bytes tag at the end. what android tells everybody to use
     Gcm,
     Rc4,
@@ -120,6 +124,19 @@ fn rc4(b: &[u8], key: &[u8]) -> Vec<u8> {
 /// a whole number of blocks, and more than one so there's something to check
 fn blocks(b: &[u8], size: usize) -> bool {
     b.len() >= size * 2 && b.len().is_multiple_of(size)
+}
+
+/// makes the key stream from a counter that starts at iv. both ways are the same
+fn ctr(c: &Block, b: &[u8], iv: &[u8]) -> Option<Vec<u8>> {
+    let mut at = u128::from_be_bytes(iv.try_into().ok()?);
+    let mut out = b.to_vec();
+    for part in out.chunks_mut(16) {
+        let mut x = at.to_be_bytes();
+        c.encrypt(&mut x);
+        xor(part, &x);
+        at = at.wrapping_add(1);
+    }
+    Some(out)
 }
 
 fn gcm(c: &Block, b: &[u8]) -> Option<Vec<u8>> {
@@ -209,6 +226,21 @@ impl Sample<'_> {
                     }
                 }
             }
+            // no padding here to rule keys out with, so every start value costs a try. in a big app only the usual ones
+            if n == 16 && b.len() > 32 {
+                let fits = |iv: &[u8], b: &[u8]| ctr(&c, &b[..16], iv).is_some_and(|x| starts_ok(&x));
+                if fits(&b[..16], &b[16..]) {
+                    if let Some(k) = works(Mode::Ctr(Iv::Front)) {
+                        return Some(k);
+                    }
+                }
+                let few = if ivs.len() > MANY_IVS { &ivs[..1] } else { ivs };
+                for iv in few.iter().map(|iv| &iv[..]).chain([&key[..16]]).filter(|iv| iv.len() == 16 && fits(iv, b)) {
+                    if let Some(k) = works(Mode::Ctr(Iv::Is(iv.to_vec()))) {
+                        return Some(k);
+                    }
+                }
+            }
         }
         None
     }
@@ -242,6 +274,14 @@ impl Cipher {
         let n = c.size();
         if self.mode == Mode::Gcm {
             return gcm(&c, b); // the tag is all the proof anybody needs
+        }
+        if let Mode::Ctr(iv) = &self.mode {
+            let (iv, b) = match iv {
+                Iv::Front => b.split_at_checked(16)?,
+                Iv::Is(iv) => (&iv[..], b),
+            };
+            // any other start value gives noise from start to end, so it's like a wrong key
+            return ctr(&c, b, iv).filter(|x| proven(name, x, false));
         }
         if !blocks(b, n) {
             return None;
@@ -282,6 +322,8 @@ impl Cipher {
             Mode::Ecb => format!("{what} ecb, key {key}"),
             Mode::Cbc(Iv::Front) => format!("{what} cbc, key {key}, iv in front of the file"),
             Mode::Cbc(Iv::Is(iv)) => format!("{what} cbc, key {key}, iv {}", nice(iv)),
+            Mode::Ctr(Iv::Front) => format!("{what} ctr, key {key}, iv in front of the file"),
+            Mode::Ctr(Iv::Is(iv)) => format!("{what} ctr, key {key}, iv {}", nice(iv)),
             Mode::Gcm => format!("{what} gcm, key {key}"),
             Mode::Rc4 => format!("rc4, key {key}"),
             Mode::Xor => format!("xor, key {key}"),
