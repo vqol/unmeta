@@ -1,0 +1,189 @@
+mod apk;
+mod elf;
+mod emu;
+mod find;
+mod layout;
+mod schema;
+
+use std::{env, fs, process::exit, time::Instant};
+
+fn die(m: impl std::fmt::Display) -> ! {
+    eprintln!("error: {m}");
+    exit(1)
+}
+
+fn main() {
+    let mut args: Vec<String> = env::args().skip(1).collect();
+    let verbose = args.iter().any(|a| a == "-v");
+    let mut only = None;
+    if let Some(i) = args.iter().position(|a| a == "-m") {
+        only = args.get(i + 1).and_then(|v| v.parse().ok()).filter(|v| schema::supported(*v));
+        if only.is_none() {
+            die("-m needs a metadata version unmeta knows, like -m 107");
+        }
+        args.drain(i..i + 2);
+    }
+    let a: Vec<&String> = args.iter().filter(|a| *a != "-v").collect();
+    if !matches!(a.len(), 2 | 3) {
+        eprintln!("usage: unmeta <game.apk> <out.dat> [-v] [-m version]\n       unmeta <libil2cpp.so> <global-metadata.dat> <out.dat> [-v] [-m version]");
+        exit(2)
+    }
+    let read = |p: &str| fs::read(p).unwrap_or_else(|e| die(format!("{p}: {e}")));
+    let out = a[a.len() - 1];
+    let (so, meta) = if a.len() == 3 {
+        (read(a[0]), read(a[1]))
+    } else {
+        let b = read(a[0]);
+        if !apk::is_zip(&b) {
+            die(format!("{} isn't an apk. for loose files give it both: libil2cpp.so global-metadata.dat out.dat", a[0]));
+        }
+        apk::open(&b).unwrap_or_else(|e| die(e))
+    };
+    let t0 = Instant::now();
+
+    // already readable? still run every check, the magic alone proves nothing
+    if let (layout::MAGIC, Ok(s)) = (elf::u32at(&meta, 0), layout::solve(&meta, Some(&[]), &[], None)) {
+        if s.failed.is_empty() {
+            println!("metadata isn't encrypted (v{}, {} checks passed)", s.version, s.checks);
+            fs::write(out, &s.bytes).unwrap_or_else(|e| die(e));
+            return;
+        }
+    }
+
+    if let Some(v) = layout::unsupported(&meta) {
+        die(format!("metadata isn't encrypted, but it's v{v} and unmeta doesn't know that version yet"));
+    }
+
+    if let (true, Ok(s)) = (verbose, layout::solve(&meta, Some(&[]), &[], None)) {
+        println!("not usable as is, v{} fails: {}", s.version, s.failed.join(", "));
+    }
+    let container = {
+        let m = &meta[..meta.len().min(4)];
+        // printable ascii tag that isn't the il2cpp magic = some wrapper
+        (m.len() == 4 && m.iter().all(|c| (32..127).contains(c)) && elf::u32at(&meta, 0) != layout::MAGIC)
+            .then(|| String::from_utf8_lossy(m).into_owned())
+    };
+    let mut packed = false;
+    let e = elf::Elf::load(&so).unwrap_or_else(|e| die(e));
+    let c = find::candidates(&e, 400);
+    println!("{} functions, {} could be the loader", e.funcs.len(), c.len());
+    // the attempt that got furthest is the one worth telling about
+    let mut last = (0, "nothing asked for the metadata file".to_string());
+    let mut note = |rank: usize, m: String| {
+        if rank > last.0 {
+            last = (rank, m);
+        }
+    };
+    let mut emu = emu::Emu::new(&e, &meta).unwrap_or_else(|x| die(x));
+    let how = |shortcut, watch| emu::How { shortcut, watch };
+    // cheapest first, most games are done after the first one
+    let tries = [how(true, false), how(false, false), how(true, true), how(false, true)];
+    let mut last_asker = None;
+    for (rank, f, how) in c.iter().enumerate().flat_map(|(i, f)| tries.map(|h| (i, *f, h))) {
+        if how.shortcut && !how.watch {
+            last_asker = emu.asks(f).unwrap_or_else(|x| die(x)).then_some(f);
+        }
+        if last_asker != Some(f) {
+            continue;
+        }
+        let Some(r) = emu.run(f, how).unwrap_or_else(|x| die(x)) else { continue };
+        if verbose || how.shortcut && !how.watch {
+            println!("loader at {f:#x} (guess #{}), it opened \"{}\"", rank + 1, r.asked);
+        }
+        if verbose {
+            println!("  file handed over {}{}", if how.shortcut { "early" } else { "through the file api" }, if how.watch { ", watching memory" } else { "" });
+        }
+        // real loader mallocs ~filesize; way more means it read lengths out of still-wrapped bytes
+        if r.max_alloc > 4 * meta.len() as u64 {
+            packed = true;
+        }
+        let mut body = r.in_place;
+        let mut header: Option<((bool, bool, usize), Vec<u8>)> = None;
+        let mut done = vec![];
+        // guesses first so real copies land on top of them
+        let (mut guesses, copies): (Vec<_>, Vec<_>) = r.pieces.into_iter().partition(|p| p.guess);
+        guesses.sort_by_key(|p| std::cmp::Reverse(p.bytes.len()));
+        for p in guesses.into_iter().chain(copies) {
+            let (o, n) = (p.at, p.bytes.len());
+            let changed = meta[o..].iter().zip(&p.bytes).filter(|(x, y)| x != y).count();
+            if verbose {
+                println!("  piece {o:#x} len {n:#x}, {changed} bytes changed{}", if p.guess { " (guess)" } else { "" });
+            }
+            if o == 0 && n <= meta.len() / 2 {
+                // decrypted beats raw, a real copy beats a guess, longer beats shorter
+                let rank = (changed > 0, !p.guess, n);
+                if header.as_ref().is_none_or(|h| rank >= h.0) {
+                    header = Some((rank, p.bytes));
+                }
+                continue;
+            }
+            // the game already decrypted this in place, don't let a guess mess it up
+            if p.guess && body[o..o + n] != meta[o..o + n] {
+                continue;
+            }
+            if changed > 0 {
+                body[o..o + n].copy_from_slice(&p.bytes);
+            }
+            // over half the file = the whole body, not one section
+            if !p.soft && o > 0 && n <= meta.len() / 2 {
+                done.push((o, n, changed > 0));
+            }
+        }
+        // decrypted into another buffer = the raw copy of the same bytes says nothing
+        let fresh: Vec<_> = done.iter().filter(|x| x.2).copied().collect();
+        done.retain(|x| x.2 || !fresh.iter().any(|y| x.0 < y.0 + y.1 && y.0 < x.0 + x.1));
+        let done: Vec<(usize, usize)> = done.iter().map(|x| (x.0, x.1)).collect();
+        if verbose {
+            println!("  run ended: {}", r.stopped);
+        }
+        let header = header.map(|h| h.1);
+        if let Some(h) = header.as_ref().filter(|h| elf::u32at(h, 0) == layout::MAGIC) {
+            body[..h.len()].copy_from_slice(h);
+        }
+        match layout::solve(&body, header.as_deref(), &done, only) {
+            Ok(s) => {
+                if verbose {
+                    for (n, o, z) in &s.sections {
+                        println!("  {n:<28} {o:#9x} {z:#9x}");
+                    }
+                }
+                let how = if done.is_empty() { "decrypted in place".into() } else { format!("{} pieces decrypted", done.len()) };
+                println!("v{}, {}, {how}", s.version, s.how);
+                if !s.failed.is_empty() {
+                    note(2, format!("decrypted something but {} of {} checks failed: {}", s.failed.len(), s.checks, s.failed.join(", ")));
+                    continue;
+                }
+                if s.cut {
+                    note(3, "decrypted fine, but there are too many possible layouts to check them all so I won't guess".into());
+                    continue;
+                }
+                if !s.rivals.is_empty() {
+                    // running it again won't change that
+                    die(format!("decrypted fine, but it could be v{} or v{} and the header doesn't say. if you know which, add -m <version>", s.version, s.rivals.join(" or v")))
+                }
+                if s.ties > 0 {
+                    // guessing here hands back a file that looks fine but lies
+                    note(3, format!("decrypted fine, but {} layouts fit equally well so I won't guess", s.ties + 1));
+                    continue;
+                }
+                fs::write(out, &s.bytes).unwrap_or_else(|e| die(e));
+                println!("ok, {} checks passed in {:.2}s -> {}", s.checks, t0.elapsed().as_secs_f32(), out);
+                return;
+            }
+            Err(x) => {
+                if verbose {
+                    println!("  {x}");
+                }
+                note(1, x)
+            }
+        }
+    }
+    let last = last.1;
+    if (packed || container.is_some()) && elf::u32at(&meta, 0) != layout::MAGIC {
+        let tag = container.map_or(String::new(), |c| format!(" (magic \"{c}\")"));
+        die(format!(
+            "this global-metadata.dat looks like a packed/wrapped container{tag}, not raw il2cpp metadata.\n                    the game unpacks it at runtime before il2cpp reads it, so grab the UNPACKED metadata instead:\n                    dump it from the running game (frida: scan memory for the il2cpp magic), or pull it from the app's\n                    data dir after first launch, then run unmeta on that.\n       (last decrypt attempt: {last})"
+        ))
+    }
+    die(last)
+}

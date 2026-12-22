@@ -1,0 +1,13 @@
+[package]
+name = "unmeta"
+version = "0.1.0"
+edition = "2021"
+description = "Recovers encrypted IL2CPP metadata by letting the game decrypt it in an emulator"
+
+[dependencies]
+miniz_oxide = "0.9"
+unicorn-engine = { version = "2", default-features = false, features = ["arch_aarch64"] }
+
+[profile.release]
+opt-level = 3
+debug = 1

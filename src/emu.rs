@@ -1,0 +1,696 @@
+//! runs one game func with everything around it faked
+//! can't touch the real system: we answer imports, syscalls kill the run
+//! the only file that exists in here is the metadata
+use crate::elf::{Elf, IMPORT_BASE, LOAD_BASE};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::time::Instant;
+use unicorn_engine::{Arch, Context, HookType, Mode, Prot, RegisterARM64 as R, Unicorn};
+
+const STACK: u64 = 0x6000_0000_0000;
+const STACK_SZ: u64 = 0x40_0000;
+const TLS: u64 = 0x6100_0000_0000;
+const ARGS: u64 = 0x6200_0000_0000;
+const META: u64 = 0x6300_0000_0000;
+const HEAP: u64 = 0x6400_0000_0000;
+const DONE: u64 = 0x6f00_0000_0000;
+const MAX_HEAP: u64 = 512 << 20;
+/// first fake fd. FILE* and AAsset* use the same numbers, nobody looks inside those
+const FILES: u64 = 0x100;
+const FAIL: u64 = u64::MAX;
+
+/// blocks a func gets to ask for the file before we move on
+const LOADER_BLOCKS: u64 = 200_000;
+/// same but shared by all constructors, big games have hundreds
+const INIT_BLOCKS: u64 = 20_000_000;
+
+/// a buffer holding part of the file
+struct Copy {
+    dst: u64,
+    /// where in the file
+    off: u64,
+    len: u64,
+    soft: bool,
+    /// contents from right before the game reused the buffer
+    old: Option<Vec<u8>>,
+}
+
+/// a run of bytes the game wrote right after reading the file, so probably decrypted output
+struct Stream {
+    dst: u64,
+    off: u64,
+    len: u64,
+}
+
+/// how many we follow at once. an sbox on the heap makes lots of tiny fake ones
+const STREAMS: usize = 16;
+/// shorter than this is noise
+const MIN_STREAM: u64 = 64;
+
+struct State {
+    imports: Vec<String>,
+    funcs: HashSet<u64>,
+    meta: Rc<[u8]>,
+    heap: u64,
+    asked: Option<String>,
+    copies: Vec<Copy>,
+    streams: Vec<Stream>,
+    /// lowest file offset read since the last write
+    read_at: Option<u64>,
+    wrote: bool,
+    /// read position per open file, index = fd - FILES
+    files: Vec<u64>,
+    sizes: HashMap<u64, u64>,
+    /// just checking who asks for the file, stop as soon as someone does
+    scouting: bool,
+    /// answer the first func that gets passed the name, not just the file api
+    shortcut: bool,
+    blocks: u64,
+    max_alloc: u64,
+    note: String,
+    /// running constructors, nobody gets the file yet
+    booting: bool,
+    /// pages changed since the snapshot
+    dirty: HashSet<u64>,
+    last_dirty: u64,
+}
+
+impl State {
+    /// where in the file did the bytes at this address come from, and how many more follow
+    fn origin(&self, at: u64) -> Option<(u64, u64)> {
+        let len = self.meta.len() as u64;
+        if (META..META + len).contains(&at) {
+            return Some((at - META, META + len - at));
+        }
+        if let Some(c) = self.copies.iter().rev().find(|c| c.old.is_none() && (c.dst..c.dst + c.len).contains(&at)) {
+            return Some((c.off + at - c.dst, c.dst + c.len - at));
+        }
+        let c = self.streams.iter().find(|c| c.len >= MIN_STREAM && (c.dst..c.dst + c.len).contains(&at))?;
+        Some((c.off + at - c.dst, c.dst + c.len - at))
+    }
+
+    fn saw_read(&mut self, at: u64) {
+        if let Some((off, _)) = self.origin(at) {
+            self.read_at = Some(if self.wrote { off } else { self.read_at.map_or(off, |x| x.min(off)) });
+            self.wrote = false;
+        }
+    }
+
+    /// loops that decrypt into a new buffer never call memcpy, so match writes to the read before them
+    fn saw_write(&mut self, at: u64, n: u64) {
+        let Some(off) = self.read_at else { return };
+        self.wrote = true;
+        if let Some(i) = self.streams.iter().position(|s| at.wrapping_sub(s.dst) <= s.len) {
+            let s = &mut self.streams[i];
+            s.len = s.len.max(at + n - s.dst);
+            // the busiest one goes first so the next lookup is instant
+            if i > 0 {
+                self.streams.swap(i, i - 1);
+            }
+            return;
+        }
+        // in place, already covered
+        if self.origin(at).is_some() {
+            return;
+        }
+        if self.streams.len() == STREAMS {
+            let (i, small) = self.streams.iter().enumerate().min_by_key(|x| x.1.len).map(|(i, s)| (i, s.len)).unwrap();
+            if small >= MIN_STREAM {
+                return;
+            }
+            self.streams.swap_remove(i);
+        }
+        self.streams.push(Stream { dst: at, off, len: n });
+    }
+
+    fn open(&mut self, name: &[u8]) -> Option<u64> {
+        if self.booting || !looks_like_metadata_name(name) {
+            return None;
+        }
+        self.asked.get_or_insert_with(|| String::from_utf8_lossy(name).into());
+        self.files.push(0);
+        Some(FILES + self.files.len() as u64 - 1)
+    }
+
+    fn pos(&mut self, fd: u64) -> Option<&mut u64> {
+        self.files.get_mut((fd & 0xffff_ffff).checked_sub(FILES)? as usize)
+    }
+
+    fn seek(&mut self, fd: u64, by: u64, from: u64) -> Option<u64> {
+        let len = self.meta.len() as u64;
+        let p = self.pos(fd)?;
+        let to = [0, *p, len].get(from as u32 as usize)?.wrapping_add(by);
+        (to as i64 >= 0).then(|| *p = to)?;
+        Some(to)
+    }
+
+    fn touch(&mut self, at: u64, n: u64) {
+        for p in at >> 12..=at.saturating_add(n.max(1) - 1) >> 12 {
+            if p != self.last_dirty {
+                self.last_dirty = p;
+                self.dirty.insert(p);
+            }
+        }
+    }
+}
+
+pub struct Piece {
+    /// offset in the file
+    pub at: usize,
+    /// contents after the run
+    pub bytes: Vec<u8>,
+    /// just how the game happened to read the file, says nothing about where sections start or end
+    pub soft: bool,
+    /// matched by watching reads and writes, can be some other table that just looked right
+    pub guess: bool,
+}
+
+pub struct Run {
+    /// file the func asked for
+    pub asked: String,
+    pub pieces: Vec<Piece>,
+    /// whole file after the run, for in-place decryptors
+    pub in_place: Vec<u8>,
+    pub stopped: String,
+    /// biggest malloc it tried. a real loader never asks way more than the file
+    pub max_alloc: u64,
+}
+
+fn page(n: u64) -> u64 {
+    (n + 0xfff) & !0xfff
+}
+
+fn looks_like_metadata_name(s: &[u8]) -> bool {
+    let s = s.to_ascii_lowercase();
+    s.len() >= 5 && s.iter().all(|c| (32..127).contains(c)) && (s.ends_with(b".dat") || s.windows(8).any(|w| w == b"metadata"))
+}
+
+fn read_cstr(uc: &Unicorn<State>, a: u64) -> Vec<u8> {
+    let mut out = vec![];
+    let mut b = [0u8; 1];
+    while out.len() < 512 && uc.mem_read(a + out.len() as u64, &mut b).is_ok() && b[0] != 0 {
+        out.push(b[0]);
+    }
+    out
+}
+
+/// our own writes don't trigger the write hook, so note them here
+fn put(uc: &mut Unicorn<State>, at: u64, b: &[u8]) {
+    if !b.is_empty() && uc.mem_write(at, b).is_ok() {
+        uc.get_data_mut().touch(at, b.len() as u64);
+    }
+}
+
+fn ret(uc: &mut Unicorn<State>, v: u64) {
+    let lr = uc.reg_read(R::LR).unwrap_or(DONE);
+    let _ = uc.reg_write(R::X0, v);
+    let _ = uc.reg_write(R::PC, lr);
+}
+
+fn alloc(uc: &mut Unicorn<State>, n: u64, align: u64) -> u64 {
+    let s = uc.get_data_mut();
+    s.max_alloc = s.max_alloc.max(n);
+    let align = if align.is_power_of_two() { align.clamp(16, 1 << 16) } else { 16 };
+    let p = (s.heap + align - 1) & !(align - 1);
+    if n > MAX_HEAP || p + n + 32 > HEAP + MAX_HEAP {
+        return 0;
+    }
+    s.heap = (p + n.max(1) + 31) & !15;
+    s.sizes.insert(p, n);
+    p
+}
+
+/// call before writing file bytes from off to dst
+fn track(uc: &mut Unicorn<State>, dst: u64, off: u64, len: u64, soft: bool) {
+    let cs = &uc.get_data().copies;
+    // temp buffers get reused, grab what's in there first
+    let hit = |c: &Copy| c.old.is_none() && c.dst < dst + len && dst < c.dst + c.len;
+    let same = |c: &Copy| dst.wrapping_sub(c.dst) == off.wrapping_sub(c.off);
+    if cs.iter().any(|c| hit(c) && same(c) && dst >= c.dst && dst + len <= c.dst + c.len) {
+        return; // putting a chunk back where it came from
+    }
+    let reused: Vec<(usize, u64, u64)> = cs.iter().enumerate().filter(|(_, c)| hit(c) && !same(c)).map(|(i, c)| (i, c.dst, c.len)).collect();
+    for (i, d, n) in reused {
+        let b = uc.mem_read_as_vec(d, n as usize).unwrap_or_default();
+        uc.get_data_mut().copies[i].old = Some(b);
+    }
+    let cs = &mut uc.get_data_mut().copies;
+    match cs.iter_mut().rev().find(|c| c.old.is_none() && c.dst + c.len == dst && c.off + c.len == off) {
+        Some(c) => {
+            c.len += len;
+            c.soft = true;
+        }
+        None => cs.push(Copy { dst, off, len, soft, old: None }),
+    }
+}
+
+fn copy(uc: &mut Unicorn<State>, dst: u64, src: u64, n: u64, soft: bool) {
+    if n == 0 || n > MAX_HEAP {
+        return;
+    }
+    if let Ok(v) = uc.mem_read_as_vec(src, n as usize) {
+        if let Some((off, left)) = uc.get_data().origin(src) {
+            track(uc, dst, off, n.min(left), soft);
+        }
+        put(uc, dst, &v);
+    }
+}
+
+/// n bytes of the file at pos -> dst, returns how many there were
+fn read_file(uc: &mut Unicorn<State>, dst: u64, pos: u64, n: u64) -> u64 {
+    let meta = uc.get_data().meta.clone();
+    let from = meta.get(pos as usize..).unwrap_or(&[]);
+    let b = &from[..from.len().min(n as usize)];
+    if !b.is_empty() {
+        track(uc, dst, pos, b.len() as u64, true);
+        put(uc, dst, b);
+    }
+    b.len() as u64
+}
+
+fn import(uc: &mut Unicorn<State>, addr: u64) {
+    let name = uc.get_data().imports.get(((addr - IMPORT_BASE) / 16) as usize).cloned().unwrap_or_default();
+    let x = |uc: &Unicorn<State>, r: R| uc.reg_read(r).unwrap_or(0);
+    let (a, b, c, d) = (x(uc, R::X0), x(uc, R::X1), x(uc, R::X2), x(uc, R::X3));
+    let v = match name.as_str() {
+        "malloc" | "_Znwm" | "_Znam" | "valloc" => alloc(uc, a, 16),
+        "calloc" => alloc(uc, a.saturating_mul(b), 16),
+        "memalign" | "aligned_alloc" => alloc(uc, b, a),
+        "posix_memalign" => {
+            let p = alloc(uc, c, b);
+            put(uc, a, &p.to_le_bytes());
+            if p == 0 { 12 } else { 0 }
+        }
+        "realloc" => {
+            let p = alloc(uc, b, 16);
+            let had = uc.get_data().sizes.get(&a).copied().unwrap_or(0);
+            if p != 0 {
+                copy(uc, p, a, b.min(had), true);
+            }
+            p
+        }
+        "memcpy" | "memmove" | "__memcpy_chk" | "__memmove_chk" => {
+            copy(uc, a, b, c, false);
+            a
+        }
+        "memset" | "__memset_chk" => {
+            if c <= MAX_HEAP {
+                put(uc, a, &vec![b as u8; c as usize]);
+            }
+            a
+        }
+        "strlen" | "__strlen_chk" => read_cstr(uc, a).len() as u64,
+        "strcpy" | "__strcpy_chk" | "strcat" | "__strcat_chk" => {
+            let at = if name.contains("cat") { a + read_cstr(uc, a).len() as u64 } else { a };
+            let mut v = read_cstr(uc, b);
+            v.push(0);
+            put(uc, at, &v);
+            a
+        }
+        "strncpy" | "__strncpy_chk" => {
+            let mut v = read_cstr(uc, b);
+            v.resize(c.min(1 << 16) as usize, 0);
+            put(uc, a, &v);
+            a
+        }
+        "strdup" => {
+            let mut v = read_cstr(uc, a);
+            v.push(0);
+            let p = alloc(uc, v.len() as u64, 16);
+            put(uc, p, &v);
+            p
+        }
+        "strchr" | "strrchr" => {
+            let mut v = read_cstr(uc, a);
+            v.push(0);
+            let hit = |x: &u8| *x == b as u8;
+            let i = if name == "strchr" { v.iter().position(hit) } else { v.iter().rposition(hit) };
+            i.map_or(0, |i| a + i as u64)
+        }
+        "strstr" => {
+            let (v, w) = (read_cstr(uc, a), read_cstr(uc, b));
+            if w.is_empty() { a } else { v.windows(w.len()).position(|x| x == w).map_or(0, |i| a + i as u64) }
+        }
+        "strcmp" | "strncmp" | "memcmp" | "bcmp" => {
+            let (p, q) = if name.starts_with("str") {
+                let lim = if name == "strncmp" { c.min(512) as usize } else { 512 };
+                let (mut p, mut q) = (read_cstr(uc, a), read_cstr(uc, b));
+                p.truncate(lim);
+                q.truncate(lim);
+                (p, q)
+            } else {
+                let n = c.min(1 << 20) as usize;
+                (uc.mem_read_as_vec(a, n).unwrap_or_default(), uc.mem_read_as_vec(b, n).unwrap_or_default())
+            };
+            p.cmp(&q) as i64 as u64
+        }
+        "__stack_chk_fail" | "abort" => {
+            uc.get_data_mut().note = format!("game called {name}");
+            let _ = uc.emu_stop();
+            return;
+        }
+        _ => file_import(uc, &name, [a, b, c, d]).unwrap_or(0),
+    };
+    if uc.get_data().scouting && uc.get_data().asked.is_some() {
+        let _ = uc.emu_stop();
+        return;
+    }
+    ret(uc, v);
+}
+
+/// None = not a file func, or not one we know
+fn file_import(uc: &mut Unicorn<State>, name: &str, [a, b, c, d]: [u64; 4]) -> Option<u64> {
+    let len = uc.get_data().meta.len() as u64;
+    Some(match name {
+        "open" | "open64" | "__open_2" => {
+            let n = read_cstr(uc, a);
+            uc.get_data_mut().open(&n).unwrap_or(FAIL)
+        }
+        "openat" | "openat64" | "__openat_2" => {
+            let n = read_cstr(uc, b);
+            uc.get_data_mut().open(&n).unwrap_or(FAIL)
+        }
+        "fopen" | "fopen64" => {
+            let n = read_cstr(uc, a);
+            uc.get_data_mut().open(&n).unwrap_or(0)
+        }
+        "AAssetManager_open" => {
+            let n = read_cstr(uc, b);
+            uc.get_data_mut().open(&n).unwrap_or(0)
+        }
+        "read" | "__read_chk" | "AAsset_read" => {
+            let Some(p) = uc.get_data_mut().pos(a).copied() else { return Some(FAIL) };
+            let n = read_file(uc, b, p, c);
+            *uc.get_data_mut().pos(a)? += n;
+            n
+        }
+        "pread" | "pread64" | "__pread_chk" | "__pread64_chk" => {
+            if uc.get_data_mut().pos(a).is_none() {
+                return Some(FAIL);
+            }
+            read_file(uc, b, d, c)
+        }
+        "fread" | "__fread_chk" => {
+            // the _chk one has the buffer size as last arg but the same first four
+            let p = uc.get_data_mut().pos(d).copied()?;
+            let n = read_file(uc, a, p, b.saturating_mul(c));
+            *uc.get_data_mut().pos(d)? += n;
+            n.checked_div(b)?
+        }
+        "lseek" | "lseek64" | "AAsset_seek" | "AAsset_seek64" => uc.get_data_mut().seek(a, b, c).unwrap_or(FAIL),
+        "fseek" | "fseeko" | "fseeko64" => uc.get_data_mut().seek(a, b, c).map_or(FAIL, |_| 0),
+        "rewind" => uc.get_data_mut().seek(a, 0, 0)?,
+        "ftell" | "ftello" | "ftello64" => uc.get_data_mut().pos(a).copied().unwrap_or(FAIL),
+        "feof" => (uc.get_data_mut().pos(a).copied()? >= len) as u64,
+        "fileno" => a,
+        "AAsset_getLength" | "AAsset_getLength64" => uc.get_data_mut().pos(a).map_or(0, |_| len),
+        "AAsset_getRemainingLength" | "AAsset_getRemainingLength64" => uc.get_data_mut().pos(a).map_or(0, |p| len.saturating_sub(*p)),
+        "AAsset_getBuffer" => uc.get_data_mut().pos(a).map_or(0, |_| META),
+        "fstat" | "fstat64" => {
+            if uc.get_data_mut().pos(a).is_none() {
+                return Some(FAIL);
+            }
+            write_stat(uc, b, len)
+        }
+        "stat" | "stat64" | "lstat" | "access" => {
+            if !looks_like_metadata_name(&read_cstr(uc, a)) {
+                return Some(FAIL);
+            }
+            if name == "access" { 0 } else { write_stat(uc, b, len) }
+        }
+        "mmap" | "mmap64" => {
+            let (fd, off) = (uc.reg_read(R::X4).unwrap_or(0), uc.reg_read(R::X5).unwrap_or(0));
+            if d & 0x10 != 0 {
+                return Some(FAIL); // wants a fixed address
+            }
+            if d & 0x20 == 0 {
+                return Some(uc.get_data_mut().pos(fd).filter(|_| off < len).map_or(FAIL, |_| META + off));
+            }
+            match alloc(uc, b, 4096) {
+                0 => FAIL,
+                p => p,
+            }
+        }
+        "__errno" => TLS + 0x800,
+        _ => return None,
+    })
+}
+
+/// only the size and "it's a regular file", rest stays 0
+fn write_stat(uc: &mut Unicorn<State>, at: u64, len: u64) -> u64 {
+    let mut b = [0u8; 128];
+    b[16..20].copy_from_slice(&0o100644u32.to_le_bytes());
+    b[48..56].copy_from_slice(&len.to_le_bytes());
+    put(uc, at, &b);
+    0
+}
+
+/// what to do differently on a run
+#[derive(Clone, Copy)]
+pub struct How {
+    /// hand the file to the first func that gets passed its name. skips the game's own file wrapper,
+    /// but if that func decrypts too it never gets to
+    pub shortcut: bool,
+    /// follow every read and write to catch output that never goes through memcpy. ~4x slower
+    pub watch: bool,
+}
+
+/// one scout emulator tries every guess (setting one up is slow on big games, so it rewinds), and whoever asks
+/// for the file gets a proper run in a new one
+pub struct Emu<'a> {
+    scout: Unicorn<'a, State>,
+    e: &'a Elf,
+    meta: &'a [u8],
+    regs: Context,
+    /// pages the constructors changed, on top of image + metadata + zeros
+    saved: HashMap<u64, Vec<u8>>,
+    heap: u64,
+}
+
+fn er(x: unicorn_engine::uc_error) -> String {
+    format!("emulator: {x:?}")
+}
+
+/// everything mapped, args set, ready to jump somewhere
+fn machine<'a>(e: &Elf, meta: &[u8]) -> Result<Unicorn<'a, State>, String> {
+    let st = State {
+        imports: e.imports.clone(),
+        funcs: e.funcs.iter().map(|f| f.0 + LOAD_BASE).collect(),
+        meta: meta.into(),
+        heap: HEAP,
+        asked: None,
+        copies: vec![],
+        files: vec![],
+        streams: vec![],
+        read_at: None,
+        wrote: false,
+        sizes: HashMap::new(),
+        scouting: false,
+        shortcut: true,
+        blocks: 0,
+        max_alloc: 0,
+        note: String::new(),
+        booting: false,
+        dirty: HashSet::new(),
+        last_dirty: 0,
+    };
+    let mut uc = Unicorn::new_with_data(Arch::ARM64, Mode::LITTLE_ENDIAN, st).map_err(er)?;
+    uc.mem_map(LOAD_BASE, e.image.len() as u64, Prot::ALL).map_err(er)?;
+    uc.mem_write(LOAD_BASE, &e.image).map_err(er)?;
+    let imp = page(e.imports.len() as u64 * 16 + 16);
+    for (a, n) in [(STACK, STACK_SZ), (TLS, 0x1000), (ARGS, 0x10000), (META, page(meta.len() as u64) + 0x1000), (HEAP, MAX_HEAP), (IMPORT_BASE, imp), (DONE, 0x1000)] {
+        uc.mem_map(a, n, Prot::ALL).map_err(er)?;
+    }
+    uc.mem_write(META, meta).map_err(er)?;
+    let ret_op = 0xd65f_03c0u32.to_le_bytes();
+    uc.mem_write(IMPORT_BASE, &ret_op.repeat(imp as usize / 4)).map_err(er)?;
+    uc.mem_write(DONE, &ret_op).map_err(er)?;
+    hooks(&mut uc)?;
+
+    uc.reg_write(R::SP, STACK + STACK_SZ - 0x10000).map_err(er)?;
+    uc.reg_write(R::TPIDR_EL0, TLS + 0x100).map_err(er)?;
+    uc.reg_write(R::CPACR_EL1, 3 << 20).map_err(er)?; // enable neon
+    uc.reg_write(R::LR, DONE).map_err(er)?;
+    for (i, r) in [R::X0, R::X1, R::X2, R::X3].into_iter().enumerate() {
+        uc.reg_write(r, ARGS + 0x1000 * i as u64).map_err(er)?;
+    }
+    Ok(uc)
+}
+
+impl<'a> Emu<'a> {
+    pub fn new(e: &'a Elf, meta: &'a [u8]) -> Result<Emu<'a>, String> {
+        let mut scout = machine(e, meta)?;
+        scout.get_data_mut().booting = true;
+        scout
+            .add_mem_hook(HookType::MEM_WRITE, 1, 0, |uc, _, at, n, _| {
+                uc.get_data_mut().touch(at, n as u64);
+                true
+            })
+            .map_err(er)?;
+        let regs = scout.context_init().map_err(er)?;
+        let mut m = Emu { scout, e, meta, regs, saved: HashMap::new(), heap: HEAP };
+        m.boot()?;
+        Ok(m)
+    }
+
+    /// constructors unscramble strings and fill tables the loader needs later. one crashing is fine
+    fn boot(&mut self) -> Result<(), String> {
+        let t0 = Instant::now();
+        for &f in &self.e.init {
+            let _ = self.scout.emu_start(f, DONE, 5_000_000, 0);
+            self.scout.context_restore(&self.regs).map_err(er)?;
+            if self.scout.get_data().blocks > INIT_BLOCKS || t0.elapsed().as_secs() > 20 {
+                break;
+            }
+        }
+        let pages: Vec<u64> = self.scout.get_data().dirty.iter().copied().filter(|p| !(STACK..STACK + STACK_SZ).contains(&(p << 12))).collect();
+        for p in pages {
+            // wild writes to unmapped memory end up in here too, skip those
+            if let Ok(b) = self.scout.mem_read_as_vec(p << 12, 4096) {
+                self.saved.insert(p, b);
+            }
+        }
+        self.heap = self.scout.get_data().heap;
+        self.scout.get_data_mut().booting = false;
+        self.scout.get_data_mut().scouting = true;
+        self.rewind()
+    }
+
+    fn rewind(&mut self) -> Result<(), String> {
+        let dirty = std::mem::take(&mut self.scout.get_data_mut().dirty);
+        for p in dirty {
+            let at = p << 12;
+            let mut b = vec![0u8; 4096];
+            if let Some(x) = self.saved.get(&p) {
+                b.copy_from_slice(x);
+            } else {
+                for (base, src) in [(LOAD_BASE, &self.e.image[..]), (META, self.meta)] {
+                    if let Some(x) = at.checked_sub(base).and_then(|o| src.get(o as usize..)) {
+                        let n = x.len().min(4096);
+                        b[..n].copy_from_slice(&x[..n]);
+                    }
+                }
+            }
+            let _ = self.scout.mem_write(at, &b); // only fails for unmapped, nothing to undo there
+        }
+        self.scout.context_restore(&self.regs).map_err(er)?;
+        let s = self.scout.get_data_mut();
+        s.heap = self.heap;
+        s.asked = None;
+        s.copies.clear();
+        s.files.clear();
+        let heap = s.heap;
+        s.sizes.retain(|at, _| *at < heap); // constructors' buffers are still there
+        s.blocks = 0;
+        s.max_alloc = 0;
+        s.note.clear();
+        s.last_dirty = 0;
+        Ok(())
+    }
+
+    /// does this func ever ask for the metadata file?
+    pub fn asks(&mut self, entry: u64) -> Result<bool, String> {
+        self.rewind()?;
+        let _ = self.scout.emu_start(LOAD_BASE + entry, DONE, 10_000_000, 0);
+        Ok(self.scout.get_data().asked.is_some())
+    }
+
+    pub fn run(&self, entry: u64, how: How) -> Result<Option<Run>, String> {
+        let mut uc = machine(self.e, self.meta)?;
+        for (p, b) in &self.saved {
+            uc.mem_write(p << 12, b).map_err(er)?;
+        }
+        let s = uc.get_data_mut();
+        s.heap = self.heap;
+        s.sizes = self.scout.get_data().sizes.iter().filter(|x| *x.0 < self.heap).map(|(a, n)| (*a, *n)).collect();
+        s.shortcut = how.shortcut;
+        if how.watch {
+            watch(&mut uc)?;
+        }
+        // null deref after the decrypt is fine, rest of il2cpp isn't set up
+        let end = uc.emu_start(LOAD_BASE + entry, DONE, if how.watch { 240_000_000 } else { 60_000_000 }, 0);
+        let raw_pc = uc.reg_read(R::PC).unwrap_or(0);
+        let pc = if raw_pc >= LOAD_BASE && raw_pc < LOAD_BASE + self.e.image.len() as u64 { raw_pc - LOAD_BASE } else { raw_pc };
+        let s = uc.get_data();
+        let Some(asked) = s.asked.clone() else { return Ok(None) };
+        let stopped = match (&end, s.note.is_empty()) {
+            (_, false) => format!("{} at {pc:#x}", s.note),
+            (Ok(_), _) if pc == DONE => "returned normally".into(),
+            (Ok(_), _) => format!("stopped at {pc:#x}"),
+            (Err(x), _) => format!("{x:?} at {pc:#x}"),
+        };
+        let pieces = s
+            .copies
+            .iter()
+            .filter_map(|c| {
+                let bytes = c.old.clone().or_else(|| uc.mem_read_as_vec(c.dst, c.len as usize).ok())?;
+                Some(Piece { at: c.off as usize, bytes, soft: c.soft, guess: false })
+            })
+            .chain(s.streams.iter().filter(|x| x.len >= MIN_STREAM && x.off < self.meta.len() as u64).filter_map(|x| {
+                let n = x.len.min(self.meta.len() as u64 - x.off);
+                Some(Piece { at: x.off as usize, bytes: uc.mem_read_as_vec(x.dst, n as usize).ok()?, soft: false, guess: true })
+            }))
+            .collect();
+        let in_place = uc.mem_read_as_vec(META, self.meta.len()).map_err(er)?;
+        let max_alloc = s.max_alloc;
+        Ok(Some(Run { asked, pieces, in_place, stopped, max_alloc }))
+    }
+}
+
+fn hooks(uc: &mut Unicorn<State>) -> Result<(), String> {
+    uc.add_block_hook(1, 0, |uc, pc, _| {
+        if pc >= IMPORT_BASE {
+            return import(uc, pc);
+        }
+        let s = uc.get_data_mut();
+        s.blocks += 1;
+        // never asked for the file = not the loader, bail
+        if s.asked.is_none() && s.blocks > if s.booting { INIT_BLOCKS } else { LOADER_BLOCKS } {
+            let _ = uc.emu_stop();
+            return;
+        }
+        if s.shortcut && s.asked.is_none() && !s.booting && s.funcs.contains(&pc) {
+            for r in [R::X0, R::X1] {
+                let p = uc.reg_read(r).unwrap_or(0);
+                let n = read_cstr(uc, p);
+                if p > 0x1000 && looks_like_metadata_name(&n) {
+                    uc.get_data_mut().asked = Some(String::from_utf8_lossy(&n).into());
+                    if uc.get_data().scouting {
+                        let _ = uc.emu_stop();
+                        return;
+                    }
+                    // some loaders pass the size back through a later arg
+                    return ret(uc, META);
+                }
+            }
+        }
+    })
+    .map_err(er)?;
+    uc.add_intr_hook(|uc, n| {
+        uc.get_data_mut().note = format!("syscall/exception {n}");
+        let _ = uc.emu_stop();
+    })
+    .map_err(er)?;
+    Ok(())
+}
+
+fn watch(uc: &mut Unicorn<State>) -> Result<(), String> {
+    uc.add_mem_hook(HookType::MEM_WRITE, 1, 0, |uc, _, at, n, _| {
+        let s = uc.get_data_mut();
+        // spilled registers aren't output
+        if s.read_at.is_some() && !(STACK..STACK + STACK_SZ).contains(&at) {
+            s.saw_write(at, n as u64);
+        }
+        true
+    })
+    .map_err(er)?;
+    uc.add_mem_hook(HookType::MEM_READ, META, HEAP + MAX_HEAP, |uc, _, at, _, _| {
+        let s = uc.get_data_mut();
+        if s.asked.is_some() {
+            s.saw_read(at);
+        }
+        true
+    })
+    .map_err(er)?;
+    Ok(())
+}

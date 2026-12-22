@@ -1,0 +1,355 @@
+//! end to end: build a real arm64 .so that hides the metadata some way, run unmeta on it, want the exact bytes back.
+//! needs clang, lld and python3. no game files.
+use std::{fs, path::PathBuf, process::Command, sync::OnceLock};
+
+const SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests");
+
+fn sh(cmd: &str, args: &[String]) {
+    let o = Command::new(cmd).args(args).output().unwrap_or_else(|e| panic!("{cmd}: {e}"));
+    assert!(o.status.success(), "{cmd} {args:?}\n{}", String::from_utf8_lossy(&o.stderr));
+}
+
+fn dir(name: &str) -> PathBuf {
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    d
+}
+
+const VERSIONS: [&str; 15] = ["24.0", "24.1", "24.2", "24.4", "27", "29", "31", "35", "38", "39", "104", "105", "106", "107", "108"];
+
+fn made_up(d: &std::path::Path, version: &str) -> (String, Vec<u8>) {
+    let p = d.join(format!("clean{version}.dat")).display().to_string();
+    sh("python3", &[format!("{SRC}/fake/clean.py"), p.clone(), version.into()]);
+    let b = fs::read(&p).unwrap();
+    (p, b)
+}
+
+fn clean() -> &'static (PathBuf, Vec<u8>) {
+    static C: OnceLock<(PathBuf, Vec<u8>)> = OnceLock::new();
+    C.get_or_init(|| {
+        let p = dir("clean").join("clean.dat");
+        sh("python3", &[format!("{SRC}/fake/clean.py"), p.display().to_string()]);
+        let b = fs::read(&p).unwrap();
+        (p, b)
+    })
+}
+
+/// Err = what it printed when it refused. refusing has to leave no file behind
+fn unmeta(so: &str, meta: &str, out: &str) -> Result<Vec<u8>, String> {
+    unmeta_with(so, meta, out, &[])
+}
+
+fn unmeta_with(so: &str, meta: &str, out: &str, more: &[&str]) -> Result<Vec<u8>, String> {
+    let _ = fs::remove_file(out);
+    let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).args([so, meta, out, "-v"]).args(more).output().unwrap();
+    let said = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+    if o.status.success() {
+        return Ok(fs::read(out).unwrap());
+    }
+    assert!(!PathBuf::from(out).exists(), "failed but still wrote a file:\n{said}");
+    Err(said)
+}
+
+fn key(i: usize) -> u8 {
+    (i * 7 + 3 + (i >> 8)) as u8
+}
+fn xor(b: &[u8]) -> Vec<u8> {
+    b.iter().enumerate().map(|(i, x)| x ^ key(i)).collect()
+}
+
+fn build(test: &str, src: &str, flags: &[&str], meta: &[u8]) -> Result<Vec<u8>, String> {
+    let d = dir(test);
+    let p = |n: &str| d.join(n).display().to_string();
+    let base = ["--target=aarch64-linux-android24", "-fuse-ld=lld", "-shared", "-nostdlib", "-fPIC", "-ffreestanding", "-fno-builtin", "-funwind-tables", "-w"];
+    let cc = |extra: Vec<String>| sh("clang", &base.iter().map(|x| x.to_string()).chain(extra).collect::<Vec<_>>());
+    cc(vec!["-o".into(), p("libc.so"), format!("{SRC}/loaders/libc.c")]);
+    let mut a: Vec<String> = flags.iter().map(|x| x.to_string()).collect();
+    a.extend(["-Wl,--eh-frame-hdr".into(), format!("-DSIZE={}", meta.len()), "-o".into(), p("game.so"), format!("{SRC}/loaders/{src}.c"), p("libc.so")]);
+    cc(a);
+    fs::write(p("meta.dat"), meta).unwrap();
+    unmeta(&p("game.so"), &p("meta.dat"), &p("out.dat"))
+}
+
+fn exact(got: Result<Vec<u8>, String>, want: &[u8]) {
+    match got {
+        Ok(b) => assert!(b == want, "wrote a file but the bytes are wrong"),
+        Err(said) => panic!("{said}"),
+    }
+}
+
+macro_rules! loader {
+    ($($test:ident: $src:literal $($flag:literal)*;)*) => {$(
+        #[test]
+        fn $test() {
+            for opt in ["-O2", "-Os", "-O0"] {
+                exact(build(concat!(stringify!($test)), $src, &[opt, $($flag),*], &xor(&clean().1)), &clean().1);
+            }
+        }
+    )*};
+}
+loader! {
+    in_place: "in_place";
+    helper_decrypts: "helper";
+    open_and_mmap: "open_mmap";
+    read_in_chunks: "read_chunks";
+    stdio: "stdio";
+    asset_manager: "aasset";
+    new_buffer: "new_buffer";
+    new_buffer_per_part: "new_buffer_twice";
+    constructor_fixes_name: "constructor";
+    func_takes_the_name: "takes_name";
+    survives_wild_writes: "wild_write";
+    normal_relocs: "pointer";
+    relr_relocs: "pointer" "-Wl,--pack-dyn-relocs=relr";
+    android_packed_relocs: "pointer" "-Wl,--pack-dyn-relocs=android";
+}
+
+#[test]
+fn hardware_aes() {
+    let mut enc = clean().1.clone();
+    for b in enc.chunks_exact_mut(16) {
+        aes_round(b.try_into().unwrap(), 0x42);
+    }
+    for opt in ["-O2", "-O0"] {
+        exact(build("aes", "aes", &[opt, "-march=armv8-a+crypto"], &enc), &clean().1);
+    }
+}
+
+#[test]
+fn new_buffer_rc4() {
+    let mut s: Vec<u8> = (0..=255).collect();
+    let mut j = 0;
+    for i in 0..256 {
+        j = (j + s[i] as usize + b"key"[i % 3] as usize) & 255;
+        s.swap(i, j);
+    }
+    let (mut x, mut j) = (0, 0);
+    let mut enc = clean().1.clone();
+    for b in &mut enc {
+        x = (x + 1) & 255;
+        j = (j + s[x] as usize) & 255;
+        s.swap(x, j);
+        *b ^= s[(s[x] as usize + s[j] as usize) & 255];
+    }
+    for opt in ["-O2", "-Os", "-O0"] {
+        exact(build("rc4", "new_buffer_rc4", &[opt], &enc), &clean().1);
+    }
+}
+
+/// opposite of aesd + aesimc: mix columns, sub bytes, shift rows, xor key
+fn aes_round(b: &mut [u8; 16], k: u8) {
+    let mul = |mut a: u8, mut b: u8| {
+        let mut r = 0;
+        while b > 0 {
+            if b & 1 == 1 {
+                r ^= a;
+            }
+            a = (a << 1) ^ if a & 0x80 != 0 { 0x1b } else { 0 };
+            b >>= 1;
+        }
+        r
+    };
+    let sbox = |x: u8| {
+        let i = (0..=255u8).find(|y| mul(x, *y) == 1).unwrap_or(0);
+        i ^ i.rotate_left(1) ^ i.rotate_left(2) ^ i.rotate_left(3) ^ i.rotate_left(4) ^ 0x63
+    };
+    let mut m = [0u8; 16];
+    for i in 0..16 {
+        let at = |r: usize| b[i / 4 * 4 + (i + r) % 4];
+        m[i] = sbox(mul(at(0), 2) ^ mul(at(1), 3) ^ at(2) ^ at(3));
+    }
+    for i in 0..16 {
+        b[i] = m[(i + i % 4 * 4) % 16] ^ k;
+    }
+}
+
+/// hides `clean` behind fake/loader.c: shuffled header, faked offsets, decoy sizes
+fn shuffle(name: &str, clean: &str, libs: &[&str]) {
+    let d = dir(name);
+    let p = |n: &str| d.join(n).display().to_string();
+    sh("python3", &[format!("{SRC}/fake/make.py"), clean.into(), d.display().to_string()]);
+    let want = fs::read(p("want.dat")).unwrap();
+    for so in libs {
+        exact(unmeta(&p(so), &p("global-metadata.dat"), &p("out.dat")), &want);
+    }
+}
+
+#[test]
+fn shuffled_header() {
+    shuffle("shuffled", &clean().0.display().to_string(), &["libO2.so", "libOs.so", "libO0.so"]);
+}
+
+#[test]
+fn every_version() {
+    let d = dir("versions");
+    for v in VERSIONS {
+        let (_, b) = made_up(&d, v);
+        exact(build(&format!("version{v}"), "in_place", &["-O2"], &xor(&b)), &b);
+    }
+}
+
+#[test]
+fn every_version_shuffled() {
+    let d = dir("versions_shuffled");
+    for v in VERSIONS {
+        shuffle(&format!("shuffled{v}"), &made_up(&d, v).0, &["libO2.so"]);
+    }
+}
+
+/// v106 and v107 only differ by the number in the header, so without it there's no right answer
+#[test]
+fn asks_which_version() {
+    let d = dir("which_version");
+    let p = |n: &str| d.join(n).display().to_string();
+    let (from, _) = made_up(&d, "107");
+    sh("python3", &[format!("{SRC}/fake/make.py"), from, d.display().to_string(), "nover".into()]);
+    let (so, meta, out) = (p("libO2.so"), p("global-metadata.dat"), p("out.dat"));
+    let said = unmeta(&so, &meta, &out).unwrap_err();
+    assert!(said.contains("v106 or v107"), "{said}");
+    exact(unmeta_with(&so, &meta, &out, &["-m", "107"]), &fs::read(p("want.dat")).unwrap());
+}
+
+/// whole file decrypted in one go with a shuffled header, so nothing says where the header ends
+#[test]
+fn shuffled_header_in_one_buffer() {
+    let d = dir("one_buffer");
+    for v in ["31", "108"] {
+        let (_, mut b) = made_up(&d, v);
+        let want = b.clone();
+        let first = u32::from_le_bytes(b[8..12].try_into().unwrap()) as usize;
+        b[..4].fill(0x55);
+        let mut words: Vec<[u8; 4]> = b[8..first].chunks_exact(4).map(|w| w.try_into().unwrap()).collect();
+        words.reverse();
+        b[8..first].copy_from_slice(&words.concat());
+        exact(build(&format!("one_buffer{v}"), "in_place", &["-O2"], &xor(&b)), &want);
+    }
+}
+
+#[test]
+fn says_when_version_is_unknown() {
+    let mut b = clean().1.clone();
+    b[4] = 110;
+    let said = build("unknown", "in_place", &["-O2"], &b).unwrap_err();
+    assert!(said.contains("v110"), "{said}");
+}
+
+fn unmeta_apk(apk: &str, out: &str) -> Result<Vec<u8>, String> {
+    let _ = fs::remove_file(out);
+    let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).args([apk, out]).output().unwrap();
+    if o.status.success() {
+        return Ok(fs::read(out).unwrap());
+    }
+    assert!(!PathBuf::from(out).exists(), "failed but still wrote a file");
+    Err(String::from_utf8_lossy(&o.stderr).into_owned())
+}
+
+/// encrypted sections + shuffled header, packed into an apk every way people pack them
+fn fake_apk(name: &str, version: &str) -> (PathBuf, impl Fn(&str) -> String, Vec<u8>) {
+    let d = dir(name);
+    sh("python3", &[format!("{SRC}/fake/make.py"), made_up(&d, version).0, d.display().to_string()]);
+    let (want, at) = (fs::read(d.join("want.dat")).unwrap(), d.clone());
+    let apk = move |kind: &str| {
+        let p = |n: &str| at.join(n).display().to_string();
+        let out = p(&format!("{kind}.apk"));
+        sh("python3", &[format!("{SRC}/fake/apk.py"), p("libO2.so"), p("global-metadata.dat"), out.clone(), kind.into()]);
+        out
+    };
+    (d, apk, want)
+}
+
+/// every number in the elf headers set to something stupid, one at a time
+#[test]
+fn broken_elf_headers() {
+    let (b, name) = (clean().1.clone(), "broken_elf");
+    exact(build(name, "in_place", &["-O2"], &xor(&b)), &b);
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let p = |n: &str| d.join(n).display().to_string();
+    let so = fs::read(p("game.so")).unwrap();
+    let u64at = |o: usize| u64::from_le_bytes(so[o..o + 8].try_into().unwrap()) as usize;
+    let headers = u64at(32)..u64at(32) + so[56] as usize * 56;
+    let segment = |kind: u8| headers.clone().step_by(56).find(|&h| so[h..h + 4] == [kind, 0xe5 * (kind > 9) as u8, 0x74 * (kind > 9) as u8, 0x64 * (kind > 9) as u8]).unwrap();
+    let (dynamic, unwind) = (segment(2), segment(0x50));
+    let mut spots: Vec<(usize, usize)> = (32..64).step_by(8).chain(headers.clone().step_by(8)).map(|o| (o, 8)).collect();
+    spots.extend((u64at(dynamic + 8)..u64at(dynamic + 8) + u64at(dynamic + 32)).skip(8).step_by(16).map(|o| (o, 8)));
+    spots.extend([(u64at(unwind + 8) + 8, 4), (u64at(unwind + 8) + 12, 4)]);
+    let (so, b, p, spots) = (&so, &b, &p, &spots);
+    std::thread::scope(|scope| {
+        for t in 0..4 {
+            scope.spawn(move || {
+                let (lib, out) = (p(&format!("bad{t}.so")), p(&format!("out{t}.dat")));
+                for &(o, n) in spots.iter().skip(t).step_by(4) {
+                    for x in [u64::MAX, u64::MAX - 7, 1 << 63, 0x7fff_ffff] {
+                        let mut bad = so.clone();
+                        bad[o..o + n].copy_from_slice(&x.to_le_bytes()[..n]);
+                        fs::write(&lib, bad).unwrap();
+                        match unmeta(&lib, &p("meta.dat"), &out) {
+                            Ok(got) => assert!(got == *b, "{o:#x} = {x:#x}: wrong file"),
+                            Err(said) => assert!(said.contains("error: ") && !said.contains("panicked"), "{o:#x} = {x:#x}: {said}"),
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn encrypted_apks() {
+    for v in ["24.4", "31", "108"] {
+        let (d, apk, want) = fake_apk(&format!("apk{v}"), v);
+        for kind in ["normal", "stored", "split", "fake_password", "fake_method", "comment"] {
+            exact(unmeta_apk(&apk(kind), &d.join("out.dat").display().to_string()).map_err(|e| format!("{kind} v{v}: {e}")), &want);
+        }
+    }
+}
+
+#[test]
+fn bad_apks_say_why() {
+    let (d, apk, _) = fake_apk("bad_apk", "31");
+    let out = d.join("out.dat").display().to_string();
+    for (kind, why) in [("only_32bit", "32-bit"), ("no_metadata", "no global-metadata.dat"), ("not_unity", "no libil2cpp.so"), ("two_libs", "more than one"), ("damaged", "damaged"), ("bomb", "too much")] {
+        let said = unmeta_apk(&apk(kind), &out).unwrap_err();
+        assert!(said.contains(why), "{kind}: {said}");
+    }
+    // cut short or full of junk has to be an error too, not a panic
+    let whole = fs::read(apk("normal")).unwrap();
+    let cut = d.join("cut.apk").display().to_string();
+    for n in [0, 3, 22, whole.len() / 2, whole.len() - 1] {
+        fs::write(&cut, &whole[..n]).unwrap();
+        let said = unmeta_apk(&cut, &out).unwrap_err();
+        assert!(said.starts_with("error: "), "{n}: {said}");
+    }
+}
+
+/// real unity builds, not in this repo. ci grabs them, or point UNMETA_SAMPLES at a folder of clean .dat files
+#[test]
+fn real_files() {
+    let Ok(from) = std::env::var("UNMETA_SAMPLES") else { return eprintln!("UNMETA_SAMPLES isn't set, skipping") };
+    let mut files: Vec<_> = fs::read_dir(from).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "dat")).collect();
+    files.sort();
+    assert!(!files.is_empty(), "no .dat files in there");
+    std::thread::scope(|s| {
+        for (i, f) in files.iter().enumerate() {
+            s.spawn(move || {
+                let b = fs::read(f).unwrap();
+                exact(build(&format!("real{i}"), "in_place", &["-O2"], &xor(&b)), &b);
+                shuffle(&format!("real_shuffled{i}"), &f.display().to_string(), &["libO2.so"]);
+            });
+        }
+    });
+}
+
+#[test]
+fn already_clean() {
+    exact(build("already_clean", "in_place", &["-O2"], &clean().1), &clean().1);
+}
+
+/// one bad section has to mean no file, not a slightly wrong file
+#[test]
+fn damaged_file_saves_nothing() {
+    let mut b = clean().1.clone();
+    let methods = u32::from_le_bytes(b[48..52].try_into().unwrap()) as usize;
+    b[methods + 36 * 100 + 27] ^= 0x40; // a method token
+    assert!(build("damaged", "in_place", &["-O2"], &xor(&b)).is_err());
+}

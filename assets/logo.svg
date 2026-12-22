@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="420" height="120" viewBox="0 0 420 120" fill="none">
+  <!-- mark: a sealed box with the lid lifted off -->
+  <g stroke="currentColor" stroke-width="7" stroke-linejoin="round" stroke-linecap="round">
+    <!-- box body -->
+    <path d="M26 54 L60 38 L94 54 L94 92 L60 108 L26 92 Z"/>
+    <!-- inner seam -->
+    <path d="M26 54 L60 70 L94 54" />
+    <path d="M60 70 L60 108" opacity="0.5"/>
+    <!-- lid, lifted and tilted off the top -->
+    <path d="M30 28 L64 12 L98 28 L64 44 Z" opacity="0.9"/>
+  </g>
+  <text x="124" y="78" font-family="'SF Mono','JetBrains Mono',ui-monospace,Menlo,monospace"
+        font-size="56" font-weight="600" letter-spacing="-2" fill="currentColor">unmeta</text>
+</svg>
