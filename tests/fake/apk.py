@@ -33,7 +33,7 @@ elif kind=='comment': b=pack(both); b[-2:]=struct.pack('<H',300); b+=b'PK\5\6'+b
 elif kind=='only_32bit': b=pack(junk+[('lib/armeabi-v7a/libil2cpp.so',so),(META,meta)])
 elif kind=='no_metadata': b=pack(junk+[(SO,so)])
 elif kind=='not_unity': b=pack(junk[:2])
-elif kind=='flutter': b=pack(junk[:2]+[('lib/arm64-v8a/libflutter.so',b'\x7fELF'),('assets/a.json',b'{}'),('res/pic.png',b'RIFF1234WEBP')])   # webp called .png is normal
+elif kind=='flutter': b=pack(junk[:2]+[('lib/arm64-v8a/libflutter.so',b'\x7fELF'),('assets/a.json',b'{}'),('assets/aa/x.bundle',b'UnityFS\0\0\0\0\x08'),('res/pic.png',b'RIFF1234WEBP')])   # webp called .png is normal
 elif kind=='locked':   # not unity, and half of it is encrypted
     x=lambda b: bytes(c^0xa7 for c in b)
     b=pack([('classes.dex',b'dex\n035\0'*99),('classes2.dex',x(b'dex\n035\0'*99)),('lib/arm64-v8a/libcocos2dcpp.so',b'\x7fELF'),('assets/ok.lua',b'print(1)'),('assets/a.lua',x(b'print(1)')),('assets/b.lua',x(b'print(2)'*9999))])
