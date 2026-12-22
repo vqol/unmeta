@@ -517,7 +517,7 @@ fn wrapped_in_a_container() {
 /// every method in the metadata has to end up at the address the linker gave it
 #[test]
 fn names_for_the_code() {
-    for (version, how) in [("24.2", ""), ("27", ""), ("29", ""), ("31", ""), ("39", ""), ("106", ""), ("31", "late"), ("31", "bad")] {
+    for (version, how) in [("24.2", ""), ("27", ""), ("29", ""), ("31", ""), ("39", ""), ("106", ""), ("31", "late"), ("31", "circle"), ("31", "bad")] {
         let d = dir(&format!("names{version}{how}"));
         let p = |n: &str| d.join(n).display().to_string();
         let (meta, _) = made_up(&d, version);
@@ -536,6 +536,9 @@ fn names_for_the_code() {
         // one of every kind of type
         for line in [" void Method60(", " int Method61(", " string Method62(", " Fake.Space.Type3[] Method63(", " Fake.Space.Type0<int, string> Method64(", " T Method65(", " int* Method66(", " ref int Method67(",
             " object Method68(", " int[,] Method69(", " T Method70(", " bool Method71(", " Fake.Space.Type0<T, T>.Type40 Method40(", " Fake.Space.Type1<T, T> field0; // 0x10", " Fake.Space.Type1<T, T> field4; // 0x30", "); // no code\n"] {
+            if how == "circle" && line.contains("<int, string>") {
+                continue;
+            }
             assert!(dump.contains(line), "{version}{how}: no {line:?} in\n{dump}");
         }
     }

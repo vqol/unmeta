@@ -4,6 +4,7 @@
 //! says what all of that has to be, so a table only counts when every name and number fits. nothing in here is a guess
 use crate::elf::{cstr, u32at, u64at, Elf, LOAD_BASE};
 use crate::layout::Solved;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -62,7 +63,7 @@ pub fn link<'a>(e: &'a Elf, b: &'a [u8], s: &'a Solved) -> Result<Linked<'a>, St
         }
         let Some((name, (_, most))) = dlls.get_key_value(&cstr(b, name as usize)) else { continue };
         let Some(list) = follow(b, at + 16) else { continue };
-        if u64at(b, at as usize + 8) != *most as u64 || !(0..*most as u64).all(|i| code(u64at(b, (list + i * 8) as usize))) || list + *most as u64 * 8 > b.len() as u64 {
+        if u64at(b, at as usize + 8) != *most as u64 || list + *most as u64 * 8 > b.len() as u64 || !(0..*most as u64).all(|i| code(u64at(b, (list + i * 8) as usize))) {
             continue;
         }
         if found.insert(name, list).is_some_and(|old| old != list) {
@@ -162,18 +163,20 @@ impl Linked<'_> {
     fn type_at(&self, i: u32) -> String {
         let Some(t) = &self.types else { return "?".into() };
         match follow(self.b, t.at + i as u64 * 8).filter(|_| (i as u64) < t.count) {
-            Some(at) => self.spell(t, at, 0),
+            Some(at) => self.spell(t, at, &Cell::new(100)),
             None => "?".into(),
         }
     }
 
-    fn spell(&self, t: &Types, at: u64, deep: usize) -> String {
-        if deep > 12 {
+    /// left = how many more pieces it can have. a broken one can be full of itself, that never ends
+    fn spell(&self, t: &Types, at: u64, left: &Cell<u32>) -> String {
+        if left.get() == 0 {
             return "?".into();
         }
+        left.set(left.get() - 1);
         let (data, bits) = (u64at(self.b, at as usize), u32at(self.b, at as usize + 8));
         let inside = data.checked_sub(LOAD_BASE).filter(|p| *p < self.b.len() as u64);
-        let next = |p: Option<u64>| p.map_or("?".into(), |p| self.spell(t, p, deep + 1));
+        let next = |p: Option<u64>| p.map_or("?".into(), |p| self.spell(t, p, left));
         let name = match bits >> 16 & 0xff {
             0x01 => "void".into(),
             0x02 => "bool".into(),
