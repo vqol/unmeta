@@ -89,7 +89,7 @@ struct State {
     /// answer the first func that gets passed the name, not just the file api
     shortcut: bool,
     /// for collecting what the app's funcs hand each other, looking for keys
-    passed: Option<HashSet<[u8; 16]>>,
+    passed: Option<HashSet<Vec<u8>>>,
     blocks: u64,
     max_alloc: u64,
     note: String,
@@ -750,7 +750,7 @@ impl<'a> Emu<'a> {
 
     /// runs every func for a moment and notes the strings they pass on. keys often only exist in code, never as a
     /// string in the file
-    pub fn strings(&mut self, stop: Instant) -> Result<HashSet<[u8; 16]>, String> {
+    pub fn strings(&mut self, stop: Instant) -> Result<HashSet<Vec<u8>>, String> {
         self.scout.get_data_mut().passed = Some(HashSet::new());
         for &(f, _) in &self.e.funcs {
             if Instant::now() > stop {
@@ -817,22 +817,24 @@ impl<'a> Emu<'a> {
 
 /// a call is about to happen. could any of the args be a key?
 fn note_strings(uc: &mut Unicorn<State>) {
+    /// nobody's key is longer
+    const LONGEST: usize = 64;
+    let text = |uc: &Unicorn<State>, p: u64| {
+        let mut b = [0u8; LONGEST];
+        // the memory can end right behind it
+        let n = [LONGEST, 16].into_iter().find(|n| uc.mem_read(p, &mut b[..*n]).is_ok())?;
+        let n = b[..n].iter().position(|c| !(32..127).contains(c)).unwrap_or(n);
+        (n >= 4).then(|| b[..n].to_vec())
+    };
     for r in [R::X0, R::X1, R::X2, R::X3] {
         let p = uc.reg_read(r).unwrap_or(0);
-        let mut b = [0u8; 24];
-        if p < 0x1000 || uc.mem_read(p, &mut b).is_err() {
+        if p < 0x1000 {
             continue;
         }
         // char *, or a std::string: short ones sit inside it behind a length byte, long ones behind a pointer
-        let mut long = [0u8; 16];
-        let far = u64::from_le_bytes(b[16..].try_into().unwrap());
-        let long = if far > 0x1000 && uc.mem_read(far, &mut long).is_ok() { long } else { [0; 16] };
-        for s in [b[..16].try_into().unwrap(), b[1..17].try_into().unwrap(), long] {
-            let k = crate::unlock::text_key(&s);
-            if k[3] != 0 {
-                uc.get_data_mut().passed.as_mut().unwrap().insert(k);
-            }
-        }
+        let far = read_int(uc, p.wrapping_add(16), 8);
+        let all = [text(uc, p), text(uc, p.wrapping_add(1)), if far > 0x1000 { text(uc, far) } else { None }];
+        uc.get_data_mut().passed.as_mut().unwrap().extend(all.into_iter().flatten());
     }
 }
 

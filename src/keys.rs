@@ -86,6 +86,8 @@ pub struct Keys {
     pub raw: Vec<Vec<u8>>,
     /// 8, 16, 24 or 32 bytes
     pub sized: Vec<Vec<u8>>,
+    /// what a cipher can start with, for the ones that need that
+    pub ivs: Vec<Vec<u8>>,
 }
 
 pub fn from_strings<'a>(strings: impl Iterator<Item = &'a [u8]>, arrays: &[&'a [u8]]) -> Keys {
@@ -128,5 +130,5 @@ pub fn from_strings<'a>(strings: impl Iterator<Item = &'a [u8]>, arrays: &[&'a [
     // same order every run, or a problem only shows up sometimes
     raw.sort_unstable();
     sized.sort_unstable();
-    Keys { raw, sized }
+    Keys { raw, sized, ivs: vec![] }
 }
