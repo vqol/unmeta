@@ -270,8 +270,12 @@ fn says_when_version_is_unknown() {
 }
 
 fn unmeta_apk(apk: &str, out: &str) -> Result<Vec<u8>, String> {
+    unmeta_apks(&[apk], out)
+}
+
+fn unmeta_apks(apks: &[&str], out: &str) -> Result<Vec<u8>, String> {
     let _ = fs::remove_file(out);
-    let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).args([apk, out]).output().unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).args(apks).arg(out).output().unwrap();
     if o.status.success() {
         return Ok(fs::read(out).unwrap());
     }
@@ -337,6 +341,17 @@ fn encrypted_apks() {
             exact(unmeta_apk(&apk(kind), &d.join("out.dat").display().to_string()).map_err(|e| format!("{kind} v{v}: {e}")), &want);
         }
     }
+}
+
+/// an installed game is a folder of apks, in any order
+#[test]
+fn several_apks() {
+    let (d, apk, want) = fake_apk("several_apks", "31");
+    let out = d.join("out.dat").display().to_string();
+    let (code, assets) = (apk("only_code"), apk("only_assets"));
+    exact(unmeta_apks(&[&code, &assets], &out), &want);
+    exact(unmeta_apks(&[&assets, &code], &out), &want);
+    assert!(unmeta_apks(&[&assets, &assets], &out).unwrap_err().contains("no libil2cpp.so"));
 }
 
 #[test]

@@ -107,10 +107,12 @@ fn search(b: &[u8], nested: bool, f: &mut Found) -> Result<(), String> {
     Ok(())
 }
 
-/// (libil2cpp.so, global-metadata.dat)
-pub fn open(b: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
+/// (libil2cpp.so, global-metadata.dat), from one apk or all the split ones of a game
+pub fn open(apks: &[impl std::ops::Deref<Target = [u8]>]) -> Result<(Vec<u8>, Vec<u8>), String> {
     let mut f = Found::default();
-    search(b, false, &mut f)?;
+    for b in apks {
+        search(b, false, &mut f)?;
+    }
     match (f.so, f.meta) {
         (Some(so), Some(meta)) => Ok((so, meta)),
         (None, _) if f.only_32 => Err("this apk only has the 32-bit version of the game, unmeta needs arm64".into()),
