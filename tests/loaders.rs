@@ -157,6 +157,19 @@ cipher! {
     cipher_run_once: "ONCE";
 }
 
+/// unity's own code asks for a folder called Metadata on the way. that's not the file
+#[test]
+fn folder_is_not_the_file() {
+    for opt in ["-O2", "-Os", "-O0"] {
+        let name = format!("unity_path{opt}");
+        exact(build(&name, "unity_path", &[opt], &xor(&clean().1)), &clean().1);
+        let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).args(["game.so", "meta.dat", "out.dat", "-v"]).current_dir(d).output().unwrap();
+        let said = String::from_utf8_lossy(&o.stdout);
+        assert!(!said.contains("opened \"Metadata\""), "{said}");
+    }
+}
+
 #[test]
 fn hardware_aes() {
     let mut enc = clean().1.clone();
