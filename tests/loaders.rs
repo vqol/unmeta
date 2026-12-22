@@ -444,6 +444,19 @@ fn folder_with_the_games_code() {
     assert!(read("loose/global-metadata.dat") == want && read("loose/libil2cpp.so") == read("libO2.so"));
 }
 
+/// the game and a lib next to it (-DHELP), out of the same .c file
+fn libs(d: &std::path::Path, src: &str, flags: &[String]) {
+    let p = |n: &str| d.join(n).display().to_string();
+    let cc = |out: &str, more: &[String]| {
+        let base = ["--target=aarch64-linux-android24", "-fuse-ld=lld", "-shared", "-nostdlib", "-fPIC", "-ffreestanding", "-fno-builtin", "-funwind-tables", "-w", "-Wl,--eh-frame-hdr"];
+        sh("clang", &base.iter().map(|x| x.to_string()).chain([format!("-Wl,-soname,{out}"), "-o".into(), p(out)]).chain(flags.iter().chain(more).cloned()).collect::<Vec<_>>());
+    };
+    let src = format!("{SRC}/loaders/{src}.c");
+    cc("libc.so", &[format!("{SRC}/loaders/libc.c")]);
+    cc("libhelp.so", &["-DHELP".into(), src.clone(), p("libc.so")]);
+    cc("libil2cpp.so", &[src, p("libhelp.so"), p("libc.so")]);
+}
+
 /// what decrypts it can be in another library than the game
 #[test]
 fn loader_in_two_libs() {
@@ -452,20 +465,31 @@ fn loader_in_two_libs() {
         for opt in ["-O2", "-O0"] {
             let d = dir(&format!("two_libs_{how}{opt}"));
             let p = |n: &str| d.join(n).display().to_string();
-            let cc = |out: &str, more: &[String]| {
-                let base = ["--target=aarch64-linux-android24", "-fuse-ld=lld", "-shared", "-nostdlib", "-fPIC", "-ffreestanding", "-fno-builtin", "-funwind-tables", "-w", "-Wl,--eh-frame-hdr", opt];
-                let soname = format!("-Wl,-soname,{out}");
-                sh("clang", &base.iter().map(|x| x.to_string()).chain([soname, format!("-DSIZE={}", want.len()), format!("-D{how}"), "-o".into(), p(out)]).chain(more.iter().cloned()).collect::<Vec<_>>());
-            };
-            let src = format!("{SRC}/loaders/two_libs.c");
-            cc("libc.so", &[format!("{SRC}/loaders/libc.c")]);
-            cc("libhelp.so", &["-DHELP".into(), src.clone(), p("libc.so")]);
-            cc("libil2cpp.so", &[src, p("libhelp.so"), p("libc.so")]);
+            libs(&d, "two_libs", &[format!("-DSIZE={}", want.len()), format!("-D{how}"), opt.into()]);
             fs::write(p("meta.dat"), xor(want)).unwrap();
             sh("python3", &[format!("{SRC}/fake/apk.py"), p("libil2cpp.so"), p("meta.dat"), p("game.apk"), "with_help".into()]);
             exact(unmeta_apk(&p("game.apk"), &p("out.dat")), want);
             // same thing with loose files
             exact(unmeta_apks(&[&p("libil2cpp.so"), &p("meta.dat"), &p("libhelp.so")], &p("loose.dat")), want);
+        }
+    }
+}
+
+/// the file is packed in something il2cpp can't read, another lib unpacks it on the way in
+#[test]
+fn wrapped_in_a_container() {
+    let want = &clean().1;
+    for inner in ["-DPLAIN", "-DINNER"] {
+        for opt in ["-O2", "-O0"] {
+            let d = dir(&format!("wrapped{inner}{opt}"));
+            let p = |n: &str| d.join(n).display().to_string();
+            fs::write(p("inside.dat"), if inner == "-DINNER" { xor(want) } else { want.clone() }).unwrap();
+            let py = "import sys,zlib,struct; b=open(sys.argv[1],'rb').read(); z=zlib.compress(b); open(sys.argv[2],'wb').write(b'PKBX'+struct.pack('<II',len(b),len(z))+bytes(x^(i*13+5&255) for i,x in enumerate(z)))";
+            sh("python3", &["-c".into(), py.into(), p("inside.dat"), p("meta.dat")]);
+            let more = [format!("-DSIZE={}", want.len()), format!("-DBOX={}", fs::metadata(p("meta.dat")).unwrap().len()), inner.into(), opt.into()];
+            libs(&d, "wrapped", &more);
+            sh("python3", &[format!("{SRC}/fake/apk.py"), p("libil2cpp.so"), p("meta.dat"), p("game.apk"), "with_help".into()]);
+            exact(unmeta_apk(&p("game.apk"), &p("out.dat")), want);
         }
     }
 }
