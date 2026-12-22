@@ -20,11 +20,13 @@ cargo test --release       # needs clang + lld + python3, a few seconds
 | `src/schema.rs` | what every metadata version looks like: sections, order, columns, index sizes |
 | `src/layout.rs` | work out where each section is when the header lies, cross-check, write a clean header |
 | `android/` | the phone app: two java files around the same cli. no gradle, `build.sh` does it all |
-| `src/main.rs` | glue: tries runs cheapest first, stitches decrypted pieces together, decides if it's good enough |
+| `src/unlock.rs` | apps that aren't unity: try everything that could be a key on the smallest locked files, zip up what opens |
+| `src/godot.rs` | godot's encrypted files and packs |
+| `src/lib.rs` | glue: tries runs cheapest first, stitches decrypted pieces together, decides if it's good enough |
 
 good to know:
 - it's for every apk, not just unity. `apk::look` says what any app is made with and which files are encrypted.
-  unlocking is unity only so far, other kinds get added one at a time
+  unlocking works for unity, cocos (xxtea) and godot so far, other kinds get added one at a time
 - when the good guesses fail it tries every function (3 min limit for the whole search), and it takes a clean file from anywhere in the
   game's memory. so the cipher doesn't matter, as long as the game decrypts the whole file at once
 - `tests/loaders/ciphers.c` has one of each common cipher. new cipher = new `#elif` in there
@@ -37,6 +39,10 @@ good to know:
 - 24.x are different layouts that all say 24 in the file, we try each one
 - v38+ headers have row counts, and index sizes depend on them. with a shuffled header the search works those out as it
   goes (`Sizes`, `decided_by`). v106 and v107 are the same layout, only the header or `-m` can tell them apart. v104-107 field defaults can end with a marker row
+- keys come out of the app: its strings, strings its code makes (`Emu::strings`), then raw bytes. a file only counts as
+  unlocked when a checksum fits or the whole thing reads right
+- `tests/fake/app.py` makes the apps that aren't unity. `tests/fake/godot` is my own empty project exported by real godot,
+  the `want` ones are what godot exports without encryption
 - `tests/fake/apk.py` packs a fake loader + encrypted metadata into an apk. new zip trick = new kind in there
 - `tests/samples.sh` grabs real files (v24.4, v31, v106, v108) from cpp2il. trust those over any spec
 - other projects are fine to read for layouts, never copy their code (il2cppinspectorredux is agpl)

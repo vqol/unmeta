@@ -439,7 +439,7 @@ fn looks_at_any_apk() {
 fn bad_apks_say_why() {
     let (d, apk, _) = fake_apk("bad_apk", "31");
     let out = d.join("out.dat").display().to_string();
-    for (kind, why) in [("only_32bit", "32-bit"), ("no_metadata", "no global-metadata.dat"), ("not_unity", "only unlocks unity"), ("locked", "only unlocks unity"), ("two_libs", "more than one"), ("damaged", "damaged"), ("bomb", "too much")] {
+    for (kind, why) in [("only_32bit", "32-bit"), ("no_metadata", "no global-metadata.dat"), ("not_unity", "looks locked"), ("locked", "3 files are locked"), ("two_libs", "more than one"), ("damaged", "damaged"), ("bomb", "too much")] {
         let said = unmeta_apk(&apk(kind), &out).unwrap_err();
         assert!(said.contains(why), "{kind}: {said}");
     }

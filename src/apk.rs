@@ -3,6 +3,7 @@
 //! reads it as loosely as android does. protectors break the zip on purpose so normal tools give up on it
 
 use crate::elf::u32at;
+use crate::godot::Pack;
 use std::borrow::Cow;
 
 const SO: &str = "lib/arm64-v8a/libil2cpp.so";
@@ -30,6 +31,11 @@ pub fn is_zip(b: &[u8]) -> bool {
     b.starts_with(b"PK\x03\x04") || b.starts_with(b"PK\x05\x06")
 }
 
+/// or a godot pack on its own, big games have those next to the apk
+pub fn is_app(b: &[u8]) -> bool {
+    is_zip(b) || b.starts_with(b"GDPC")
+}
+
 fn entries(b: &[u8]) -> Option<Vec<Entry<'_>>> {
     // the end record is last, but there can be a comment behind it, and that can hold a fake end record. the real one's
     // file list sits right where it says
@@ -54,7 +60,7 @@ fn entries(b: &[u8]) -> Option<Vec<Entry<'_>>> {
     Some(v)
 }
 
-fn crc32(b: &[u8]) -> u32 {
+pub fn crc32(b: &[u8]) -> u32 {
     let table: [u32; 256] = std::array::from_fn(|i| (0..8).fold(i as u32, |c, _| (c >> 1) ^ if c & 1 == 1 { 0xedb88320 } else { 0 }));
     !b.iter().fold(!0, |c, x| (c >> 8) ^ table[((c ^ *x as u32) & 0xff) as usize])
 }
@@ -88,6 +94,9 @@ type Visit<'v> = dyn FnMut(&Entry, &mut usize) -> Result<(), String> + 'v;
 
 /// every file in there, and in the apks inside it
 fn walk(b: &[u8], nested: bool, total: &mut usize, visit: &mut Visit) -> Result<(), String> {
+    if b.starts_with(b"GDPC") {
+        return visit(&Entry { name: b"game.pck", method: 0, crc: crc32(b), data: b, size: b.len() }, total);
+    }
     for e in entries(b).ok_or("that apk is damaged or cut short")? {
         if !nested && e.name.ends_with(b".apk") {
             walk(&unpack(&e, total)?, true, total, visit)?;
@@ -134,7 +143,7 @@ const MADE_WITH: [(&str, &str); 14] = [
 ];
 
 /// does a file start like its name says it should? None = no idea what it should look like
-fn as_named(ext: &str, b: &[u8]) -> Option<bool> {
+pub fn as_named(ext: &str, b: &[u8]) -> Option<bool> {
     let any = |m: &[&[u8]]| m.iter().any(|m| b.starts_with(m));
     Some(match ext {
         "dex" => any(&[b"dex\n", b"cdex"]),
@@ -145,7 +154,9 @@ fn as_named(ext: &str, b: &[u8]) -> Option<bool> {
         // unity's asset packs and react native's code are both called .bundle
         "bundle" if any(&[b"UnityFS\0", b"UnityWeb\0", b"UnityRaw\0"]) => true,
         // these can be compiled too: lua, luajit, react native's hermes
-        "lua" | "js" | "json" | "bundle" => any(&[b"\x1bLua", b"\x1bLJ", b"\xc6\x1f\xbc\x03"]) || is_text(b),
+        "lua" | "luac" | "js" | "json" | "bundle" => any(&[b"\x1bLua", b"\x1bLJ", b"\xc6\x1f\xbc\x03"]) || is_text(b),
+        // cocos calls it that when it's encrypted, but also when it's just compiled
+        "jsc" => is_text(b) || b.len() > 64 && !crate::looks_random(b),
         _ => return None,
     })
 }
@@ -159,9 +170,46 @@ fn is_text(b: &[u8]) -> bool {
     ok && !b.iter().any(|c| *c < 32 && !b"\t\n\r\x0c".contains(c))
 }
 
+/// the first few KB. that's enough to tell what it is, and nobody should wait for a whole game to unpack
+fn head(e: &Entry, total: &mut usize) -> Vec<u8> {
+    const HEAD: usize = 4096;
+    *total += HEAD;
+    match e.method {
+        8 => match miniz_oxide::inflate::decompress_to_vec_with_limit(e.data, HEAD) {
+            Ok(x) => x,
+            Err(x) => x.output,
+        },
+        _ => e.data[..e.data.len().min(HEAD)].to_vec(),
+    }
+}
+
+pub fn ext(name: &str) -> &str {
+    name.rsplit('/').next().and_then(|f| f.rsplit_once('.')).map_or("", |x| x.1)
+}
+
+/// goes through every file: want(name, size, start of it) picks, take(name, whole file) gets it
+pub fn each(apks: &[impl std::ops::Deref<Target = [u8]>], want: &mut dyn FnMut(&str, usize, &dyn Fn() -> Vec<u8>) -> bool, take: &mut dyn FnMut(&str, Vec<u8>) -> Result<(), String>) -> Result<(), String> {
+    let mut total = 0;
+    for b in apks {
+        walk(b, false, &mut total, &mut |e, total| {
+            let name = String::from_utf8_lossy(e.name);
+            if want(&name, e.size, &|| head(e, &mut 0)) {
+                take(&name, unpack(e, total)?.into_owned())?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+pub fn is_il2cpp(apks: &[impl std::ops::Deref<Target = [u8]>]) -> Result<bool, String> {
+    let mut hit = false;
+    each(apks, &mut |n, _, _| { hit |= n.ends_with("/libil2cpp.so") || n.ends_with(META); false }, &mut |_, _| Ok(()))?;
+    Ok(hit)
+}
+
 /// what any apk is made with and which files in it look encrypted. works for everything, not just unity
 pub fn look(apks: &[impl std::ops::Deref<Target = [u8]>]) -> Result<Vec<String>, String> {
-    const HEAD: usize = 4096;
     let (mut made, mut total) = (MADE_WITH.len(), 0);
     let mut locked = std::collections::BTreeMap::<String, (usize, String)>::new();
     for b in apks {
@@ -169,19 +217,22 @@ pub fn look(apks: &[impl std::ops::Deref<Target = [u8]>]) -> Result<Vec<String>,
             let name = String::from_utf8_lossy(e.name);
             let file = name.rsplit('/').next().unwrap_or("");
             made = made.min(MADE_WITH.iter().position(|(n, _)| *n == file).unwrap_or(made));
-            let ext = file.rsplit_once('.').map_or("", |x| x.1);
-            // the start is enough, and nobody should wait for a whole game to unpack
+            let ext = ext(&name);
+            if ext == "pck" && head(e, total).starts_with(b"GDPC") {
+                let n = Pack::read(&unpack(e, total)?).map_or(0, |p| p.locked());
+                if n > 0 {
+                    locked.entry("godot".into()).or_insert((0, file.escape_debug().to_string())).0 += n;
+                }
+                return Ok(());
+            }
+            if e.size > 0 && crate::godot::is_blob(&head(e, total), e.size) {
+                locked.entry("godot".into()).or_insert((0, name.escape_debug().to_string())).0 += 1;
+                return Ok(());
+            }
             if as_named(ext, b"").is_none() || e.size == 0 {
                 return Ok(());
             }
-            *total += HEAD;
-            let head = match e.method {
-                8 => match miniz_oxide::inflate::decompress_to_vec_with_limit(e.data, HEAD) {
-                    Ok(x) => x,
-                    Err(x) => x.output,
-                },
-                _ => e.data[..e.data.len().min(HEAD)].to_vec(),
-            };
+            let head = head(e, total);
             if !head.is_empty() && as_named(ext, &head) == Some(false) {
                 locked.entry(ext.into()).or_insert((0, name.escape_debug().to_string())).0 += 1;
             }
@@ -190,6 +241,7 @@ pub fn look(apks: &[impl std::ops::Deref<Target = [u8]>]) -> Result<Vec<String>,
     }
     let mut out = vec![format!("made with: {}", MADE_WITH.get(made).map_or("no idea", |m| m.1))];
     out.extend(locked.into_iter().map(|(ext, (n, first))| match n {
+        _ if ext == "godot" => format!("{n} file{} locked with godot's own encryption: {first}{}", if n == 1 { " is" } else { "s are" }, if n == 1 { "" } else { " ..." }),
         1 => format!("1 .{ext} file isn't really .{ext} inside, probably encrypted: {first}"),
         _ => format!("{n} .{ext} files aren't really .{ext} inside, probably encrypted: {first} ..."),
     }));
