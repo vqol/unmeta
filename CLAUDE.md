@@ -112,16 +112,77 @@ github actions:
 
 ## next up
 
-done: phase 1 (catch more loaders), 2 (more versions), 3 (apks), 4 (ci, fuzzing, release builds).
+done: phase 1 (catch more loaders), 2 (more versions), 3 (apks), 4 (ci, fuzzing, release builds). 6 and 9 are partly done.
+the numbers are just names. 7 and most of 6 need "loaders in another .so" first, 10 and 11 are way better after 8.
+the "how" parts are ideas, nothing's proven til a test passes.
 
-5. **first public beta.** test real protected games, turn each failure into a fake loader, then tag it
-6. **more encryption.** common ciphers are done. next: loaders that decrypt only when needed, loaders in another .so,
-   checks for emulators, then apps that aren't unity (encrypted scripts first, packed java code after)
-7. **wrapped metadata (the big one).** the file sits in an outer encrypted container that gets unpacked before il2cpp
-   sees it. let the game unpack it, same idea as always
-8. **link metadata to code.** find the registration structs, export script.json / il2cpp.h / dump.cs
-9. **gui.** drop an apk in, watch it unlock, save
-10. **deobfuscate code.** run the game's string decryptors, recover names (with a confidence), undo flattening
-11. **decomp.** feed ghidra/ida the cleaned-up output. don't write a decompiler
+### 5. first public beta
+- have: the release workflow, tried by hand. no tag yet
+- [ ] run it on real protected games (the owner's own copies, they never go in the repo). so far it's been one
+- [ ] every failure becomes a fake loader in `tests/loaders/` first, then a fix
+- [ ] real cocos games and normal apps too, those have only seen fake ones
+- [ ] readme: folders, `--look`, `--readable`, `-t`, the desktop app, and "anything else" can be unlocked now
+- done when: `v0.1.0` is tagged and the draft looks right. the owner presses publish
 
-small leftovers: v110, and real files for the versions the readme calls "made-up only"
+### 6. more encryption
+- have: 18 common ciphers for unity, xxtea for cocos, godot, aes / des / 3des / rc4 / xor for any app
+- [ ] **loaders in another .so.** `apk.rs` only takes `libil2cpp.so`, `elf.rs` loads one lib, `dlopen` + `dlsym` return 0. how:
+  load every arm64 lib from the apk at its own base, link imports between them, answer `dlsym` from their exports.
+  test: a loader split over two libs
+- [ ] **decrypts only when needed.** the file never sits in memory whole. how: after the loader ran, keep that emulator and
+  call the game's own getters til every byte came out. test: a loader that decrypts one section per call. a part nobody
+  could get = save nothing
+- [ ] **checks for emulators.** things like `/proc/self/maps`, `ptrace`, system properties, timers. how: made-up answers that look
+  like a normal phone, never the real machine's. raw syscalls need a change to rule 3, so ask the owner first
+- [ ] **java side.** no JNI in the emulator yet, so a lib that gets its key or file through java goes nowhere. how: a fake
+  `JNIEnv` that only knows strings, byte arrays and assets
+- [ ] **packed java code.** a `.dex` locked with a normal cipher opens already. ones a native lib unpacks need the two above.
+  the sha1 inside a dex proves it's right
+- [ ] keys that code puts together only get tried with xxtea, try them with the rest too. and add aes-ctr
+- [ ] more proofs in `proof.rs`. compiled lua, hermes and `.dll` have none, so those stay locked even with the right key
+  (aes-gcm brings its own)
+- [ ] other locked files in a unity game. only the metadata gets unlocked, a folder leaves the rest out and the last line doesn't say so
+- done when: each one has a fake that comes out byte-exact, and at least one real app
+
+### 7. wrapped metadata (the big one)
+the file sits in an outer encrypted container that gets unpacked before il2cpp sees it.
+- have: it notices (a text tag up front, or a loader asking for way too much memory), says so and saves nothing
+- [ ] fake one first: a container with a tag, a compressed + encrypted inside, and a second lib that unpacks it
+- [ ] let the game unpack it, same idea as always. the emulator already takes a clean file from any buffer, so what's
+  missing is getting the unpacker to run: it's usually in another .so (phase 6) and hooks the file funcs il2cpp uses
+- [ ] what comes out can still be encrypted. feed it back in as the file and go again, 2 or 3 times max
+- done when: the fake is byte-exact and one real wrapped game passes every check. til then the readme keeps it under "doesn't do yet"
+
+### 8. link metadata to code
+- have: nothing yet, but `elf.rs` already gives a relocated image and the metadata is proven clean by then
+- [ ] find `CodeRegistration` and `MetadataRegistration`: look for structs whose counts match the metadata (types, images) and whose
+  pointers all land inside the lib. more than one that fits = say so, don't pick
+- [ ] some games fill or decrypt them when they start, so look in memory after the constructors ran, not just in the file
+- [ ] method addresses, then `script.json`, `il2cpp.h`, `dump.cs`. same format as il2cppdumper so its ghidra / ida scripts work
+- [ ] v38+: how big a type index is depends on a count that's only in that struct. use it to settle layouts that tie now
+- test: a fake lib with both structs in it, spelled out by hand like `clean.py`
+- done when: every method in a test game we built ourselves has the address its symbols say
+
+### 9. gui
+- have: the phone app and the desktop app. drop an app in, see what's locked, watch it unlock, save
+- [ ] build both in ci, then put both in releases. the phone one needs a real signing key as a secret, only the owner can make that
+- [ ] try the phone app on a real phone with real games, so far it's a virtual one with fakes
+- [ ] a switch for `--readable`
+- done when: somebody who's never seen a terminal can unlock a game with a download from releases
+
+### 10. deobfuscate code
+- have: `--readable` for java code, and `Emu::strings` already runs every func for a moment to see which strings come out
+- [ ] strings: find the decryptor, call it with every argument the code uses, write the results next to the calls
+- [ ] names: from strings, unity's own api and what a type inherits. always with how sure it is, never in place of the original
+- [ ] undo flattening, one kind at a time. run the before and after in the emulator, same inputs have to give the same outputs
+- done when: a test lib we obfuscated ourselves reads like the original
+
+### 11. decomp
+- [ ] feed ghidra / ida what 8 and 10 found: names, types, strings, cleaned-up code. don't write a decompiler
+- [ ] same for java: the unlocked `.dex` files already open in jadx, so just hand over the names
+- done when: one command goes from an apk to a ghidra project with real names in it
+
+small leftovers:
+- v110 (a readable one gets "don't know that version yet", nothing gets saved)
+- real files for the versions the readme calls "made-up only"
+- gzip through android's zlib (`inflateInit2_` with 16+), the emulator says no to it
