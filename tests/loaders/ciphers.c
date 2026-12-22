@@ -61,9 +61,9 @@ NI void undo(u8 *o, const u8 *s, u32 n) {
 #elif defined(PAGES)        // nothing changed, just the 4 KB pages in another order
 NI void undo(u8 *o, const u8 *s, u32 n) { u32 p = n / 4096; for (u32 i = 0; i < p; i++) memcpy(o + i * 4096, s + (p - 1 - i) * 4096, 4096); memcpy(o + p * 4096, s + p * 4096, n % 4096); }
 #define hide undo
-#elif defined(IV)           // 16 random bytes in front that the key comes from
-NI void undo(u8 *o, const u8 *s, u32 n) { EACH o[i] = s[i + 16] ^ (u8)(s[i & 15] + i); }
-void hide(u8 *o, const u8 *s, u32 n) { for (u32 i = 0; i < 16; i++) o[i] = i * 37 + 11; EACH o[i + 16] = s[i] ^ (u8)(o[i & 15] + i); }
+#elif defined(IV)           // 16 random bytes in front that the key comes from. (* 5 because clang 21 miscompiles a plain [i & 15] here)
+NI void undo(u8 *o, const u8 *s, u32 n) { EACH o[i] = s[i + 16] ^ (u8)(s[i * 5 & 15] + i); }
+void hide(u8 *o, const u8 *s, u32 n) { for (u32 i = 0; i < 16; i++) o[i] = i * 37 + 11; EACH o[i + 16] = s[i] ^ (u8)(o[i * 5 & 15] + i); }
 #elif defined(PACKED)       // squashed, then xor'd: runs of the same byte become (byte, byte, count)
 NI u32 unpack(u8 *o, const u8 *s, u32 n) { u32 w = 0; for (u32 i = 0; w < n; ) { u8 c = o[w++] = s[i] ^ KEY2(i); i++; if (w > 1 && o[w - 2] == c && w < n + 1) { u8 k = s[i] ^ KEY2(i); i++; while (k--) o[w++] = c; } } return w; }
 NI void undo(u8 *o, const u8 *s, u32 n) { unpack(o, s, n); }
