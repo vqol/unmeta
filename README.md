@@ -46,7 +46,7 @@ again to update, the app tells you when there's something new.
 there's a **phone app** too. `android/build.sh` makes an app that lists what you've got installed. tap one, it unlocks it right there and you can look through the files. no root. tried on a virtual phone with fake games so far.
 
 > [!NOTE]
-> **the phone app is limited.** it unlocks and shows files, but phones are slower, so stubborn games can run out of time there. big or tricky game? use the desktop one.
+> **the phone app is limited.** it unlocks and shows files, but phones are slower, so stubborn games can run out of time there. real source code (`--source`) and pictures, models and sounds (`--assets`) are only in the desktop one. big or tricky game? use the desktop one.
 
 ## one promise
 
@@ -69,6 +69,9 @@ unmeta game.apk folder
 # same, plus its pictures, 3d models, sounds and texts
 unmeta game.apk folder --assets
 
+# same, plus code you can really read: .java files, and .cs for unity
+unmeta game.apk folder --source
+
 # just look: what it's made with, and which files in it are encrypted
 unmeta any.apk
 
@@ -81,6 +84,11 @@ unmeta libil2cpp.so global-metadata.dat out.dat
 
 `unmeta --update` says if there's a newer one. unlocking never goes online, and the apps only ask github for the newest version
 number when they open (you can turn that off in settings).
+
+`--source` uses two other programs, so install those first: [jadx](https://github.com/skylot/jadx) for java and [ghidra](https://ghidra-sre.org)
+for unity's c#. on a mac that's `brew install jadx ghidra`. ghidra somewhere else? set `GHIDRA_INSTALL_DIR` to its folder. it turns
+`*(int *)(param_1 + 0x10)` into `health`, drops the checks unity added, and puts the real class, method and field names in. comments and
+variable names aren't in an app anymore, nobody can get those back. a method with bits of machine code left in it says so on top.
 
 `-v` shows what it's doing. `-t 10` lets it search for 10 minutes, it's 3 if you don't say. `-m` is only for when it asks: v106 and v107 are the same besides the number, so if the
 header doesn't say which, you have to.
@@ -145,6 +153,8 @@ checksum fits or all of it reads right, everything else stays locked and it tell
 - **real godot exports** (3.6, 4.4, 4.8, desktop packs and android apks of an empty project) → byte-exact
 - **made-up normal apps**, 5 ciphers and a bunch of places to hide the key → byte-exact. no real one yet
 - **`--readable` on unity** (`script.json`, `dump.cs`) → every address right, on a made-up game. no real one yet
+- **`--source`** → java: a real app of ours, through jadx. c#: a made-up game where we know what the code was, 7 of its 8 methods come back as clean c#
+  that does the same, the 8th says it's not done. unity 2020.2 to 2022.3 (metadata v27 to v31), others get less. no real game yet
 - **`--assets` on unity** (2017.1 to 6000.7) → pictures, models, sounds and texts out of made-up files come out exact. no real game yet. pictures
   come out as png, models as obj without bones, sounds as `.fsb` ([vgmstream](https://github.com/vgmstream/vgmstream) plays those). "crunched" pictures
   and squeezed models don't work yet, it says how many it had to leave out
