@@ -142,6 +142,8 @@ fn as_named(ext: &str, b: &[u8]) -> Option<bool> {
         "dll" => any(&[b"MZ"]),
         // lots of apps have webp files called .png
         "png" | "jpg" | "webp" => any(&[b"\x89PNG", b"\xff\xd8", b"RIFF", b"GIF8"]),
+        // unity's asset packs and react native's code are both called .bundle
+        "bundle" if any(&[b"UnityFS\0", b"UnityWeb\0", b"UnityRaw\0"]) => true,
         // these can be compiled too: lua, luajit, react native's hermes
         "lua" | "js" | "json" | "bundle" => any(&[b"\x1bLua", b"\x1bLJ", b"\xc6\x1f\xbc\x03"]) || is_text(b),
         _ => return None,
