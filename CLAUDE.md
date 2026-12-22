@@ -1,13 +1,30 @@
 # unmeta
 
-rust cli. takes `libil2cpp.so` + an encrypted `global-metadata.dat`, gives back a clean one. it never cracks the
-encryption, it runs the game's own loader in an arm64 emulator (unicorn) and copies out the result.
+rust cli, plus a phone app and a desktop app around it. encrypted app in, readable files out.
+- unity: takes `libil2cpp.so` + an encrypted `global-metadata.dat`, gives back a clean one. it never cracks the
+  encryption, it runs the game's own loader in an arm64 emulator (unicorn) and copies out the result
+- everything else: finds the key somewhere in the app, only believes it when the opened file proves it
 
 ```
 cargo build --release      # needs cmake, first build ~1 min
-cargo test --release       # needs clang + lld + python3, a few seconds
+cargo test --release       # needs clang + lld + python3 + openssl, about a minute after building
 ./target/release/unmeta libil2cpp.so global-metadata.dat out.dat -v
+cargo run --release -p unmeta-desktop      # the window. plain `cargo build` / `cargo test` skip it
+android/build.sh out.apk                   # the phone app. what it needs is at the top of the file
 ```
+
+what comes out depends on the last name: `.dat` = just the metadata (unity), `.zip` = just the unlocked files (not
+unity), anything else = a new folder with all the code the app runs, unlocked.
+
+| flag | what it does |
+|---|---|
+| `-v` | say everything, it's what we ask for in bug reports |
+| `-m 107` | which metadata version, for when it can't tell |
+| `-t 10` | minutes the search can take, 3 if you don't say |
+| `--look` | only say what's in there. one apk and no output does the same |
+| `--skip-locked` | folder only: save the rest without trying to unlock anything |
+| `--readable` | folder only: a `.dex.txt` listing next to every `.dex` |
+| `--ui` | also print `@` lines for the two apps |
 
 ## how it flows
 
@@ -19,15 +36,21 @@ cargo test --release       # needs clang + lld + python3, a few seconds
 | `src/emu.rs` | scout every guess to see who asks for the metadata file, then run that one for real |
 | `src/schema.rs` | what every metadata version looks like: sections, order, columns, index sizes |
 | `src/layout.rs` | work out where each section is when the header lies, cross-check, write a clean header |
-| `android/` | the phone app: two java files around the same cli. no gradle, `build.sh` does it all |
-| `src/unlock.rs` | apps that aren't unity: try everything that could be a key on the smallest locked files, zip up what opens |
+| `src/unlock.rs` | apps that aren't unity: try everything that could be a key on the smallest locked files, save what opens |
+| `src/keys.rs` | everything that could be a key: java strings and byte arrays, strings in libs and resources, and their hashes |
+| `src/cipher.rs` | aes (ecb, cbc, gcm), des, 3des, rc4, xor. xxtea is in `unlock.rs` |
+| `src/proof.rs` | is this really a file or just noise from a wrong key? |
 | `src/godot.rs` | godot's encrypted files and packs |
-| `src/lib.rs` | glue: tries runs cheapest first, stitches decrypted pieces together, decides if it's good enough |
+| `src/code.rs` | the output folder: safe names, copies the code that wasn't locked |
+| `src/dex.rs` | `.dex` to a readable listing. a disassembler, not a decompiler |
+| `src/lib.rs` | the whole cli (`run`): args, tries runs cheapest first, stitches decrypted pieces together, decides if it's good enough. `main.rs` just calls it |
+| `desktop/` | the window (egui). starts itself again as the cli, so a bad game can't take it down |
+| `android/` | the phone app: plain java around the same cli. no gradle, `build.sh` does it all |
 
 good to know:
 - it's for every apk, not just unity. `apk::look` says what any app is made with and which files are encrypted.
-  unlocking works for unity, cocos (xxtea) and godot so far, other kinds get added one at a time
-- when the good guesses fail it tries every function (3 min limit for the whole search), and it takes a clean file from anywhere in the
+  unlocking works for unity, cocos (xxtea), godot, and any app that uses a normal cipher with the key somewhere in it
+- when the good guesses fail it tries every function (3 min limit for the whole search, `-t` changes it), and it takes a clean file from anywhere in the
   game's memory. so the cipher doesn't matter, as long as the game decrypts the whole file at once
 - `tests/loaders/ciphers.c` has one of each common cipher. new cipher = new `#elif` in there
 - `emu.rs` tries 4 runs per loader: file handed over early or through the fake file api, each without and then
@@ -41,6 +64,11 @@ good to know:
   goes (`Sizes`, `decided_by`). v106 and v107 are the same layout, only the header or `-m` can tell them apart. v104-107 field defaults can end with a marker row
 - keys come out of the app: its strings, strings its code makes (`Emu::strings`), then raw bytes. a file only counts as
   unlocked when a checksum fits or the whole thing reads right
+- an import the emulator doesn't know returns 0. a game that dies early often just needs one more faked in `emu.rs`
+- both apps read the `@` lines (`@stages`, `@at`, `@made`, `@locked`, `@got`, `@left`, `@files`, `@which`, `@plain`). change one =
+  change `Engine.java` and `desktop/src/engine.rs` too
+- folders and zips get written as `.part` and renamed at the end, so a half finished one never looks done
+- `real_files` passes without doing anything unless `UNMETA_SAMPLES` is set (the readme shows how)
 - `tests/fake/app.py` makes the apps that aren't unity. `tests/fake/godot` is my own empty project exported by real godot,
   the `want` ones are what godot exports without encryption
 - `tests/fake/apk.py` packs a fake loader + encrypted metadata into an apk. new zip trick = new kind in there
@@ -48,10 +76,12 @@ good to know:
 - other projects are fine to read for layouts, never copy their code (il2cppinspectorredux is agpl)
 
 github actions:
-- `test.yml` every push, release + debug (debug panics on number overflows, release hides them)
+- `test.yml` every push to main and every pr: clippy, then release with the real samples, then debug (debug panics on
+  number overflows, release hides them). a new push cancels the run before it, so "cancelled" isn't a failure
+- nothing in there builds the desktop or phone app yet. after changing `run` or the `@` lines: `cargo check -p unmeta-desktop`
 - `fuzz.yml` every night, runs `tests/fuzz.py` with new seeds. anything bad is in the run's `bad` file
-- `release.yml` on a `v*` tag, builds all 3 systems, tries each on a fake apk, makes a *draft* release. only the owner
-  publishes. mac minutes cost ~10x while the repo is private, so don't build mac anywhere else
+- `release.yml` on a `v*` tag, builds all 3 systems, tries each on a fake apk, makes a *draft* release (just the cli so far). only
+  the owner publishes. mac minutes cost ~10x while the repo is private, so don't build mac anywhere else
 
 ## rules
 
