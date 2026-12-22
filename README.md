@@ -2,7 +2,14 @@
 
 # unmeta
 
-encrypted il2cpp metadata in, clean metadata out. no per-game scripts.
+encrypted app in, readable files out. no per-game scripts.
+
+| made with | what it unlocks |
+|---|---|
+| **unity** (il2cpp) | `global-metadata.dat`, whatever the encryption |
+| **cocos** | encrypted scripts and assets (`.jsc`, `.luac`, ...) |
+| **godot** 3 and 4 | encrypted scripts, `.pck` files, and phone builds with scrambled file names |
+| anything else | tells you what it's made with and what's locked, can't unlock it yet |
 
 most unity games on android/quest encrypt `global-metadata.dat` so Il2CppDumper chokes on it. every tool
 wants you to hand-write a decryptor per game. unmeta doesn't crack anything, it just lets the game decrypt
@@ -15,7 +22,10 @@ build it yourself. macs block apps that aren't signed, so there run `xattr -d co
 cargo build --release          # needs cmake, first build ~1 min
 ./target/release/unmeta game.apk out.dat [-v] [-m version]
 
-# any apk, unity or not: what it's made with, and which files in it look encrypted
+# not unity? you get a zip with every file it could unlock
+./target/release/unmeta game.apk out.zip
+
+# just look: what it's made with, and which files in it are encrypted
 ./target/release/unmeta any.apk
 
 # a split game, any order
@@ -28,7 +38,7 @@ cargo build --release          # needs cmake, first build ~1 min
 `-v` shows what it's doing. `-m` is only for when it asks: v106 and v107 are the same besides the number, so if the
 header doesn't say which, you have to.
 
-## how
+## how it does unity
 
 1. **find.rs** ranks funcs that decrypt in a loop (xor or hardware aes), plus whoever calls them
 2. **emu.rs** runs them in an arm64 emulator (unicorn) til one asks for a metadata file, hands it the real
@@ -39,6 +49,12 @@ header doesn't say which, you have to.
 4. every section gets cross-checked against the others. if anything fails, two layouts fit equally
    well, or there are too many to check, it saves nothing instead of handing you a file that looks fine but lies
 
+## how it does the rest
+
+an app that can read its own files has the key in it somewhere. so unmeta tries every string in there, every string its
+code puts together (in the same emulator), then every run of bytes that could be one. a file only counts when its
+checksum fits or all of it reads right, everything else stays locked and it tells you how many.
+
 ## tested on
 
 - **one real protected game** (unity 2022.3, metadata v31) → byte-exact
@@ -47,6 +63,9 @@ header doesn't say which, you have to.
   relocs, names hidden by constructors, hardware aes, rc4, decrypting into new buffers, and more
 - **18 common ciphers** → byte-exact. aes, zlib + xor, on another thread, add/sub, bit flips, lookup tables, xtea, xxtea, chacha20, chained bytes, reversed,
   shuffled pages, packed + xor, two on top of each other. when the smart guesses fail it tries every function
+
+- **real godot exports** (3.6, 4.4, 4.8, desktop packs and android apks of an empty project) → byte-exact
+- **made-up cocos apps**, js and lua, 7 ways to hide the key → byte-exact. not tried on a real one yet
 
 ## apks
 
