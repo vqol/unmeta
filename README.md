@@ -10,7 +10,10 @@ its own metadata in an emulator and copies the result out.
 
 ```
 cargo build --release          # needs cmake, first build ~1 min
-./target/release/unmeta libil2cpp.so global-metadata.dat out.dat [-v] [-m version]
+./target/release/unmeta game.apk out.dat [-v] [-m version]
+
+# or if you already have the two files
+./target/release/unmeta libil2cpp.so global-metadata.dat out.dat
 ```
 
 `-v` shows what it's doing. `-m` is only for when it asks: v106 and v107 are the same besides the number, so if the
@@ -33,6 +36,12 @@ header doesn't say which, you have to.
 - a **made-up protection** built to share nothing with that game, across 3 compiler settings → byte-exact
 - **16 more made-up loaders** → byte-exact. files read with open/read/mmap/stdio/AAsset, packed
   relocs, names hidden by constructors, hardware aes, rc4, decrypting into new buffers, and more
+
+## apks
+
+normal apks, split ones (`.xapk`, `.apks`), and apks with zip headers broken on purpose so tools can't open them, like
+saying every file has a password. all tested with fake apks that `cargo test` builds, not store ones yet. with loose
+split apks, zip `base.apk` and `split_config.arm64_v8a.apk` together and give it that.
 
 ## versions
 
