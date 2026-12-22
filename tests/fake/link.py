@@ -1,6 +1,7 @@
 """makes a fake libil2cpp.so that belongs to clean.py's metadata: a func for every method, and the tables il2cpp has to find them.
 usage: link.py outdir version [bad|late]. writes game.so and want.json, where the addresses come from the linker and not from us.
-bad = one table has a func too few, late = the tables only get filled in when the lib starts"""
+bad = one table has a func too few, late = the tables only get filled in when the lib starts,
+circle = a generic type that's full of itself, spelling that out would never end"""
 import json, os, re, subprocess, sys
 out, ver = sys.argv[1:3]; how = sys.argv[3] if len(sys.argv) > 3 else ''; V = float(ver)
 NT, NM, NA, NF = 60, 240, 3, 300
@@ -24,7 +25,9 @@ c.append('struct type { u64 data; u32 bits; }; struct inst { u64 n; const struct
 for i in range(NT): c.append(f'struct type t{i} = {{{i}, {0x11 if i % 5 == 4 else 0x12}u << 16{" | 1u << 31" if new and i % 5 == 4 else ""}}};')
 prim = {60: 1, 61: 8, 62: 0xe, 68: 0x1c, 71: 2}
 for i, k in prim.items(): c.append(f'struct type t{i} = {{0, {k}u << 16}};')
-c.append('const struct type *const args[] = {&t61, &t62}; const struct inst pair = {2, args}; const struct array grid = {&t61, 2};')
+if how == 'circle': c.append('extern struct type t64; const struct type *const args[] = {' + ','.join(['&t64'] * 64) + '}; const struct inst pair = {64, args};')
+else: c.append('const struct type *const args[] = {&t61, &t62}; const struct inst pair = {2, args};')
+c.append('const struct array grid = {&t61, 2};')
 c.append(f'const struct generic gen = {{{"(u64)&t0" if V >= 27 else "0"}, &pair, 0}};')
 c.append('struct type t63 = {(u64)&t3, 0x1du << 16}, t64 = {(u64)&gen, 0x15u << 16}, t65 = {0, 0x13u << 16}, t66 = {(u64)&t61, 0xfu << 16}, t67 = {0, 8u << 16 | %uu}, t69 = {(u64)&grid, 0x14u << 16}, t70 = {2, 0x1eu << 16};' % ref)
 c.append('const struct type *const all[] = {' + ','.join(f'&t{i}' for i in range(72)) + '};')
