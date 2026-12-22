@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.vqol.unmeta">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="36"/>
+    <!-- no internet permission, on purpose. this is only so we can list the apps you have -->
+    <queries>
+        <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
+    </queries>
+    <!-- the engine is a normal program named like a library, that's the only place android lets an app run one from -->
+    <application android:label="unmeta" android:icon="@mipmap/icon" android:theme="@style/App" android:extractNativeLibs="true"
+        android:allowBackup="false" android:largeHeap="true">
+        <!-- a restart would kill the engine, and android restarts apps for silly things like getting signal -->
+        <activity android:name=".Main" android:exported="true" android:configChanges="mcc|mnc|locale|layoutDirection|touchscreen|keyboard|keyboardHidden|navigation|uiMode|fontScale|density|orientation|screenSize|smallestScreenSize|screenLayout|colorMode">
+            <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+        </activity>
+    </application>
+</manifest>
