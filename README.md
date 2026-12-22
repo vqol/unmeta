@@ -6,26 +6,35 @@
 
 ## get it
 
+mac and linux, in a terminal:
+
 ```
 curl -fsSL https://raw.githubusercontent.com/vqol/unmeta/main/install.sh | bash
+```
+
+windows, in powershell:
+
+```
+irm https://raw.githubusercontent.com/vqol/unmeta/main/install.ps1 | iex
 ```
 
 <p align="center"><img src="assets/install.gif" width="820" alt="the installer running in a terminal"></p>
 
 <p align="center"><sub>a real install, sped up. yes, you can poke the logo while you wait.</sub></p>
 
-mac and linux. it asks before it gets anything that's missing, then you have the app and an `unmeta` command. run the same line
-again to update, the app tells you when there's something new.
+it gets everything it needs by itself, then you have the app and an `unmeta` command. that's a few GB, most of it java, jadx and
+ghidra for `--source`. don't want those? put `-s -- --small` behind `bash`. your system asks for your password or a yes when a compiler
+is missing, nothing else needs that. run the same line again to update, the app tells you when there's something new.
 
 <details>
 <summary><b>other ways to get it</b></summary>
 <br>
 
 - grab a build from [releases](https://github.com/vqol/unmeta/releases), for linux, windows, mac (apple silicon) or android. macs block apps apple doesn't know, so there run `xattr -dr com.apple.quarantine` and the folder's name once
-- already have the code? `./install.sh` does the same with that
+- already have the code? `./install.sh` does the same with that. on windows: `powershell -ExecutionPolicy Bypass -File install.ps1`, with `-Small` to skip the big ones
 - only the command: `cargo build --release`, needs cmake and pkg-config. it ends up in `target/release/unmeta`
 - only the window: `cargo run --release -p unmeta-desktop`
-- the code lives in `~/.unmeta` when you use the one line above
+- the code lives in `~/.unmeta` when you use the one line above, and what it got for itself in `~/.unmeta-tools`. on windows it's all in `%LOCALAPPDATA%\unmeta`
 
 </details>
 
@@ -85,8 +94,8 @@ unmeta libil2cpp.so global-metadata.dat out.dat
 `unmeta --update` says if there's a newer one. unlocking never goes online, and the apps only ask github for the newest version
 number when they open (you can turn that off in settings).
 
-`--source` uses two other programs, so install those first: [jadx](https://github.com/skylot/jadx) for java and [ghidra](https://ghidra-sre.org)
-for unity's c#. on a mac that's `brew install jadx ghidra`. ghidra somewhere else? set `GHIDRA_INSTALL_DIR` to its folder. it turns
+`--source` uses two other programs, [jadx](https://github.com/skylot/jadx) for java and [ghidra](https://ghidra-sre.org) for unity's c#.
+the installer gets both. got your own? put `jadx` in PATH and set `GHIDRA_INSTALL_DIR` to ghidra's folder. it turns
 `*(int *)(param_1 + 0x10)` into `health`, drops the checks unity added, and puts the real class, method and field names in. comments and
 variable names aren't in an app anymore, nobody can get those back. a method with bits of machine code left in it says so on top.
 
