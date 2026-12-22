@@ -416,9 +416,8 @@ impl Viewer {
                 let row = &self.rows[i];
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), high), Sense::click());
                 let on = row.what.as_ref().is_ok_and(|f| self.tabs.get(self.on).is_some_and(|t| t.name == self.all[*f].0));
-                if on || resp.hovered() || resp.has_focus() {
-                    ui.painter().rect_filled(r, CornerRadius::same(12), if on { mix(l.card, l.accent, 0.3) } else { l.high });
-                }
+                // goes under everything else, but how wide it is depends on the name
+                let back = ui.painter().add(egui::Shape::Noop);
                 let x = r.left() + 8.0 + row.deep as f32 * 14.0;
                 let mid = r.center().y;
                 // a line down from the arrow of every folder it's in
@@ -448,6 +447,12 @@ impl Viewer {
                 let mut job = egui::text::LayoutJob::simple_singleline(row.name.clone(), l.font(14.0), l.ink);
                 job.wrap = egui::text::TextWrapping::truncate_at_width((right - x - 16.0).max(10.0));
                 let g = ui.fonts(|f| f.layout_job(job));
+                if on || resp.hovered() || resp.has_focus() {
+                    // just around the name, a folder's arrow counts too
+                    let from = if row.what.is_ok() { x + 8.0 } else { x - 5.0 };
+                    let name = Rect::from_x_y_ranges(from..=x + 24.0 + g.size().x, r.y_range());
+                    ui.painter().set(back, egui::Shape::rect_filled(name, CornerRadius::same(12), if on { mix(l.card, l.accent, 0.3) } else { l.high }));
+                }
                 ui.painter().galley(pos2(x + 16.0, mid - g.size().y / 2.0), g, l.ink);
                 resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, &row.name));
                 if resp.on_hover_text(hint).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
