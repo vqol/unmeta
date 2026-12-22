@@ -1,0 +1,411 @@
+//! apps that aren't unity: find what's locked, find the key the app has for it, hand back everything that opens.
+//!
+//! every app that can read its own files has the key somewhere. so try everything in there that could be one, and only
+//! believe it when the whole file makes sense
+use crate::apk::{as_named, each, ext};
+use crate::godot::{self, Blob, Pack};
+use crate::{elf::Elf, emu::Emu};
+use std::collections::{BTreeMap, HashMap};
+use std::io::Write;
+use std::ops::Deref;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// seconds, for finding keys
+const MAX_TIME: u64 = 180;
+/// smallest locked files of each kind we try keys on. more than one cause the smallest can be the odd one out
+const SAMPLES: usize = 3;
+
+/// something that opens files
+#[derive(Clone, PartialEq, Debug)]
+pub enum Key {
+    /// what cocos uses. the tag is plain text in front, usually to tell encrypted files from normal ones
+    Xxtea { key: [u8; 16], tag: Vec<u8> },
+    Godot([u8; 32]),
+}
+
+impl Key {
+    fn name(&self) -> String {
+        let nice = |b: &[u8]| String::from_utf8_lossy(b).trim_end_matches('\0').escape_debug().to_string();
+        match self {
+            Key::Xxtea { key, tag } if tag.is_empty() => format!("xxtea, key \"{}\"", nice(key)),
+            Key::Godot(key) => format!("godot, key {}", key.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+            Key::Xxtea { key, tag } => format!("xxtea, key \"{}\", files start with \"{}\"", nice(key), nice(tag)),
+        }
+    }
+
+    /// (new name, contents), only if there's no doubt it's right
+    fn open(&self, name: &str, b: &[u8]) -> Option<(String, Vec<u8>)> {
+        match self {
+            // a wrong key turns the whole file into noise, and its own length is hidden at the end. so if that's right
+            // and it starts like it should, it's right
+            Key::Xxtea { key, tag } => finish(name, xxtea(b.strip_prefix(&tag[..])?, key)?),
+            // comes with an md5 of what's inside
+            Key::Godot(key) => {
+                let b = Blob::read(b, b.len())?.0.open(key)?;
+                Some((name.strip_suffix(".gde").map_or(name.into(), |n| format!("{n}.gdc")), b))
+            }
+        }
+    }
+}
+
+/// unzip it if it's squashed, then see if it's what the name says
+fn finish(name: &str, mut b: Vec<u8>) -> Option<(String, Vec<u8>)> {
+    if b.starts_with(&[0x1f, 0x8b, 8]) && ext(name) != "gz" {
+        b = gunzip(&b)?;
+    }
+    let e = ext(name);
+    let kind = if e == "jsc" { "js" } else { e };
+    // text has no start to recognize it by, so all of it has to be text
+    let ok = as_named(kind, &b)? && !b.is_empty();
+    ok.then(|| (if e == "jsc" { name[..name.len() - 1].into() } else { name.into() }, b))
+}
+
+fn gunzip(b: &[u8]) -> Option<Vec<u8>> {
+    let flags = *b.get(3)?;
+    let mut at = 10;
+    if flags & 4 != 0 {
+        at += 2 + u16::from_le_bytes([*b.get(at)?, *b.get(at + 1)?]) as usize;
+    }
+    for _ in 0..(flags >> 3 & 1) + (flags >> 4 & 1) {
+        at += b.get(at..)?.iter().position(|x| *x == 0)? + 1;
+    }
+    at += (flags & 2) as usize;
+    let end = b.len().checked_sub(8)?;
+    let size = u32::from_le_bytes(b[end + 4..].try_into().unwrap()) as usize;
+    // deflate can't do better than ~1032x, so a bigger size is a lie
+    let out = miniz_oxide::inflate::decompress_to_vec_with_limit(b.get(at..end)?, size.min(b.len() * 1040)).ok()?;
+    (out.len() == size && crate::apk::crc32(&out) == u32::from_le_bytes(b[end..end + 4].try_into().unwrap())).then_some(out)
+}
+
+fn xxtea(b: &[u8], key: &[u8; 16]) -> Option<Vec<u8>> {
+    if b.len() < 8 || b.len() % 4 != 0 {
+        return None;
+    }
+    let word = |c: &[u8]| u32::from_le_bytes(c.try_into().unwrap());
+    let mut v: Vec<u32> = b.chunks_exact(4).map(word).collect();
+    let k: Vec<u32> = key.chunks_exact(4).map(word).collect();
+    let n = v.len();
+    let mut sum = (6 + 52 / n as u32).wrapping_mul(0x9e37_79b9);
+    let mut y = v[0];
+    while sum != 0 {
+        let e = (sum >> 2 & 3) as usize;
+        for p in (0..n).rev() {
+            let z = v[if p == 0 { n - 1 } else { p - 1 }];
+            v[p] = v[p].wrapping_sub(((z >> 5 ^ y << 2).wrapping_add(y >> 3 ^ z << 4)) ^ ((sum ^ y).wrapping_add(k[(p & 3) ^ e] ^ z)));
+            y = v[p];
+        }
+        sum = sum.wrapping_sub(0x9e37_79b9);
+    }
+    // last word is how long it really is
+    let (len, room) = (v[n - 1] as usize, (n - 1) * 4);
+    (len <= room && len + 3 >= room).then(|| v.iter().flat_map(|x| x.to_le_bytes()).take(len).collect())
+}
+
+/// cut at the end of the text, zeros behind it. that's how short keys get filled up
+pub fn text_key(b: &[u8; 16]) -> [u8; 16] {
+    let n = b.iter().position(|c| !(32..127).contains(c)).unwrap_or(16);
+    std::array::from_fn(|i| if i < n { b[i] } else { 0 })
+}
+
+/// tries every key on every cpu core til one opens a sample
+fn hunt<T: Sync>(keys: &[T], stop: Instant, test: &(dyn Fn(&T) -> Option<Key> + Sync)) -> Option<Key> {
+    let (next, done, hit) = (AtomicUsize::new(0), AtomicBool::new(false), Mutex::new(None));
+    std::thread::scope(|s| {
+        for _ in 0..std::thread::available_parallelism().map_or(2, |n| n.get()) {
+            s.spawn(|| loop {
+                let at = next.fetch_add(256, Relaxed);
+                if at >= keys.len() || done.load(Relaxed) || Instant::now() > stop {
+                    return;
+                }
+                if let Some(k) = keys[at..keys.len().min(at + 256)].iter().find_map(test) {
+                    done.store(true, Relaxed);
+                    *hit.lock().unwrap() = Some(k);
+                }
+            });
+        }
+    });
+    hit.into_inner().unwrap()
+}
+
+/// a lib without its code. no sections (some protectors wipe them) = all of it
+fn data_of(so: &[u8]) -> Vec<&[u8]> {
+    let wide = so.get(4) == Some(&2);
+    let int = |at: usize, n: usize| so.get(at..at.saturating_add(n)).map_or(0, |b| b.iter().rev().fold(0usize, |v, x| v << 8 | *x as usize));
+    let (at, size, n) = if wide { (int(40, 8), int(58, 2), int(60, 2)) } else { (int(32, 4), int(46, 2), int(48, 2)) };
+    let mut out = vec![];
+    for h in (0..n).filter_map(|i| at.checked_add(i * size)) {
+        let (kind, flags) = (int(h.saturating_add(4), 4), int(h.saturating_add(8), 4));
+        let (off, len) = if wide { (int(h.saturating_add(24), 8), int(h.saturating_add(32), 8)) } else { (int(h.saturating_add(16), 4), int(h.saturating_add(20), 4)) };
+        // 8 = takes no space in the file, 4 = it's code, 2 = it gets loaded
+        if kind != 8 && flags & 4 == 0 && flags & 2 != 0 {
+            out.extend(so.get(off..off.saturating_add(len)));
+        }
+    }
+    if out.is_empty() { vec![so] } else { out }
+}
+
+/// everything in the app that can hold a key
+struct Code {
+    name: String,
+    bytes: Vec<u8>,
+}
+
+/// keys as text: whole strings first, then the ends of strings too (linkers let "xkey" and "key" share)
+fn text_keys(code: &[Code], whole: bool) -> Vec<[u8; 16]> {
+    let printable = |c: &u8| (32..127).contains(c);
+    let mut out = vec![];
+    for part in code.iter().flat_map(|c| data_of(&c.bytes)) {
+        for i in 0..part.len() {
+            if !printable(&part[i]) || whole == (i > 0 && printable(&part[i - 1])) {
+                continue;
+            }
+            let mut k = [0u8; 16];
+            let n = part[i..].len().min(16);
+            k[..n].copy_from_slice(&part[i..i + n]);
+            let k = text_key(&k);
+            if k[3] != 0 {
+                out.push(k);
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// keys that are just bytes. a real one hardly ever repeats itself
+fn byte_keys<const N: usize>(code: &[Code]) -> Vec<&[u8; N]> {
+    code.iter().filter(|c| c.name.ends_with(".so")).flat_map(|c| data_of(&c.bytes)).flat_map(|p| p.windows(N)).filter(|w| {
+        let mut seen = [0u64; 4];
+        w.iter().for_each(|b| seen[*b as usize >> 6] |= 1 << (b & 63));
+        seen.iter().map(|s| s.count_ones()).sum::<u32>() as usize >= N * 3 / 4
+    }).map(|w| w.try_into().unwrap()).collect()
+}
+
+/// what kind of locked file it is. files of one kind usually share a key
+fn locked_kind(name: &str, size: usize, head: &dyn Fn() -> Vec<u8>) -> Option<String> {
+    let b = (size > 0).then(head)?;
+    match godot::is_blob(&b, size) {
+        true => Some(GODOT.into()),
+        false => (as_named(ext(name), &b) == Some(false)).then(|| ext(name).into()),
+    }
+}
+
+const GODOT: &str = "godot";
+
+type Samples = BTreeMap<String, Vec<(String, Vec<u8>)>>;
+
+/// (unlocked, still locked). writes nothing if it can't open anything
+pub fn run(apks: &[impl Deref<Target = [u8]>], out: &Path, verbose: bool) -> Result<(usize, usize), String> {
+    let mut samples = Samples::new();
+    let mut packs: Vec<Vec<u8>> = vec![];
+    let mut sizes = BTreeMap::<String, Vec<usize>>::new();
+    let mut locked = 0;
+    each(apks, &mut |n, size, head| {
+        if let Some(kind) = locked_kind(n, size, head) {
+            locked += 1;
+            let v = sizes.entry(kind).or_default();
+            v.push(size);
+            v.sort_unstable();
+            v.truncate(SAMPLES);
+        }
+        size > 100 && head().starts_with(b"GDPC")
+    }, &mut |_, b| {
+        packs.push(b);
+        Ok(())
+    })?;
+    let packs: Vec<Pack> = packs.iter().filter_map(|b| Pack::read(b)).collect();
+    for p in &packs {
+        let mut blobs: Vec<Blob> = p.locked_list().into_iter().collect();
+        locked += p.locked();
+        if !p.sparse {
+            let list = p.entries(None).unwrap_or_default();
+            blobs.extend(list.iter().filter(|e| e.locked).filter_map(|e| p.blob(e)));
+        }
+        if let Some(b) = blobs.iter().min_by_key(|b| b.size()) {
+            samples.entry(GODOT.into()).or_default().push(("the pack".into(), b.raw()));
+        }
+    }
+    if locked == 0 {
+        return Err("nothing in this app looks locked, so there's nothing to unlock".into());
+    }
+    let mut code = vec![];
+    each(apks, &mut |n, size, head| {
+        let e = ext(n);
+        (e == "so" || e == "dex" && !n.contains('/')) || sizes.values().any(|v| v.contains(&size)) && locked_kind(n, size, head).is_some()
+    }, &mut |n, b| {
+        if let Some(kind) = locked_kind(n, b.len(), &|| b[..b.len().min(4096)].to_vec()) {
+            let v = samples.entry(kind).or_default();
+            if v.len() < SAMPLES {
+                v.push((n.into(), b));
+            }
+        } else if matches!(ext(n), "so" | "dex") {
+            code.push(Code { name: n.into(), bytes: b });
+        }
+        Ok(())
+    })?;
+    let keys = find_keys(&samples, &code, verbose);
+    if keys.is_empty() {
+        return Err(format!("{} locked, and none of the keys i could find in the app open {}", if locked == 1 { "1 file is".into() } else { format!("{locked} files are") }, if locked == 1 { "it" } else { "them" }));
+    }
+    let part = out.with_extension("part");
+    let r = write_all(apks, &packs, &keys, &part);
+    match r {
+        Ok(n) if n > 0 => {
+            std::fs::rename(&part, out).map_err(|e| format!("{}: {e}", out.display()))?;
+            Ok((n, locked - n))
+        }
+        r => {
+            let _ = std::fs::remove_file(&part);
+            r.and(Err("found a key, but it doesn't open the files after all".into()))
+        }
+    }
+}
+
+fn find_keys(samples: &Samples, code: &[Code], verbose: bool) -> Vec<Key> {
+    let stop = Instant::now() + Duration::from_secs(MAX_TIME);
+    let mut found: Vec<Key> = vec![];
+    if let Some(v) = samples.get(GODOT) {
+        let keys = byte_keys(code);
+        println!("trying {} possible godot keys", keys.len());
+        found.extend(v.iter().find_map(|(name, b)| hunt(&keys, stop, &|k| Some(Key::Godot(**k)).filter(|k| k.open(name, b).is_some()))));
+        found.iter().for_each(|k| println!("found it: {}", k.name()));
+    }
+    // (what we're trying, how to get them). cheap ones first, and only made when needed
+    type Make<'a> = Box<dyn Fn() -> Vec<[u8; 16]> + 'a>;
+    let ways: [(&str, Make); 4] = [
+        ("strings in the app", Box::new(|| text_keys(code, true))),
+        ("parts of strings", Box::new(|| text_keys(code, false))),
+        ("strings its code makes", Box::new(|| made_keys(code, stop))),
+        ("bytes in its libraries", Box::new(|| byte_keys(code).into_iter().copied().collect())),
+    ];
+    // one kind of file usually has the same key as the rest
+    let open = |found: &[Key], v: &[(String, Vec<u8>)]| v.iter().any(|(n, b)| found.iter().any(|k| k.open(n, b).is_some()));
+    for (what, make) in &ways {
+        let left: Vec<_> = samples.iter().filter(|(kind, v)| *kind != GODOT && !open(&found, v)).map(|x| x.1).collect();
+        if left.is_empty() || Instant::now() > stop {
+            break;
+        }
+        let keys = make();
+        println!("trying {} {what}", keys.len());
+        for v in left {
+            for (name, b) in v {
+                if open(&found, v) {
+                    break;
+                }
+                let tags = tags(b);
+                let test = |k: &[u8; 16]| tags.iter().find_map(|t| Some(Key::Xxtea { key: *k, tag: t.clone() }).filter(|k| k.open(name, b).is_some()));
+                if let Some(k) = hunt(&keys, stop, &test) {
+                    println!("found it: {}", k.name());
+                    if verbose {
+                        println!("  opens {name}");
+                    }
+                    found.push(k);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// what could be a tag in front of xxtea data: nothing, or some text that leaves whole words behind it
+fn tags(b: &[u8]) -> Vec<Vec<u8>> {
+    let text = b.iter().take(32).take_while(|c| (33..127).contains(*c)).count();
+    (0..=text).filter(|n| b.len() > n + 8 && (b.len() - n) % 4 == 0).map(|n| b[..n].to_vec()).collect()
+}
+
+fn made_keys(code: &[Code], stop: Instant) -> Vec<[u8; 16]> {
+    let mut out = vec![];
+    for c in code {
+        // only arm64 ones run in here
+        let Ok(e) = Elf::load(&c.bytes) else { continue };
+        if let Ok(k) = Emu::new(&e, &[]).and_then(|mut m| m.strings(stop)) {
+            out.extend(k);
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn write_all(apks: &[impl Deref<Target = [u8]>], packs: &[Pack], keys: &[Key], to: &Path) -> Result<usize, String> {
+    let io = |e: std::io::Error| format!("{}: {e}", to.display());
+    let mut z = Zip::new(std::io::BufWriter::new(std::fs::File::create(to).map_err(io)?));
+    let mut real = HashMap::new();
+    let godot = keys.iter().find_map(|k| if let Key::Godot(k) = k { Some(k) } else { None });
+    for p in packs {
+        if let (true, Some(k)) = (p.sparse, godot) {
+            real.extend(godot::real_names(p, k));
+        }
+        for e in p.entries(godot).unwrap_or_default().iter().filter(|_| !p.sparse) {
+            // when the list is locked nobody could get at the others either
+            let b = match (e.locked, godot) {
+                (true, Some(k)) => p.blob(e).and_then(|b| b.open(k)),
+                (false, _) if p.list_locked => p.plain(e).map(|b| b.to_vec()),
+                _ => None,
+            };
+            if let Some(b) = b {
+                z.add(&e.name, &b).map_err(io)?;
+            }
+        }
+    }
+    each(apks, &mut |n, size, head| locked_kind(n, size, head).is_some(), &mut |n, b| match keys.iter().find_map(|k| k.open(n, &b)) {
+        Some((n, b)) => z.add(n.rsplit('/').next().and_then(|f| real.get(f)).or(n.strip_prefix("assets/").and_then(|f| real.get(f))).unwrap_or(&n), &b).map_err(io),
+        None => Ok(()),
+    })?;
+    let n = z.list.len();
+    z.finish().map_err(io)?;
+    Ok(n)
+}
+
+/// just enough zip to put files in
+struct Zip<W: Write> {
+    w: W,
+    at: u32,
+    list: Vec<Vec<u8>>,
+}
+
+impl<W: Write> Zip<W> {
+    fn new(w: W) -> Self {
+        Zip { w, at: 0, list: vec![] }
+    }
+
+    fn put(&mut self, b: &[u8]) -> std::io::Result<()> {
+        self.at = u32::try_from(b.len()).ok().and_then(|n| self.at.checked_add(n)).ok_or(std::io::Error::other("over 4 GB of unlocked files, that doesn't fit in a zip"))?;
+        self.w.write_all(b)
+    }
+
+    fn add(&mut self, name: &str, b: &[u8]) -> std::io::Result<()> {
+        // whoever unpacks it shouldn't get files outside the folder
+        let name = name.split(['/', '\\']).filter(|p| !p.is_empty() && *p != "." && *p != "..").collect::<Vec<_>>().join("/").replace(':', "_");
+        let packed = miniz_oxide::deflate::compress_to_vec(b, 6);
+        let mut h = vec![20, 0, 0, 8, 8, 0, 0, 0, 0x21, 0]; // names are utf8, deflate, 1980
+        h.extend(crate::apk::crc32(b).to_le_bytes());
+        h.extend((packed.len() as u32).to_le_bytes());
+        h.extend((b.len() as u32).to_le_bytes());
+        h.extend((name.len() as u16).to_le_bytes());
+        h.extend([0, 0]);
+        let mut row = [b"PK\x01\x02\x14\0", &h[..], &[0; 10]].concat();
+        row.extend(self.at.to_le_bytes());
+        row.extend(name.as_bytes());
+        self.list.push(row);
+        self.put(&[b"PK\x03\x04", &h[..], name.as_bytes()].concat())?;
+        self.put(&packed)
+    }
+
+    fn finish(mut self) -> std::io::Result<()> {
+        let (start, n) = (self.at, u16::try_from(self.list.len()).map_err(|_| std::io::Error::other("over 65535 unlocked files, that doesn't fit in a zip"))?);
+        let rows = self.list.concat();
+        self.put(&rows)?;
+        let mut end = b"PK\x05\x06\0\0\0\0".to_vec();
+        end.extend([n.to_le_bytes(), n.to_le_bytes()].concat());
+        end.extend((rows.len() as u32).to_le_bytes());
+        end.extend(start.to_le_bytes());
+        end.extend([0, 0]);
+        self.put(&end)?;
+        self.w.flush()
+    }
+}

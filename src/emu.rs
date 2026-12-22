@@ -26,6 +26,8 @@ const SAVED: [R; 13] = [R::X19, R::X20, R::X21, R::X22, R::X23, R::X24, R::X25, 
 
 /// blocks a func gets to ask for the file before we move on
 const LOADER_BLOCKS: u64 = 200_000;
+/// and when we only want to know what it passes on
+const KEY_BLOCKS: u64 = 3000;
 /// same but shared by all constructors, big games have hundreds
 const INIT_BLOCKS: u64 = 20_000_000;
 
@@ -76,6 +78,8 @@ struct State {
     scouting: bool,
     /// answer the first func that gets passed the name, not just the file api
     shortcut: bool,
+    /// for collecting what the app's funcs hand each other, looking for keys
+    passed: Option<HashSet<[u8; 16]>>,
     blocks: u64,
     max_alloc: u64,
     note: String,
@@ -622,6 +626,7 @@ fn machine<'a>(e: &Elf, meta: &[u8]) -> Result<Unicorn<'a, State>, String> {
         back: vec![],
         scouting: false,
         shortcut: true,
+        passed: None,
         blocks: 0,
         max_alloc: 0,
         note: String::new(),
@@ -733,6 +738,20 @@ impl<'a> Emu<'a> {
         Ok(self.scout.get_data().asked.is_some())
     }
 
+    /// runs every func for a moment and notes the strings they pass on. keys often only exist in code, never as a
+    /// string in the file
+    pub fn strings(&mut self, stop: Instant) -> Result<HashSet<[u8; 16]>, String> {
+        self.scout.get_data_mut().passed = Some(HashSet::new());
+        for &(f, _) in &self.e.funcs {
+            if Instant::now() > stop {
+                break;
+            }
+            self.rewind()?;
+            let _ = self.scout.emu_start(LOAD_BASE + f, DONE, 200_000, 0);
+        }
+        Ok(self.scout.get_data_mut().passed.take().unwrap_or_default())
+    }
+
     pub fn run(&self, entry: u64, how: How) -> Result<Option<Run>, String> {
         let mut uc = machine(self.e, self.meta)?;
         for (p, b) in &self.saved {
@@ -783,13 +802,41 @@ impl<'a> Emu<'a> {
     }
 }
 
+/// a call is about to happen. could any of the args be a key?
+fn note_strings(uc: &mut Unicorn<State>) {
+    for r in [R::X0, R::X1, R::X2, R::X3] {
+        let p = uc.reg_read(r).unwrap_or(0);
+        let mut b = [0u8; 24];
+        if p < 0x1000 || uc.mem_read(p, &mut b).is_err() {
+            continue;
+        }
+        // char *, or a std::string: short ones sit inside it behind a length byte, long ones behind a pointer
+        let mut long = [0u8; 16];
+        let far = u64::from_le_bytes(b[16..].try_into().unwrap());
+        let long = if far > 0x1000 && uc.mem_read(far, &mut long).is_ok() { long } else { [0; 16] };
+        for s in [b[..16].try_into().unwrap(), b[1..17].try_into().unwrap(), long] {
+            let k = crate::unlock::text_key(&s);
+            if k[3] != 0 {
+                uc.get_data_mut().passed.as_mut().unwrap().insert(k);
+            }
+        }
+    }
+}
+
 fn hooks(uc: &mut Unicorn<State>) -> Result<(), String> {
     uc.add_block_hook(1, 0, |uc, pc, _| {
+        if uc.get_data().passed.is_some() && (pc >= IMPORT_BASE || uc.get_data().funcs.contains(&pc)) {
+            note_strings(uc);
+        }
         if pc >= IMPORT_BASE {
             return import(uc, pc);
         }
         let s = uc.get_data_mut();
         s.blocks += 1;
+        if s.passed.is_some() && s.blocks > KEY_BLOCKS {
+            let _ = uc.emu_stop();
+            return;
+        }
         // never asked for the file = not the loader, bail
         if s.asked.is_none() && s.blocks > if s.booting { INIT_BLOCKS } else { LOADER_BLOCKS } {
             let _ = uc.emu_stop();
