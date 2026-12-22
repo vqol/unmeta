@@ -27,3 +27,24 @@ jobs:
       - run: UNMETA_SAMPLES="$RUNNER_TEMP/samples" cargo test --release --locked
       # slower, but panics on number overflows that release quietly wraps
       - run: cargo test --locked
+
+  # just that both apps still build. the apk is signed with a throwaway key, so it doesn't get saved anywhere
+  apps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-apps
+      - run: sudo apt-get update && sudo apt-get install -y clang cmake
+      - run: cargo check --locked -p unmeta-desktop
+      - run: rustup target add aarch64-linux-android
+      - run: |
+          export BUILD_TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)"
+          export ANDROID_JAR="$ANDROID_HOME/platforms/android-36/android.jar"
+          android/build.sh "$RUNNER_TEMP/unmeta.apk"
+          "$BUILD_TOOLS/apksigner" verify "$RUNNER_TEMP/unmeta.apk"
