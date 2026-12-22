@@ -128,6 +128,29 @@ pub fn copy(apks: &[impl Deref<Target = [u8]>], to: &mut Folder, step: usize) ->
     })
 }
 
+/// after the folder is written, turn every .dex in it into a readable listing right beside it
+pub fn readable(dir: &Path) -> Result<usize, String> {
+    let mut n = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))? {
+            let p = e.map_err(|e| e.to_string())?.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if ext(&p.to_string_lossy().to_lowercase()) == "dex" {
+                let b = fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+                if let Some(text) = crate::dex::Dex::read(&b).map(|d| d.listing()) {
+                    let mut out = p.into_os_string();
+                    out.push(".txt");
+                    fs::write(&out, text).map_err(|e| format!("{}: {e}", Path::new(&out).display()))?;
+                    n += 1;
+                }
+            }
+        }
+    }
+    Ok(n)
+}
+
 /// "arm64-v8a" out of lib/arm64-v8a/x.so
 fn chip(name: &str) -> Option<&str> {
     name.strip_prefix("lib/")?.split_once('/').map(|x| x.0)
