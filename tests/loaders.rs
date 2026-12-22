@@ -234,6 +234,58 @@ fn says_when_version_is_unknown() {
     assert!(said.contains("v110"), "{said}");
 }
 
+fn unmeta_apk(apk: &str, out: &str) -> Result<Vec<u8>, String> {
+    let _ = fs::remove_file(out);
+    let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).args([apk, out]).output().unwrap();
+    if o.status.success() {
+        return Ok(fs::read(out).unwrap());
+    }
+    assert!(!PathBuf::from(out).exists(), "failed but still wrote a file");
+    Err(String::from_utf8_lossy(&o.stderr).into_owned())
+}
+
+/// encrypted sections + shuffled header, packed into an apk every way people pack them
+fn fake_apk(name: &str, version: &str) -> (PathBuf, impl Fn(&str) -> String, Vec<u8>) {
+    let d = dir(name);
+    sh("python3", &[format!("{SRC}/fake/make.py"), made_up(&d, version).0, d.display().to_string()]);
+    let (want, at) = (fs::read(d.join("want.dat")).unwrap(), d.clone());
+    let apk = move |kind: &str| {
+        let p = |n: &str| at.join(n).display().to_string();
+        let out = p(&format!("{kind}.apk"));
+        sh("python3", &[format!("{SRC}/fake/apk.py"), p("libO2.so"), p("global-metadata.dat"), out.clone(), kind.into()]);
+        out
+    };
+    (d, apk, want)
+}
+
+#[test]
+fn encrypted_apks() {
+    for v in ["24.4", "31", "108"] {
+        let (d, apk, want) = fake_apk(&format!("apk{v}"), v);
+        for kind in ["normal", "stored", "split", "fake_password", "fake_method", "comment"] {
+            exact(unmeta_apk(&apk(kind), &d.join("out.dat").display().to_string()).map_err(|e| format!("{kind} v{v}: {e}")), &want);
+        }
+    }
+}
+
+#[test]
+fn bad_apks_say_why() {
+    let (d, apk, _) = fake_apk("bad_apk", "31");
+    let out = d.join("out.dat").display().to_string();
+    for (kind, why) in [("only_32bit", "32-bit"), ("no_metadata", "no global-metadata.dat"), ("not_unity", "no libil2cpp.so"), ("two_libs", "more than one"), ("damaged", "damaged"), ("bomb", "too much")] {
+        let said = unmeta_apk(&apk(kind), &out).unwrap_err();
+        assert!(said.contains(why), "{kind}: {said}");
+    }
+    // cut short or full of junk has to be an error too, not a panic
+    let whole = fs::read(apk("normal")).unwrap();
+    let cut = d.join("cut.apk").display().to_string();
+    for n in [0, 3, 22, whole.len() / 2, whole.len() - 1] {
+        fs::write(&cut, &whole[..n]).unwrap();
+        let said = unmeta_apk(&cut, &out).unwrap_err();
+        assert!(said.starts_with("error: "), "{n}: {said}");
+    }
+}
+
 /// real unity builds, not in this repo. ci grabs them, or point UNMETA_SAMPLES at a folder of clean .dat files
 #[test]
 fn real_files() {

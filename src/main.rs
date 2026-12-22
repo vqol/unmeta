@@ -1,3 +1,4 @@
+mod apk;
 mod elf;
 mod emu;
 mod find;
@@ -23,19 +24,28 @@ fn main() {
         args.drain(i..i + 2);
     }
     let a: Vec<&String> = args.iter().filter(|a| *a != "-v").collect();
-    if a.len() != 3 {
-        eprintln!("usage: unmeta <libil2cpp.so> <global-metadata.dat> <out.dat> [-v] [-m version]");
+    if !matches!(a.len(), 2 | 3) {
+        eprintln!("usage: unmeta <game.apk> <out.dat> [-v] [-m version]\n       unmeta <libil2cpp.so> <global-metadata.dat> <out.dat> [-v] [-m version]");
         exit(2)
     }
     let read = |p: &str| fs::read(p).unwrap_or_else(|e| die(format!("{p}: {e}")));
-    let (so, meta) = (read(a[0]), read(a[1]));
+    let out = a[a.len() - 1];
+    let (so, meta) = if a.len() == 3 {
+        (read(a[0]), read(a[1]))
+    } else {
+        let b = read(a[0]);
+        if !apk::is_zip(&b) {
+            die(format!("{} isn't an apk. for loose files give it both: libil2cpp.so global-metadata.dat out.dat", a[0]));
+        }
+        apk::open(&b).unwrap_or_else(|e| die(e))
+    };
     let t0 = Instant::now();
 
     // already readable? still run every check, the magic alone proves nothing
     if let (layout::MAGIC, Ok(s)) = (elf::u32at(&meta, 0), layout::solve(&meta, Some(&[]), &[], None)) {
         if s.failed.is_empty() {
             println!("metadata isn't encrypted (v{}, {} checks passed)", s.version, s.checks);
-            fs::write(a[2], &s.bytes).unwrap_or_else(|e| die(e));
+            fs::write(out, &s.bytes).unwrap_or_else(|e| die(e));
             return;
         }
     }
@@ -156,8 +166,8 @@ fn main() {
                     note(3, format!("decrypted fine, but {} layouts fit equally well so I won't guess", s.ties + 1));
                     continue;
                 }
-                fs::write(a[2], &s.bytes).unwrap_or_else(|e| die(e));
-                println!("ok, {} checks passed in {:.2}s -> {}", s.checks, t0.elapsed().as_secs_f32(), a[2]);
+                fs::write(out, &s.bytes).unwrap_or_else(|e| die(e));
+                println!("ok, {} checks passed in {:.2}s -> {}", s.checks, t0.elapsed().as_secs_f32(), out);
                 return;
             }
             Err(x) => {
