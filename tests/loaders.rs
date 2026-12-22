@@ -65,7 +65,10 @@ fn build(test: &str, src: &str, flags: &[&str], meta: &[u8]) -> Result<Vec<u8>, 
     let cc = |extra: Vec<String>| sh("clang", &base.iter().map(|x| x.to_string()).chain(extra).collect::<Vec<_>>());
     cc(vec!["-o".into(), p("libc.so"), format!("{SRC}/loaders/libc.c")]);
     let mut a: Vec<String> = flags.iter().map(|x| x.to_string()).collect();
-    a.extend(["-Wl,--eh-frame-hdr".into(), format!("-DSIZE={}", meta.len()), "-o".into(), p("game.so"), format!("{SRC}/loaders/{src}.c"), p("libc.so")]);
+    if !flags.iter().any(|f| f.starts_with("-DSIZE=")) {
+        a.push(format!("-DSIZE={}", meta.len()));
+    }
+    a.extend(["-Wl,--eh-frame-hdr".into(), "-o".into(), p("game.so"), format!("{SRC}/loaders/{src}.c"), p("libc.so")]);
     cc(a);
     fs::write(p("meta.dat"), meta).unwrap();
     unmeta(&p("game.so"), &p("meta.dat"), &p("out.dat"))
@@ -103,6 +106,44 @@ loader! {
     normal_relocs: "pointer";
     relr_relocs: "pointer" "-Wl,--pack-dyn-relocs=relr";
     android_packed_relocs: "pointer" "-Wl,--pack-dyn-relocs=android";
+}
+
+/// the file scrambled one way, by the same .c file that has the loader for it
+fn cipher(name: &str, flags: &[&str]) {
+    let (d, (from, want)) = (dir(&format!("cipher_{name}")), clean());
+    let p = |n: &str| d.join(n).display().to_string();
+    let way = format!("-D{name}");
+    let mut a: Vec<String> = ["-O1", "-w", "-DHOST", &way].iter().chain(flags).map(|x| x.to_string()).collect();
+    a.extend([format!("{SRC}/loaders/ciphers.c"), "-o".into(), p("hide")]);
+    sh("clang", &a);
+    sh(&p("hide"), &[from.display().to_string(), p("hidden.dat")]);
+    let hidden = fs::read(p("hidden.dat")).unwrap();
+    let size = format!("-DSIZE={}", want.len());
+    for opt in ["-O2", "-Os", "-O0"] {
+        let all: Vec<&str> = [opt, &way, &size].into_iter().chain(flags.iter().copied()).collect();
+        exact(build(&format!("cipher_{name}{opt}"), "ciphers", &all, &hidden), want);
+    }
+}
+macro_rules! cipher {
+    ($($test:ident: $name:literal $($flag:literal)*;)*) => {$(
+        #[test]
+        fn $test() { cipher($name, &[$($flag),*]) }
+    )*};
+}
+cipher! {
+    cipher_add: "ADD";
+    cipher_nibbles: "NIBBLES";
+    cipher_flip: "FLIP";
+    cipher_table: "TABLE";
+    cipher_backwards: "BACKWARDS";
+    cipher_chain: "CHAIN";
+    cipher_xtea: "XTEA";
+    cipher_xxtea: "XXTEA";
+    cipher_chacha: "CHACHA";
+    cipher_pages: "PAGES";
+    cipher_iv: "IV" "-DFRONT=16";
+    cipher_packed: "PACKED";
+    cipher_twice: "TWICE";
 }
 
 #[test]
