@@ -78,7 +78,7 @@ struct Unzip {
     done: bool,
 }
 
-struct State {
+pub struct State {
     imports: Vec<String>,
     /// which one of those is BACK
     back_at: u64,
@@ -109,6 +109,8 @@ struct State {
     /// for collecting what the app's funcs hand each other, looking for keys
     passed: Option<HashSet<Vec<u8>>>,
     blocks: u64,
+    /// same, but never starts over. it's the clock
+    pub ticks: u64,
     max_alloc: u64,
     note: String,
     /// running constructors, nobody gets the file yet
@@ -231,7 +233,7 @@ fn looks_like_metadata_name(s: &[u8]) -> bool {
     s.len() >= 5 && s.iter().all(|c| (32..127).contains(c)) && (s.ends_with(b".dat") || s.windows(8).any(|w| w == b"metadata"))
 }
 
-fn read_cstr(uc: &Unicorn<State>, a: u64) -> Vec<u8> {
+pub fn read_cstr(uc: &Unicorn<State>, a: u64) -> Vec<u8> {
     let mut out = vec![];
     let mut b = [0u8; 1];
     while out.len() < 512 && uc.mem_read(a + out.len() as u64, &mut b).is_ok() && b[0] != 0 {
@@ -241,7 +243,7 @@ fn read_cstr(uc: &Unicorn<State>, a: u64) -> Vec<u8> {
 }
 
 /// our own writes don't trigger the write hook, so note them here
-fn put(uc: &mut Unicorn<State>, at: u64, b: &[u8]) {
+pub fn put(uc: &mut Unicorn<State>, at: u64, b: &[u8]) {
     if !b.is_empty() && uc.mem_write(at, b).is_ok() {
         uc.get_data_mut().touch(at, b.len() as u64);
     }
@@ -291,7 +293,7 @@ fn back(uc: &mut Unicorn<State>) {
     ret(uc, 0);
 }
 
-fn read_int(uc: &Unicorn<State>, at: u64, n: usize) -> u64 {
+pub fn read_int(uc: &Unicorn<State>, at: u64, n: usize) -> u64 {
     let mut b = [0u8; 8];
     let _ = uc.mem_read(at, &mut b[..n]);
     u64::from_le_bytes(b)
@@ -550,7 +552,7 @@ fn import(uc: &mut Unicorn<State>, addr: u64) {
         "dlsym" | "dlvsym" => find_symbol(uc, a, &String::from_utf8_lossy(&read_cstr(uc, b))),
         // a thread can quit from anywhere
         BACK | "pthread_exit" => return back(uc),
-        _ => file_import(uc, &name, [a, b, c, d]).or_else(|| zlib_import(uc, &name, [a, b, c, d])).unwrap_or(0),
+        _ => file_import(uc, &name, [a, b, c, d]).or_else(|| zlib_import(uc, &name, [a, b, c, d])).or_else(|| crate::phone::import(uc, &name, [a, b, c])).unwrap_or(0),
     };
     if uc.get_data().scouting && uc.get_data().asked.is_some() {
         let _ = uc.emu_stop();
@@ -716,6 +718,7 @@ fn machine<'a>(e: &Elf, meta: &[u8]) -> Result<Unicorn<'a, State>, String> {
         shortcut: true,
         passed: None,
         blocks: 0,
+        ticks: 0,
         max_alloc: 0,
         note: String::new(),
         booting: false,
@@ -853,6 +856,7 @@ impl<'a> Emu<'a> {
         // constructors can hold on to addresses they looked up
         s.libs = self.scout.get_data().libs.clone();
         s.imports = self.imports.clone();
+        s.ticks = self.scout.get_data().ticks;
         s.sizes = self.scout.get_data().sizes.iter().filter(|x| *x.0 < self.heap).map(|(a, n)| (*a, *n)).collect();
         s.shortcut = how.shortcut;
         if how.watch {
@@ -932,7 +936,7 @@ fn hooks(uc: &mut Unicorn<State>) -> Result<(), String> {
         }
         let s = uc.get_data_mut();
         s.blocks += 1;
-
+        s.ticks += 1;
         if s.passed.is_some() && s.blocks > KEY_BLOCKS {
             let _ = uc.emu_stop();
             return;

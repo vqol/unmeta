@@ -8,6 +8,7 @@ mod find;
 mod godot;
 mod keys;
 mod layout;
+mod phone;
 mod proof;
 mod schema;
 mod unlock;

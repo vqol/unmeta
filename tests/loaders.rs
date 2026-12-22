@@ -103,6 +103,9 @@ loader! {
     constructor_fixes_name: "constructor";
     func_takes_the_name: "takes_name";
     survives_wild_writes: "wild_write";
+    puts_the_name_together: "phone" "-DFORMAT";
+    checks_the_phone: "phone" "-DCHECKS";
+    small_libc_things: "phone" "-DMISC";
     normal_relocs: "pointer";
     relr_relocs: "pointer" "-Wl,--pack-dyn-relocs=relr";
     android_packed_relocs: "pointer" "-Wl,--pack-dyn-relocs=android";
