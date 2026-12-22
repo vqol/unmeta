@@ -321,12 +321,11 @@ public class Main extends Look {
         ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(root.getWindowToken(), 0);
         LinearLayout v = scrollPage("Settings");
         int gap = 14;
-        add(v, new View(this), 6);
         add(cardIn(v, "Theme", null), choice(new String[]{"System", "Light", "Dark"}, prefs().getInt("theme", 0), k -> set("theme", k)), gap);
         add(cardIn(v, "Accent color", null), accents(), gap);
         int limit = prefs().getInt("minutes", 3);
         int[] minutes = {3, 10, 30};
-        add(cardIn(v, "Give up after", "Stubborn games need longer, and so do slow phones."),
+        add(cardIn(v, "Give up after", "Stubborn apps need longer, and so do slow phones."),
             choice(new String[]{"3 min", "10 min", "30 min"}, limit == 3 ? 0 : limit == 10 ? 1 : 2, k -> set("minutes", minutes[k])), gap);
         String version = "";
         try { version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (PackageManager.NameNotFoundException e) { /* it's us */ }
