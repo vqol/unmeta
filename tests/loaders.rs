@@ -484,8 +484,10 @@ fn bad_apks_say_why() {
     let (d, apk, _) = fake_apk("bad_apk", "31");
     let out = d.join("out.dat").display().to_string();
     for (kind, why) in [("only_32bit", "32-bit"), ("no_metadata", "no global-metadata.dat"), ("not_unity", "isn't a unity game"), ("locked", "3 files are locked"), ("two_libs", "more than one"), ("damaged", "damaged"), ("bomb", "too much")] {
+        let out = if kind == "locked" { out.replace(".dat", ".zip") } else { out.clone() };
         let said = unmeta_apk(&apk(kind), &out).unwrap_err();
         assert!(said.contains(why), "{kind}: {said}");
+        assert!(!std::path::Path::new(&out).exists());
     }
     assert!(!std::path::Path::new(&out).exists());
     // cut short or full of junk has to be an error too, not a panic
