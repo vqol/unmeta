@@ -2,6 +2,7 @@
 # builds unmeta and installs it: the app + the command line tool, and everything those need. mac and linux, windows has install.ps1.
 # run it again to update
 # usage: ./install.sh [--yes] [--small]     yes = no questions, small = without java, jadx and ghidra (2 GB, they make the source code)
+# whatever's here already gets used and not downloaded again, unmeta too when it's the newest
 # or without having the code: curl -fsSL https://raw.githubusercontent.com/vqol/unmeta/main/install.sh | bash
 # macs still come with bash 3.2, so nothing newer than that in here. it also needs ${name} in front of anything that's not plain ascii
 
@@ -72,7 +73,7 @@ if [ -z "${BASH_SOURCE[0]}" ] || [ ! -f "$(dirname "${BASH_SOURCE[0]}")/desktop/
 fi
 cd "$(dirname "$0")" || exit 1
 basics
-os=$(uname -s) yes= small= notes=()
+os=$(uname -s) yes= small= notes=() there=()
 for a in "$@"; do case "$a" in --yes) yes=1 ;; --small) small=1 ;; *) no "there's no $a, only --yes and --small" ;; esac; done
 path0=$PATH
 have="${HOME:?}/.unmeta-tools"   # what we got ourselves
@@ -387,8 +388,35 @@ build() {
 
 # ---- what it needs
 
+# is version $1 at least $2?
+newer() {
+    local a b c d x; IFS=. read -r a b x <<<"$1"; IFS=. read -r c d x <<<"$2"
+    a=${a%%[!0-9]*} b=${b%%[!0-9]*}
+    [ -n "$a" ] && { ((a > c)) || ((a == c && ${b:-0} >= d)); }
+}
+
+# where everything goes
+bin="$HOME/.local/bin" app="$HOME/.local/bin/unmeta-app" apps=
+if [ "$os" = Darwin ]; then
+    apps=/Applications; [ -w $apps ] || apps="$HOME/Applications"
+    app="$apps/unmeta.app"
+fi
+
+# which code this is, or nothing when somebody changed it
+code() { [ -e .git ] && [ -z "$(git status --porcelain --untracked-files=no 2>/dev/null)" ] && git rev-parse HEAD 2>/dev/null; }
+
+# is exactly this one installed? then there's nothing to build
+newest() {
+    local c; c=$(code) && [ -n "$c" ] && [ "$(cat "$have/.unmeta-is" 2>/dev/null)" = "$c" ] && [ -x "$bin/unmeta" ] && [ -e "$app" ]
+}
+
 tools() {
     say "looking for what it needs"
+    local rust=1.90 v
+    command -v cmake >/dev/null && there+=(cmake)
+    v=$(cargo --version 2>/dev/null); v=${v#cargo }
+    [ -n "$v" ] && newer "$v" $rust && there+=(rust)
+    [ ${#there[@]} != 0 ] && { say "here already: ${there[*]}"; [ $fancy ] && for ((k = 0; k < 25; k++)); do tick; done; }
     if ! command -v cmake >/dev/null; then
         local v=3.31.10; size=0
         case "$os-$(uname -m)" in
@@ -401,7 +429,13 @@ tools() {
         fetch cmake $v 0 0; hash -r
         command -v cmake >/dev/null || die "couldn't get cmake" "what it said is in $log"
     fi
-    if ! command -v cargo >/dev/null; then
+    if [ -n "$v" ] && ! newer "$v" $rust && command -v rustup >/dev/null; then
+        # theirs is too old. this one goes next to it, what they use stays how it is
+        wait_for "getting a newer rust" rustup toolchain install 1.97.0 --profile minimal || die "couldn't get a newer rust, yours is ${v%% *}" "what it said is in $log"
+        export RUSTUP_TOOLCHAIN=1.97.0
+    elif [ -z "$v" ] || ! newer "$v" $rust; then
+        # one from the system's packages can be too old, rustup's goes first then
+        export RUSTUP_INIT_SKIP_PATH_CHECK=yes
         # downloaded first, so half a script never runs
         wait_for "getting rust" curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o "$log.rustup" \
             && wait_for "getting rust" sh "$log.rustup" -y --profile minimal
@@ -422,24 +456,20 @@ mac_app() { # program, where
 
 place() {
     step=2; say "putting it in place"
-    local from="${CARGO_TARGET_DIR:-target}/release" bin="$HOME/.local/bin" apps
+    local from="${CARGO_TARGET_DIR:-target}/release"
     # next to it first, then a rename. copying over a program that's open breaks it
     mkdir -p "$bin" && cp "$from/unmeta" "$bin/.unmeta-new" && mv -f "$bin/.unmeta-new" "$bin/unmeta" || die "couldn't write to $bin"
     if [ "$os" = Darwin ]; then
-        apps=/Applications; [ -w $apps ] || { apps="$HOME/Applications"; mkdir -p "$apps"; }
+        mkdir -p "$apps"
         mac_app "$from/unmeta-app" "$apps" || die "couldn't write to $apps"
-        app="$apps/unmeta.app"
     else
         local share="${XDG_DATA_HOME:-$HOME/.local/share}"
-        app="$bin/unmeta-app"
         mkdir -p "$share/applications" "$share/icons/hicolor/256x256/apps"
         cp "$from/unmeta-app" "$bin/.unmeta-new" && mv -f "$bin/.unmeta-new" "$app" || die "couldn't write to $bin"
         cp android/res/drawable-nodpi/mark.png "$share/icons/hicolor/256x256/apps/unmeta.png"
         printf '[Desktop Entry]\nType=Application\nName=unmeta\nComment=Unlock encrypted apps\nExec="%s" %%F\nIcon=unmeta\nCategories=Development;\n' "$app" >"$share/applications/unmeta.desktop"
     fi
-    on_path "$bin"
-    [ $small ] || extras
-    step=4; say installed
+    mkdir -p "$have" && code >"$have/.unmeta-is"
 }
 
 # ---- the big ones that turn code back into source code. unmeta works without them, so nothing in here stops the install
@@ -496,9 +526,9 @@ fetch() { # name, version, from, to
     [ -n "$sum" ] && [ "${n%% *}" = "$sum" ] || { echo "$1 isn't the file it should be: ${n%% *} instead of $sum" >"$log"; return 1; }
     case "$f" in
         *.zip)
-            # java can do this too, and that one's always there by now
+            # not everybody has unzip, but everybody who builds has cmake and that can do it
             if command -v unzip >/dev/null; then wait_for "unpacking $1" unzip -q "$f" -d "$new/in"
-            else wait_for "unpacking $1" sh -c 'cd "$1" && "$2" xf "$3" && chmod -R u+x .' - "$new/in" "$JAVA_HOME/bin/jar" "$f"; fi ;;
+            else wait_for "unpacking $1" sh -c 'cd "$1" && cmake -E tar xf "$2"' - "$new/in" "$f"; fi ;;
         *) wait_for "unpacking $1" tar xzf "$f" -C "$new/in" ;;
     esac || return 1
     # most have one folder with everything in it
@@ -508,23 +538,73 @@ fetch() { # name, version, from, to
     part=$4; return $n
 }
 
+# a java that's here already, in home. it has to be a whole jdk, ghidra compiles our script with it
+find_java() {
+    local h
+    for h in "$have/java" "$have/java/Contents/Home" "$JAVA_HOME" "$(java -XshowSettings:properties -version 2>&1 </dev/null | sed -n 's/^ *java.home = //p')" \
+        "$(/usr/libexec/java_home -v 25+ 2>/dev/null)" /opt/homebrew/opt/openjdk*/libexec/openjdk.jdk/Contents/Home /usr/local/opt/openjdk*/libexec/openjdk.jdk/Contents/Home /usr/lib/jvm/*; do
+        [ -n "$h" ] && [ -x "$h/bin/javac" ] && newer "$(sed -n 's/^JAVA_VERSION="\(.*\)"/\1/p' "$h/release" 2>/dev/null)" 25.0 && { home=$h; return; }
+    done
+    return 1
+}
+
+find_jadx() {
+    local p; home=
+    [ -x "$have/jadx/bin/jadx" ] && return
+    p=${JADX:-$(command -v jadx)} && [ -x "$p" ] || return 1
+    # follow it to where it really is, and only when that looks like jadx
+    while [ -L "$p" ]; do case "$(readlink "$p")" in /*) p=$(readlink "$p") ;; *) p=$(dirname "$p")/$(readlink "$p") ;; esac; done
+    p=$(cd "$(dirname "$p")/.." && pwd); [ -d "$p/lib" ] && [ -x "$p/bin/jadx" ] && home=$p
+    return 0
+}
+
+find_ghidra() {
+    local h p; home=
+    p=$(command -v ghidraRun); while [ -L "$p" ]; do case "$(readlink "$p")" in /*) p=$(readlink "$p") ;; *) p=$(dirname "$p")/$(readlink "$p") ;; esac; done
+    for h in "$have/ghidra" "$GHIDRA_INSTALL_DIR" "${p%/*}" /opt/homebrew/opt/ghidra/libexec /usr/local/opt/ghidra/libexec /home/linuxbrew/.linuxbrew/opt/ghidra/libexec /opt/ghidra* /Applications/ghidra* "$HOME"/ghidra*; do
+        [ -n "$h" ] && [ -x "$h/support/analyzeHeadless" ] && { home=$h; return; }
+    done
+    return 1
+}
+
+find_adb() {
+    local d; home=
+    command -v adb >/dev/null && return
+    for d in "$ADB" "$have/adb/adb" "$ANDROID_HOME/platform-tools/adb" "$ANDROID_SDK_ROOT/platform-tools/adb" "$HOME/Library/Android/sdk/platform-tools/adb" "$HOME/Android/Sdk/platform-tools/adb"; do [ -n "$d" ] && [ -x "$d" ] && return; done
+    return 1
+}
+
+# is it here? then unmeta gets to know where, an app doesn't see what a terminal sees
+mine() { # name
+    home=; "find_$1" || return 1
+    there+=("$1")
+    case "$home" in '' | "$have"/*) ;; *) mkdir -p "$have" && { [ -L "$have/$1" ] || [ ! -e "$have/$1" ]; } && ln -sfn "$home" "$have/$1" ;; esac
+    return 0
+}
+
 extras() {
-    local jadx=v1.5.7 ghidra=Ghidra_12.2_build own_jadx= own_ghidra= b
-    # somebody who has them already doesn't need them twice
-    if [ -n "$JADX" ] || command -v jadx >/dev/null; then own_jadx=1; fi
-    if [ -n "$GHIDRA_INSTALL_DIR" ] || command -v ghidraRun >/dev/null; then own_ghidra=1; fi
-    for b in /opt/homebrew /usr/local; do [ -d $b/opt/ghidra/libexec ] && own_ghidra=1; done
-    [ $own_jadx ] && [ $own_ghidra ] && return
-    step=3 part=0 shown=0; say "getting what makes the source code"
-    if ! java_asset || ! fetch java "${url##*/}" 0 280; then notes+=("couldn't get java, so no source code for now. run this again to try again"); return; fi
-    export JAVA_HOME="$have/java"; [ -d "$JAVA_HOME/Contents/Home" ] && JAVA_HOME="$JAVA_HOME/Contents/Home"
-    if [ ! $own_jadx ] && ! { asset skylot/jadx $jadx 'jadx-[0-9.]+\.zip' && fetch jadx $jadx 280 400; }; then notes+=("couldn't get jadx, so no .java files for now. run this again to try again"); fi
+    local jadx=v1.5.7 ghidra=Ghidra_12.2_build again="for now. run this again to try again" home n
+    step=3 part=0 shown=0; say "looking for the rest"
+    if ! mine adb; then
+        n=linux sum=214548146cadb2ca3508143d8a1d4be4c59de5bb837253e3ede89ed74cf450d1 size=9571024
+        [ "$os" = Darwin ] && n=darwin sum=df21339b9371fef9b19264404338dc686f59a88a1dce634b963da344909001d6 size=16597626
+        url=https://dl.google.com/android/repository/platform-tools_r37.0.3-$n.zip
+        # google only makes one for intel and amd on linux
+        if [ "$os-$(uname -m)" = Linux-aarch64 ]; then notes+=("google has no adb for this kind of chip. your system's packages do, that's for getting apps off a phone")
+        else fetch adb 37.0.3 0 50 || notes+=("couldn't get adb, so no apps from a phone $again"); fi
+    fi
+    [ $small ] && return
+    # these two always get looked for, so the list at the end is right
+    local own_jadx= own_ghidra=; mine jadx && own_jadx=1; mine ghidra && own_ghidra=1
+    if ! mine java; then
+        if ! java_asset || ! fetch java "${url##*/}" 50 280; then notes+=("couldn't get java, so no source code $again"); return; fi
+    fi
+    if [ ! $own_jadx ] && ! { asset skylot/jadx $jadx 'jadx-[0-9.]+\.zip' && fetch jadx $jadx 280 400; }; then notes+=("couldn't get jadx, so no .java files $again"); fi
     if [ ! $own_ghidra ]; then
         if [ "$os-$(uname -m)" = Linux-aarch64 ]; then notes+=("ghidra has nothing ready for this kind of chip, so no .cs files")
-        elif ! { asset NationalSecurityAgency/ghidra $ghidra 'ghidra_.*_PUBLIC_.*\.zip' && fetch ghidra $ghidra 400 1000; }; then notes+=("couldn't get ghidra, so no .cs files for now. run this again to try again"); fi
+        elif ! { asset NationalSecurityAgency/ghidra $ghidra 'ghidra_.*_PUBLIC_.*\.zip' && fetch ghidra $ghidra 400 1000; }; then notes+=("couldn't get ghidra, so no .cs files $again"); fi
     fi
-    rm -rf "${have:?}/.new"; part=1000
-    [ $fancy ] && while ((shown < 1000)); do tick; done
+    rm -rf "${have:?}/.new"
 }
 
 # so plain `unmeta` works. one line in the shell's own settings, and only when it isn't there yet
@@ -553,9 +633,11 @@ if [ $fancy ]; then
     for ((secret = -6; secret < 76; secret += 3)); do tick; done
     secret=99 busy=1
 fi
-tools
-build
-place
+if newest; then there+=(unmeta); else tools; build; place; fi
+on_path "$bin"
+extras
+part=1000; [ $fancy ] && while ((shown < 1000)); do tick; done
+step=4; say installed
 rm -f "$log"
 open=; [ "$os" = Darwin ] && [ -t 0 ] && [ ! $yes ] && ask "installed. open it now?" && open=1
 [ $fancy ] && [ ! $open ] && for ((i = 0; i < 25; i++)); do tick; done
@@ -563,6 +645,11 @@ leave
 printf '\n%s✓%s unmeta is installed' "$green" "$off"
 echo; echo "  app       $(echo "$app" | sed "s|^$HOME|~|")"
 echo "  command   unmeta game.apk out"
+[ ${#there[@]} = 0 ] || { l=$(printf ', %s' "${there[@]}"); echo "  had it    ${l#, }"; }
+# adb was here already? then there can be phones it knows
+case " ${there[*]-} " in *" adb "*)
+    l=$("$bin/unmeta" adb known 2>/dev/null | head -10 | sed 's/$/, /' | tr -d '\n'); [ -n "$l" ] && echo "  phones    ${l%, }" ;;
+esac
 for a in "${notes[@]+"${notes[@]}"}"; do printf '%s  %s%s\n' "$dim" "$a" "$off"; done
 [ -n "$hint" ] && printf '%s  %s%s\n' "$dim" "$hint" "$off"
 echo
