@@ -18,3 +18,8 @@ unicorn-engine = { version = "2", default-features = false, features = ["arch_aa
 [profile.release]
 opt-level = 3
 debug = 1
+
+[workspace]
+members = ["desktop"]
+# plain `cargo build` is the command line tool, nobody needs a window for that
+default-members = ["."]
