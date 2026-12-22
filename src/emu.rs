@@ -58,6 +58,8 @@ struct State {
     meta: Rc<[u8]>,
     heap: u64,
     asked: Option<String>,
+    /// the file was handed to a func that got its name, nobody opened anything
+    early: bool,
     copies: Vec<Copy>,
     streams: Vec<Stream>,
     /// lowest file offset read since the last write
@@ -177,6 +179,7 @@ pub struct Piece {
 pub struct Run {
     /// file the func asked for
     pub asked: String,
+    pub early: bool,
     pub pieces: Vec<Piece>,
     /// buffers that start like a clean file, smallest first. there can be junk behind the end
     pub images: Vec<Vec<u8>>,
@@ -608,6 +611,7 @@ fn machine<'a>(e: &Elf, meta: &[u8]) -> Result<Unicorn<'a, State>, String> {
         meta: meta.into(),
         heap: HEAP,
         asked: None,
+        early: false,
         copies: vec![],
         files: vec![],
         streams: vec![],
@@ -708,6 +712,7 @@ impl<'a> Emu<'a> {
         let s = self.scout.get_data_mut();
         s.heap = self.heap;
         s.asked = None;
+        s.early = false;
         s.copies.clear();
         s.unzips.clear();
         s.back.clear();
@@ -774,7 +779,7 @@ impl<'a> Emu<'a> {
         images.extend((4..in_place.len().min(4096)).find(|i| clean(&in_place[*i..])).map(|i| in_place[i..].to_vec()));
         images.sort_by_key(|b| b.len());
         let max_alloc = s.max_alloc;
-        Ok(Some(Run { asked, images, pieces, in_place, stopped, max_alloc }))
+        Ok(Some(Run { asked, early: uc.get_data().early, images, pieces, in_place, stopped, max_alloc }))
     }
 }
 
@@ -794,7 +799,10 @@ fn hooks(uc: &mut Unicorn<State>) -> Result<(), String> {
             for r in [R::X0, R::X1] {
                 let p = uc.reg_read(r).unwrap_or(0);
                 let n = read_cstr(uc, p);
-                if p > 0x1000 && looks_like_metadata_name(&n) {
+                // unity's own code joins the folder "Metadata" into the path first, that func isn't after the file
+                let folder = n.rsplit(|c| *c == b'/').next().is_some_and(|x| x.eq_ignore_ascii_case(b"metadata"));
+                if p > 0x1000 && !folder && looks_like_metadata_name(&n) {
+                    uc.get_data_mut().early = true;
                     uc.get_data_mut().asked = Some(String::from_utf8_lossy(&n).into());
                     if uc.get_data().scouting {
                         let _ = uc.emu_stop();

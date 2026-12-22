@@ -15,6 +15,14 @@ fn die(m: impl std::fmt::Display) -> ! {
     exit(1)
 }
 
+/// a normal file has favorite bytes, a properly encrypted one doesn't. for 4 KB blocks
+fn looks_random(b: &[u8]) -> bool {
+    let mut n = [0u32; 256];
+    b.iter().for_each(|x| n[*x as usize] += 1);
+    // 256 on average for random bytes, way more for anything else
+    n.iter().map(|x| (*x as f32 - 16.0).powi(2) / 16.0).sum::<f32>() < 400.0
+}
+
 fn main() {
     let mut args: Vec<String> = env::args().skip(1).collect();
     let verbose = args.iter().any(|a| a == "-v");
@@ -76,6 +84,12 @@ fn main() {
         (m.len() == 4 && m.iter().all(|c| (32..127).contains(c)) && elf::u32at(&meta, 0) != layout::MAGIC)
             .then(|| String::from_utf8_lossy(m).into_owned())
     };
+    if verbose {
+        // says a lot about what a game did to it, for when all we get is somebody's log
+        let blocks: Vec<_> = meta.chunks_exact(4096).collect();
+        let locked = blocks.iter().filter(|b| looks_random(b)).count();
+        println!("metadata is {} bytes, starts with {:02x?}, {}% looks encrypted", meta.len(), &meta[..meta.len().min(16)], locked * 100 / blocks.len().max(1));
+    }
     let (mut packed, mut gave_up) = (false, String::new());
     let e = elf::Elf::load(&so).unwrap_or_else(|e| die(e));
     let (c, good) = find::candidates(&e, 400);
@@ -91,7 +105,7 @@ fn main() {
     let how = |shortcut, watch| emu::How { shortcut, watch };
     // cheapest first, most games are done after the first one
     let tries = [how(true, false), how(false, false), how(true, true), how(false, true)];
-    let (mut last_asker, mut wild) = (None, false);
+    let (mut last_asker, mut wild, mut early) = (None, false, true);
     for (rank, f, how) in c.iter().enumerate().flat_map(|(i, f)| tries.map(|h| (i, *f, h))) {
         if rank >= good {
             // none of the guesses worked, so try everything. most funcs crash right away, so it's quicker than it sounds
@@ -106,15 +120,20 @@ fn main() {
         if how.shortcut && !how.watch {
             last_asker = emu.asks(f).unwrap_or_else(|x| die(x)).then_some(f);
         }
-        if last_asker != Some(f) {
+        // nothing to hand over early last time = this one would be the same run again
+        if last_asker != Some(f) || !how.shortcut && !early {
             continue;
         }
-        let Some(r) = emu.run(f, how).unwrap_or_else(|x| die(x)) else { continue };
+        let Some(r) = emu.run(f, how).unwrap_or_else(|x| die(x)) else {
+            early = true;
+            continue;
+        };
+        early = r.early;
         if verbose || how.shortcut && !how.watch {
             println!("loader at {f:#x} (guess #{}), it opened \"{}\"", rank + 1, r.asked);
         }
         if verbose {
-            println!("  file handed over {}{}", if how.shortcut { "early" } else { "through the file api" }, if how.watch { ", watching memory" } else { "" });
+            println!("  file handed over {}{}", if r.early { "early" } else { "through the file api" }, if how.watch { ", watching memory" } else { "" });
         }
         // real loader mallocs ~filesize; way more means it read lengths out of still-wrapped bytes
         if r.max_alloc > 4 * meta.len() as u64 {
