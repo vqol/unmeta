@@ -155,13 +155,15 @@ pub fn as_named(ext: &str, b: &[u8]) -> Option<bool> {
         "bundle" if any(&[b"UnityFS\0", b"UnityWeb\0", b"UnityRaw\0"]) => true,
         // these can be compiled too: lua, luajit, react native's hermes
         "lua" | "luac" | "js" | "json" | "bundle" => any(&[b"\x1bLua", b"\x1bLJ", b"\xc6\x1f\xbc\x03"]) || is_text(b),
+        // compiled, or text in whatever encoding
+        "xml" | "html" | "svg" => b.get(2..4) == Some(&[8, 0]) || any(&[b"\xff\xfe", b"\xfe\xff", b"\xef\xbb\xbf"]) || b.trim_ascii_start().first().is_none_or(|c| *c == b'<') || is_text(b),
         // cocos calls it that when it's encrypted, but also when it's just compiled
         "jsc" => is_text(b) || b.len() > 64 && !crate::looks_random(b),
         _ => return None,
     })
 }
 
-fn is_text(b: &[u8]) -> bool {
+pub fn is_text(b: &[u8]) -> bool {
     let ok = match std::str::from_utf8(b) {
         Ok(_) => true,
         // we only read the start, that can cut a letter in half
@@ -214,6 +216,12 @@ pub fn metadata_name(apks: &[impl std::ops::Deref<Target = [u8]>]) -> String {
     name
 }
 
+/// opens, and the smallest file in it comes out right
+pub fn zip_is_whole(b: &[u8]) -> bool {
+    let list = entries(b).unwrap_or_default();
+    list.iter().filter(|e| e.size > 0).min_by_key(|e| e.size).is_some_and(|e| unpack(e, &mut 0).is_ok_and(|x| crc32(&x) == e.crc))
+}
+
 pub fn is_il2cpp(apks: &[impl std::ops::Deref<Target = [u8]>]) -> Result<bool, String> {
     let mut hit = false;
     each(apks, &mut |n, _, _| { hit |= n.ends_with("/libil2cpp.so") || n.ends_with(META); false }, &mut |_, _| Ok(()))?;
@@ -247,12 +255,8 @@ pub fn look(apks: &[impl std::ops::Deref<Target = [u8]>]) -> Result<Vec<String>,
                 locked.entry("godot".into()).or_insert((0, name.escape_debug().to_string())).0 += 1;
                 return Ok(());
             }
-            if as_named(ext, b"").is_none() || e.size == 0 {
-                return Ok(());
-            }
-            let head = head(e, total);
-            if !head.is_empty() && as_named(ext, &head) == Some(false) {
-                locked.entry(ext.into()).or_insert((0, name.escape_debug().to_string())).0 += 1;
+            if let Some(kind) = crate::unlock::locked_kind(&name, e.size, &|| head(e, &mut 0)) {
+                locked.entry(kind).or_insert((0, name.escape_debug().to_string())).0 += 1;
             }
             Ok(())
         })?;
@@ -264,6 +268,7 @@ pub fn look(apks: &[impl std::ops::Deref<Target = [u8]>]) -> Result<Vec<String>,
     out.extend(locked.into_iter().map(|(ext, (n, first))| match n {
         _ if ext == "global-metadata.dat" => "global-metadata.dat is encrypted".into(),
         _ if ext == "godot" => format!("{n} file{} locked with godot's own encryption: {first}{}", if n == 1 { " is" } else { "s are" }, if n == 1 { "" } else { " ..." }),
+        _ if as_named(&ext, b"").is_none() => format!("{n} .{ext} file{} encrypted: {first}{}", if n == 1 { " looks" } else { "s look" }, if n == 1 { "" } else { " ..." }),
         1 => format!("1 .{ext} file isn't really .{ext} inside, probably encrypted: {first}"),
         _ => format!("{n} .{ext} files aren't really .{ext} inside, probably encrypted: {first} ..."),
     }));

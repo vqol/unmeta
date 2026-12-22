@@ -1,10 +1,13 @@
 mod apk;
+mod cipher;
 mod code;
 mod elf;
 mod emu;
 mod find;
 mod godot;
+mod keys;
 mod layout;
+mod proof;
 mod schema;
 mod unlock;
 

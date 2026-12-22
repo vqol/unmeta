@@ -3,9 +3,13 @@
 //! every app that can read its own files has the key somewhere. so try everything in there that could be one, and only
 //! believe it when the whole file makes sense
 use crate::code::{self, Folder};
-use crate::apk::{as_named, each, ext};
+use crate::apk::{as_named, each, ext, is_text};
 use crate::godot::{self, Blob, Pack};
+use crate::cipher::{Cipher, Mode, Sample};
+use crate::keys::{self, unbase64};
+use crate::proof::familiar;
 use crate::{elf::Elf, emu::Emu};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::ops::Deref;
@@ -17,12 +21,17 @@ use std::time::{Duration, Instant};
 /// smallest locked files of each kind we try keys on. more than one cause the smallest can be the odd one out
 const SAMPLES: usize = 3;
 
+/// endings that only say "this is encrypted"
+const HIDDEN: [&str; 6] = [".enc", ".aes", ".encrypted", ".crypt", ".des", ".cipher"];
+
 /// something that opens files
 #[derive(Clone, PartialEq, Debug)]
 pub enum Key {
     /// what cocos uses. the tag is plain text in front, usually to tell encrypted files from normal ones
     Xxtea { key: [u8; 16], tag: Vec<u8> },
     Godot([u8; 32]),
+    /// aes and so on. coded = it's base64 on the outside
+    Plain { cipher: Cipher, coded: bool },
 }
 
 impl Key {
@@ -30,6 +39,7 @@ impl Key {
         let nice = |b: &[u8]| String::from_utf8_lossy(b).trim_end_matches('\0').escape_debug().to_string();
         match self {
             Key::Xxtea { key, tag } if tag.is_empty() => format!("xxtea, key \"{}\"", nice(key)),
+            Key::Plain { cipher, coded } => format!("{}{}", cipher.name(), if *coded { ", base64 on top" } else { "" }),
             Key::Godot(key) => format!("godot, key {}", key.iter().map(|b| format!("{b:02x}")).collect::<String>()),
             Key::Xxtea { key, tag } => format!("xxtea, key \"{}\", files start with \"{}\"", nice(key), nice(tag)),
         }
@@ -41,6 +51,12 @@ impl Key {
             // a wrong key turns the whole file into noise, and its own length is hidden at the end. so if that's right
             // and it starts like it should, it's right
             Key::Xxtea { key, tag } => finish(name, xxtea(b.strip_prefix(&tag[..])?, key)?),
+            Key::Plain { cipher, coded } => {
+                let raw = if *coded { Cow::Owned(unbase64(b.trim_ascii())?) } else { Cow::Borrowed(b) };
+                let b = cipher.open(name, &raw)?;
+                let b = if b.starts_with(&[0x1f, 0x8b, 8]) && ext(name) != "gz" { gunzip(&b)? } else { b };
+                Some((HIDDEN.iter().find_map(|e| name.strip_suffix(e)).unwrap_or(name).into(), b))
+            }
             // comes with an md5 of what's inside
             Key::Godot(key) => {
                 let b = Blob::read(b, b.len())?.0.open(key)?;
@@ -62,7 +78,7 @@ fn finish(name: &str, mut b: Vec<u8>) -> Option<(String, Vec<u8>)> {
     ok.then(|| (if e == "jsc" { name[..name.len() - 1].into() } else { name.into() }, b))
 }
 
-fn gunzip(b: &[u8]) -> Option<Vec<u8>> {
+pub fn gunzip(b: &[u8]) -> Option<Vec<u8>> {
     let flags = *b.get(3)?;
     let mut at = 10;
     if flags & 4 != 0 {
@@ -188,10 +204,53 @@ fn byte_keys<const N: usize>(code: &[Code]) -> Vec<&[u8; N]> {
 /// what kind of locked file it is. files of one kind usually share a key
 pub fn locked_kind(name: &str, size: usize, head: &dyn Fn() -> Vec<u8>) -> Option<String> {
     let b = (size > 0).then(head)?;
-    match godot::is_blob(&b, size) {
-        true => Some(GODOT.into()),
-        false => (as_named(ext(name), &b) == Some(false)).then(|| ext(name).into()),
+    if godot::is_blob(&b, size) {
+        return Some(GODOT.into());
     }
+    let e = ext(name);
+    let kind = if e.is_empty() { "unnamed" } else { e };
+    let locked = match as_named(e, &b) {
+        Some(false) => true,
+        // text can be text on the outside only. one that's just named like that is fine
+        Some(true) => is_text(&b) && coded(&b, size),
+        None => who_knows(name, size, &b),
+    };
+    locked.then(|| kind.into())
+}
+
+/// is it for sure? otherwise it only looks like it, could be some squashed format nobody knows
+fn sure(kind: &str) -> bool {
+    kind == GODOT || as_named(kind, b"").is_some() || HIDDEN.iter().any(|h| &h[1..] == kind)
+}
+
+/// base64 with noise in it
+fn coded(b: &[u8], size: usize) -> bool {
+    let b = b.trim_ascii();
+    // the start of a longer one has to be cut where a group of 4 ends. line breaks make that messy, so take those out
+    let mut s: Vec<u8> = b.iter().copied().filter(|c| !b"\r\n".contains(c)).collect();
+    if size > b.len() + 2 {
+        s.truncate(s.len() / 4 * 4);
+    }
+    s.len() >= 40 && unbase64(&s).is_some_and(|x| noisy(&x))
+}
+
+/// every byte about as often as the next one. small files get a rougher check
+fn noisy(b: &[u8]) -> bool {
+    if b.len() >= 1024 {
+        return crate::looks_random(b);
+    }
+    let mut seen = [false; 256];
+    b.iter().for_each(|c| seen[*c as usize] = true);
+    let expect = 256.0 * (1.0 - (-(b.len() as f32) / 256.0).exp());
+    b.len() >= 24 && seen.iter().filter(|x| **x).count() as f32 > expect * 0.88
+}
+
+/// files with a name that says nothing. only in places where apps keep their own stuff
+fn who_knows(name: &str, size: usize, b: &[u8]) -> bool {
+    let own = ["assets/", "res/raw/"].iter().any(|d| name.starts_with(d) || name.contains(&format!("/{d}")));
+    // squashed on their own, or full of numbers
+    let dense = matches!(ext(name), "br" | "tflite" | "onnx" | "mp3" | "mp4" | "m4a" | "aac" | "ogg" | "opus" | "webm" | "3gp" | "ktx" | "astc" | "lz4" | "lzma" | "zst" | "prof" | "profm" | "model" | "ort" | "resS" | "resource" | "assets");
+    own && !dense && size >= 64 && !(familiar(b) && !coded(b, size)) && (noisy(b) || coded(b, size))
 }
 
 const GODOT: &str = "godot";
@@ -245,21 +304,33 @@ pub fn run(apks: &[impl Deref<Target = [u8]>], out: &Path, skip: bool, verbose: 
     let mut code = vec![];
     each(apks, &mut |n, size, head| {
         let e = ext(n);
-        (e == "so" || e == "dex" && !n.contains('/')) || sizes.values().any(|v| v.contains(&size)) && locked_kind(n, size, head).is_some()
+        (e == "so" || e == "dex" && !n.contains('/') || n == "resources.arsc") || sizes.values().any(|v| v.contains(&size)) && locked_kind(n, size, head).is_some()
     }, &mut |n, b| {
         if let Some(kind) = locked_kind(n, b.len(), &|| b[..b.len().min(4096)].to_vec()) {
             let v = samples.entry(kind).or_default();
             if v.len() < SAMPLES {
                 v.push((n.into(), b));
             }
-        } else if matches!(ext(n), "so" | "dex") {
+        } else if matches!(ext(n), "so" | "dex" | "arsc") {
             code.push(Code { name: n.into(), bytes: b });
         }
         Ok(())
     })?;
     let keys = find_keys(&samples, &code, verbose);
+    if keys.is_empty() && folder && !samples.keys().any(|k| sure(k)) {
+        println!("{locked} file{} only {} encrypted, no key in the app opens {}", if locked == 1 { "" } else { "s" }, if locked == 1 { "looks" } else { "look" }, if locked == 1 { "it" } else { "them" });
+        let mut to = Folder::new(out)?;
+        code::copy(apks, &mut to, 4)?;
+        to.finish()?;
+        crate::tell(format_args!("left {locked}"));
+        return Ok((0, locked));
+    }
     if keys.is_empty() {
-        return Err(format!("{} locked, and no key in the app opens {}", if locked == 1 { "1 file is".into() } else { format!("{locked} files are") }, if locked == 1 { "it" } else { "them" }));
+        let one = locked == 1;
+        if crate::cipher::NO_START.load(Relaxed) {
+            return Err(format!("{} locked. found the right key, but nothing proves how the file starts (the iv), so it's not getting saved", if one { "1 file is".into() } else { format!("{locked} files are") }));
+        }
+        return Err(format!("{} locked, and no key in the app opens {}", if one { "1 file is".into() } else { format!("{locked} files are") }, if one { "it" } else { "them" }));
     }
     if folder {
         let mut to = Folder::new(out)?;
@@ -307,18 +378,38 @@ fn find_keys(samples: &Samples, code: &[Code], verbose: bool) -> Vec<Key> {
         ("strings its code makes", Box::new(|| made_keys(code, stop))),
         ("bytes in its libraries", Box::new(|| byte_keys(code).into_iter().copied().collect())),
     ];
+    // aes and so on first, that's what most apps use. it's also the only thing that opens files with odd names
+    if samples.keys().any(|k| k != GODOT) {
+        crate::at(2, 0.0, "collecting everything that could be a key");
+        let arrays: Vec<&[u8]> = code.iter().filter(|c| ext(&c.name) == "dex").flat_map(|c| keys::dex_arrays(&c.bytes)).collect();
+        let text = code.iter().flat_map(|c| match ext(&c.name) {
+            "dex" => keys::dex_strings(&c.bytes),
+            "so" => data_of(&c.bytes).into_iter().flat_map(keys::c_strings).collect(),
+            _ => keys::c_strings(&c.bytes),
+        });
+        let k = keys::from_strings(text, &arrays);
+        println!("trying {} keys from strings with aes, des, rc4 and xor", k.sized.len() + k.raw.len());
+        found.extend(plain_keys(samples, &k.sized, &k, stop, verbose));
+        if samples.iter().any(|(kind, v)| kind != GODOT && !any_opens(&found, v)) {
+            let mut bytes: Vec<Vec<u8>> = byte_keys::<16>(code).into_iter().map(|k| k.to_vec()).collect();
+            bytes.extend(byte_keys::<32>(code).into_iter().map(|k| k.to_vec()));
+            println!("trying {} keys from bytes in its libraries", bytes.len());
+            let left = samples.iter().filter(|(_, v)| !any_opens(&found, v)).map(|(k, v)| (k.clone(), v.clone())).collect();
+            found.extend(plain_keys(&left, &bytes, &k, stop, verbose));
+        }
+    }
     // one kind of file usually has the same key as the rest
-    let open = |found: &[Key], v: &[(String, Vec<u8>)]| v.iter().any(|(n, b)| found.iter().any(|k| k.open(n, b).is_some()));
+    let open = any_opens;
     for (way, (what, make)) in ways.iter().enumerate() {
-        let start = way as f32 / ways.len() as f32;
-        let left: Vec<_> = samples.iter().filter(|(kind, v)| *kind != GODOT && !open(&found, v)).map(|x| x.1).collect();
+        let start = 0.5 + way as f32 / ways.len() as f32 / 2.0;
+        let left: Vec<_> = samples.iter().filter(|(kind, v)| as_named(kind, b"").is_some() && !open(&found, v)).map(|x| x.1).collect();
         if left.is_empty() || Instant::now() > stop {
             break;
         }
         crate::at(2, start, format_args!("looking for {what}"));
         let keys = make();
         println!("trying {} {what}", keys.len());
-        let (mut nth, each) = (0.0, 1.0 / ways.len() as f32 / left.iter().map(|v| v.len()).sum::<usize>() as f32);
+        let (mut nth, each) = (0.0, 0.5 / ways.len() as f32 / left.iter().map(|v| v.len()).sum::<usize>() as f32);
         for v in left {
             for (name, b) in v {
                 let part = (start + nth * each, each);
@@ -336,6 +427,39 @@ fn find_keys(samples: &Samples, code: &[Code], verbose: bool) -> Vec<Key> {
                     found.push(k);
                 }
             }
+        }
+    }
+    found
+}
+
+fn any_opens(found: &[Key], v: &[(String, Vec<u8>)]) -> bool {
+    v.iter().any(|(n, b)| found.iter().any(|k| k.open(n, b).is_some()))
+}
+
+/// tries keys with every normal cipher on every kind of file
+fn plain_keys(samples: &Samples, sized: &[Vec<u8>], all: &keys::Keys, stop: Instant, verbose: bool) -> Vec<Key> {
+    let mut found: Vec<Key> = vec![];
+    // start values get made the same way as keys. most people just leave it all zeros
+    let ivs: Vec<Vec<u8>> = [vec![0; 16], vec![0; 8]].into_iter().chain(all.sized.iter().filter(|k| k.len() <= 16).cloned()).collect();
+    for (name, b) in samples.iter().filter(|(k, _)| *k != GODOT).flat_map(|x| x.1) {
+        if any_opens(&found, &[(name.clone(), b.clone())]) || Instant::now() > stop {
+            continue;
+        }
+        let raw = is_text(b).then(|| unbase64(b.trim_ascii())).flatten();
+        let coded = raw.is_some();
+        let s = Sample { name, b: raw.as_deref().unwrap_or(b) };
+        let done = |cipher| Key::Plain { cipher, coded };
+        // one byte for the whole file is a classic too
+        let single: Vec<Vec<u8>> = (1..=255u8).map(|x| vec![x]).collect();
+        let hit = hunt(&single, stop, (0.0, 0.0), &|k| s.try_raw(k).filter(|c| c.mode == Mode::Xor).map(done))
+            .or_else(|| hunt(&all.raw, stop, (0.0, 0.1), &|k| s.try_raw(k).map(done)))
+            .or_else(|| hunt(sized, stop, (0.1, 0.4), &|k| s.try_sized(k, &ivs).map(done)));
+        if let Some(k) = hit {
+            println!("found it: {}", k.name());
+            if verbose {
+                println!("  opens {name}");
+            }
+            found.push(k);
         }
     }
     found

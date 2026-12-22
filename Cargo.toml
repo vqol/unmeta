@@ -8,6 +8,7 @@ description = "Recovers encrypted IL2CPP metadata by letting the game decrypt it
 
 [dependencies]
 aes = "0.8"
+des = "0.8"
 md-5 = "0.10"
 memmap2 = "0.9"
 miniz_oxide = "0.9"
