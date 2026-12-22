@@ -5,6 +5,8 @@ use crate::elf::{Elf, IMPORT_BASE, LOAD_BASE};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Instant;
+use miniz_oxide::inflate::stream::{inflate, InflateState};
+use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 use unicorn_engine::{Arch, Context, HookType, Mode, Prot, RegisterARM64 as R, Unicorn};
 
 const STACK: u64 = 0x6000_0000_0000;
@@ -18,6 +20,9 @@ const MAX_HEAP: u64 = 512 << 20;
 /// first fake fd. FILE* and AAsset* use the same numbers, nobody looks inside those
 const FILES: u64 = 0x100;
 const FAIL: u64 = u64::MAX;
+/// our own import, funcs we call for the game return to it
+const BACK: &str = "@back";
+const SAVED: [R; 13] = [R::X19, R::X20, R::X21, R::X22, R::X23, R::X24, R::X25, R::X26, R::X27, R::X28, R::X29, R::LR, R::SP];
 
 /// blocks a func gets to ask for the file before we move on
 const LOADER_BLOCKS: u64 = 200_000;
@@ -61,6 +66,10 @@ struct State {
     /// read position per open file, index = fd - FILES
     files: Vec<u64>,
     sizes: HashMap<u64, u64>,
+    /// open zlib streams by where the game keeps its struct
+    unzips: HashMap<u64, Box<InflateState>>,
+    /// who to go back to once a func that android was asked to call is done: x19-x29, lr, sp
+    back: Vec<Vec<u64>>,
     /// just checking who asks for the file, stop as soon as someone does
     scouting: bool,
     /// answer the first func that gets passed the name, not just the file api
@@ -222,6 +231,111 @@ fn alloc(uc: &mut Unicorn<State>, n: u64, align: u64) -> u64 {
     p
 }
 
+/// run a func the game handed to android. nothing runs side by side in here, a thread just runs right away
+fn call(uc: &mut Unicorn<State>, f: u64, arg: u64) {
+    let regs = SAVED.iter().map(|r| uc.reg_read(*r).unwrap_or(0)).collect();
+    let s = uc.get_data_mut();
+    s.back.push(regs);
+    let at = IMPORT_BASE + (s.imports.len() as u64 - 1) * 16;
+    if s.back.len() > 64 {
+        s.note = "too many threads inside threads".into();
+        let _ = uc.emu_stop();
+        return;
+    }
+    for (r, v) in [(R::X0, arg), (R::LR, at), (R::PC, f)] {
+        let _ = uc.reg_write(r, v);
+    }
+}
+
+fn back(uc: &mut Unicorn<State>) {
+    if let Some(regs) = uc.get_data_mut().back.pop() {
+        for (r, v) in SAVED.iter().zip(regs) {
+            let _ = uc.reg_write(*r, v);
+        }
+    }
+    ret(uc, 0);
+}
+
+fn read_int(uc: &Unicorn<State>, at: u64, n: usize) -> u64 {
+    let mut b = [0u8; 8];
+    let _ = uc.mem_read(at, &mut b[..n]);
+    u64::from_le_bytes(b)
+}
+
+/// android's own libz. games squash the file with it before or after encrypting
+fn zlib_import(uc: &mut Unicorn<State>, name: &str, [a, b, c, d]: [u64; 4]) -> Option<u64> {
+    const DATA_ERROR: u64 = -3i32 as u32 as u64;
+    const BUF_ERROR: u64 = -5i32 as u32 as u64;
+    Some(match name {
+        "uncompress" | "uncompress2" => {
+            let (room, n) = (read_int(uc, b, 8), if name == "uncompress" { d } else { read_int(uc, d, 8) });
+            let Some(v) = (n <= MAX_HEAP).then(|| uc.mem_read_as_vec(c, n as usize).ok()).flatten() else { return Some(DATA_ERROR) };
+            match miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&v, room.min(MAX_HEAP) as usize) {
+                Ok(x) => {
+                    put(uc, a, &x);
+                    put(uc, b, &(x.len() as u64).to_le_bytes());
+                    0
+                }
+                Err(_) => DATA_ERROR,
+            }
+        }
+        "inflateInit_" | "inflateInit2_" => {
+            // negative = no header. gzip (16+) isn't done yet
+            let bits = if name == "inflateInit_" { 15 } else { b as i32 };
+            if bits > 47 || (16..32).contains(&bits) {
+                return Some(-2i32 as u32 as u64);
+            }
+            let s = uc.get_data_mut();
+            if s.unzips.len() < 64 {
+                s.unzips.insert(a, InflateState::new_boxed(if bits < 0 { DataFormat::Raw } else { DataFormat::Zlib }));
+            }
+            put(uc, a + 16, &[0; 8]);
+            put(uc, a + 40, &[0; 8]);
+            0
+        }
+        "inflate" => {
+            // z_stream: next_in, avail_in (4 bytes), total_in, next_out, avail_out (4 bytes), total_out
+            let [src, n, total_in, dst, room, total_out] = [(0, 8), (8, 4), (16, 8), (24, 8), (32, 4), (40, 8)].map(|(o, n)| read_int(uc, a + o, n));
+            let Some(mut z) = uc.get_data_mut().unzips.remove(&a) else { return Some(-2i32 as u32 as u64) };
+            let v = if n <= MAX_HEAP { uc.mem_read_as_vec(src, n as usize).unwrap_or_default() } else { vec![] };
+            // zlib can't grow anything more than ~1000x, so don't make room for more than that
+            let mut out = vec![0; room.min(v.len() as u64 * 1032 + 0x10000) as usize];
+            // miniz takes a break every 32 KB, real zlib only stops when it's out of input or room
+            let (mut i, mut o) = (0, 0);
+            let status = loop {
+                let r = inflate(&mut z, &v[i..], &mut out[o..], MZFlush::None);
+                i += r.bytes_consumed;
+                o += r.bytes_written;
+                match r.status {
+                    Ok(MZStatus::Ok) if r.bytes_consumed + r.bytes_written > 0 && i < v.len() && o < out.len() => {}
+                    // ran dry, but not on the first go
+                    Err(MZError::Buf) if i + o > 0 => break Ok(MZStatus::Ok),
+                    x => break x,
+                }
+            };
+            uc.get_data_mut().unzips.insert(a, z);
+            let (i, o) = (i as u64, o as u64);
+            put(uc, dst, &out[..o as usize]);
+            for (at, x) in [(0, src + i), (16, total_in + i), (24, dst + o), (40, total_out + o)] {
+                put(uc, a + at, &x.to_le_bytes());
+            }
+            put(uc, a + 8, &((n - i) as u32).to_le_bytes());
+            put(uc, a + 32, &((room - o) as u32).to_le_bytes());
+            match status {
+                Ok(MZStatus::StreamEnd) => 1,
+                Ok(_) => 0,
+                Err(MZError::Buf) => BUF_ERROR,
+                Err(_) => DATA_ERROR,
+            }
+        }
+        "inflateEnd" => {
+            uc.get_data_mut().unzips.remove(&a);
+            0
+        }
+        _ => return None,
+    })
+}
+
 /// call before writing file bytes from off to dst
 fn track(uc: &mut Unicorn<State>, dst: u64, off: u64, len: u64, soft: bool) {
     let cs = &uc.get_data().copies;
@@ -351,7 +465,20 @@ fn import(uc: &mut Unicorn<State>, addr: u64) {
             let _ = uc.emu_stop();
             return;
         }
-        _ => file_import(uc, &name, [a, b, c, d]).unwrap_or(0),
+        "pthread_create" => {
+            put(uc, a, &1u64.to_le_bytes());
+            return call(uc, c, d);
+        }
+        "pthread_once" => {
+            if read_int(uc, a, 4) != 0 {
+                return ret(uc, 0);
+            }
+            put(uc, a, &2u32.to_le_bytes());
+            return call(uc, b, 0);
+        }
+        // a thread can quit from anywhere
+        BACK | "pthread_exit" => return back(uc),
+        _ => file_import(uc, &name, [a, b, c, d]).or_else(|| zlib_import(uc, &name, [a, b, c, d])).unwrap_or(0),
     };
     if uc.get_data().scouting && uc.get_data().asked.is_some() {
         let _ = uc.emu_stop();
@@ -476,7 +603,7 @@ fn er(x: unicorn_engine::uc_error) -> String {
 /// everything mapped, args set, ready to jump somewhere
 fn machine<'a>(e: &Elf, meta: &[u8]) -> Result<Unicorn<'a, State>, String> {
     let st = State {
-        imports: e.imports.clone(),
+        imports: e.imports.iter().cloned().chain([BACK.to_string()]).collect(),
         funcs: e.funcs.iter().map(|f| f.0 + LOAD_BASE).collect(),
         meta: meta.into(),
         heap: HEAP,
@@ -487,6 +614,8 @@ fn machine<'a>(e: &Elf, meta: &[u8]) -> Result<Unicorn<'a, State>, String> {
         read_at: None,
         wrote: false,
         sizes: HashMap::new(),
+        unzips: HashMap::new(),
+        back: vec![],
         scouting: false,
         shortcut: true,
         blocks: 0,
@@ -499,7 +628,7 @@ fn machine<'a>(e: &Elf, meta: &[u8]) -> Result<Unicorn<'a, State>, String> {
     let mut uc = Unicorn::new_with_data(Arch::ARM64, Mode::LITTLE_ENDIAN, st).map_err(er)?;
     uc.mem_map(LOAD_BASE, e.image.len() as u64, Prot::ALL).map_err(er)?;
     uc.mem_write(LOAD_BASE, &e.image).map_err(er)?;
-    let imp = page(e.imports.len() as u64 * 16 + 16);
+    let imp = page(e.imports.len() as u64 * 16 + 32);
     for (a, n) in [(STACK, STACK_SZ), (TLS, 0x1000), (ARGS, 0x10000), (META, page(meta.len() as u64) + 0x1000), (HEAP, MAX_HEAP), (IMPORT_BASE, imp), (DONE, 0x1000)] {
         uc.mem_map(a, n, Prot::ALL).map_err(er)?;
     }
@@ -580,6 +709,8 @@ impl<'a> Emu<'a> {
         s.heap = self.heap;
         s.asked = None;
         s.copies.clear();
+        s.unzips.clear();
+        s.back.clear();
         s.files.clear();
         let heap = s.heap;
         s.sizes.retain(|at, _| *at < heap); // constructors' buffers are still there
