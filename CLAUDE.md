@@ -49,6 +49,7 @@ already have the two files and the loader needs another lib? add those `.so` fil
 | `src/code.rs` | the output folder: safe names, copies the code that wasn't locked |
 | `src/dex.rs` | `.dex` to a readable listing. a disassembler, not a decompiler |
 | `src/lib.rs` | the whole cli (`run`): args, tries runs cheapest first, stitches decrypted pieces together, decides if it's good enough. `main.rs` just calls it |
+| `assets/tiles.py` | draws the moving tiles at the top of the readme |
 | `desktop/` | the window (egui). starts itself again as the cli, so a bad game can't take it down. `viewer.rs` is the file viewer |
 | `install.sh` | the installer. has to run on bash 3.2, macs still come with that. the logo in it is `assets/logo.svg` as characters |
 | `android/` | the phone app: plain java around the same cli. no gradle, `build.sh` does it all. `Viewer.java` is the file viewer |
@@ -114,6 +115,7 @@ github actions:
 ## talking to the owner
 
 - talk like them: lowercase, short, casual, no corporate stuff
+- every message ends with the phases: how many are done, and how far the one being worked on is
 - eli5. plain words, what it means for them first. if a hard word has to be in there, say what it is
 
 ## commits
