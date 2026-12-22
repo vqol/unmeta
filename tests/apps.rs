@@ -56,6 +56,32 @@ fn encrypted_scripts() {
     }
 }
 
+/// normal apps that hide a file, one for every way we know
+#[test]
+fn any_app() {
+    let kinds = ["ecb", "cbc", "cbc_256", "iv_in_front", "hidden_dex", "array", "gcm", "des", "des3", "rc4", "xor", "in_resources", "in_lib"];
+    let bad: Vec<String> = kinds.iter().filter_map(|k| std::panic::catch_unwind(|| exact(&format!("any_{k}"))).err().map(|_| k.to_string())).collect();
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
+/// most of the file comes out right with any iv. most isn't good enough
+#[test]
+fn right_key_but_no_iv() {
+    for kind in ["any_unknown_iv", "any_unknown_iv_text"] {
+        let said = unlock(&fake(kind)).unwrap_err();
+        assert!(said.contains("error: 1 file is locked"), "{kind}: {said}");
+    }
+    assert!(unlock(&fake("any_unknown_iv_text")).unwrap_err().contains("found the right key"));
+}
+
+/// a file nobody knows can look encrypted and just be squashed or so. no reason to keep the code back
+#[test]
+fn looks_locked_but_who_knows() {
+    let (_, got, said) = folder("any_no_key", &["--ui"]);
+    assert_eq!(got.into_keys().collect::<Vec<_>>(), ["classes.dex", "lib/arm64-v8a/libthing.so"]);
+    assert!(said.contains("@left 1\n"), "{said}");
+}
+
 /// real exports, unlocked ones came out of godot too
 #[test]
 fn godot() {

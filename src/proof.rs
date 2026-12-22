@@ -1,0 +1,195 @@
+//! is this really a file, or noise from a wrong key? only says yes when there's no doubt
+use crate::apk::{crc32, ext, is_text};
+use crate::elf::u32at;
+use md5::Digest;
+use sha1::Sha1;
+
+/// starts of files everybody knows. enough to say "this isn't encrypted", not enough to prove a key
+pub fn familiar(b: &[u8]) -> bool {
+    const STARTS: [&[u8]; 49] = [
+        b"\x89PNG", b"\xff\xd8\xff", b"GIF8", b"RIFF", b"OggS", b"ID3", b"fLaC", b"PK\x03\x04", b"PK\x05\x06", b"\x1f\x8b", b"\x78\x01", b"\x78\x5e", b"\x78\x9c", b"\x78\xda",
+        b"\xfd7zXZ", b"BZh", b"7z\xbc\xaf", b"Rar!", b"\x28\xb5\x2f\xfd", b"\x04\x22\x4d\x18", b"\x5d\0\0", b"wOFF", b"wOF2", b"OTTO", b"ttcf", b"\0\x01\0\0", b"\x1a\x45\xdf\xa3", b"\xabKTX",
+        b"PVR\x03", b"DDS ", b"\x7fELF", b"dex\n", b"\x03\0\x08\0", b"%PDF", b"SQLite", b"Unity", b"GDPC", b"\xff\xf3", b"\xff\xfb", b"\xff\xf1", b"BM", b"glTF", b"\xc6\x1f\xbc\x03",
+        b"\0asm", b"\x1bL", b"MZ", b"\x02\0\x0c\0", b"MThd", b"OBB\0",
+    ];
+    STARTS.iter().any(|s| b.starts_with(s)) || matches!(b.get(4..8), Some(b"ftyp" | b"TFL3")) || is_text(b)
+}
+
+/// could these first bytes be the start of a normal file? quick, lets a few wrong ones through
+pub fn starts_ok(b: &[u8]) -> bool {
+    let n = b.len().min(4);
+    matches!(&b[..n], b"PK\x03\x04" | b"\x89PNG" | b"dex\n" | b"\x7fELF" | b"SQLi" | b"RIFF" | b"OggS" | b"\0asm") || b.starts_with(b"\xff\xd8\xff") || b.starts_with(&[0x1f, 0x8b, 8])
+        || b.iter().all(|c| *c >= 32 && *c != 127 || b"\t\r\n".contains(c))
+}
+
+/// formats that carry their own proof, or as good as
+fn checks_out(b: &[u8]) -> bool {
+    let len = |at: usize| u32at(b, at) as usize;
+    match b.get(..4) {
+        // checksum and hash over the whole thing
+        Some(b"dex\n") => len(32) == b.len() && u32at(b, 8) == adler32(&b[12..]) && b.get(12..32) == Some(&Sha1::digest(&b[32..])[..]),
+        Some(b"PK\x03\x04") => crate::apk::zip_is_whole(b),
+        Some(b"\x89PNG") => {
+            let mut at = 8usize;
+            while let Some(h) = b.get(at..at + 8) {
+                let n = u32::from_be_bytes(h[..4].try_into().unwrap()) as usize;
+                let Some(chunk) = b.get(at + 4..(at + 8).saturating_add(n)) else { return false };
+                if b.get(at + 8 + n..at + 12 + n) != Some(&crc32(chunk).to_be_bytes()[..]) {
+                    return false;
+                }
+                at += n + 12;
+                if &h[4..] == b"IEND" {
+                    return at == b.len();
+                }
+            }
+            false
+        }
+        Some(b"RIFF") => len(4) + 8 == b.len() && matches!(b.get(8..12), Some(b"WEBP" | b"WAVE")),
+        Some(b"SQLi") => {
+            let page = b.get(16..18).map_or(0, |p| u16::from_be_bytes([p[0], p[1]]) as usize);
+            let page = if page == 1 { 65536 } else { page };
+            b.starts_with(b"SQLite format 3\0") && page >= 512 && b.len().is_multiple_of(page)
+        }
+        Some(b"\x7fELF") => b.get(4..7).is_some_and(|x| matches!(x, [1 | 2, 1, 1])) && b.get(8..16) == Some(&[0; 8]) && b.get(16..18) == Some(&[3, 0]),
+        Some([0xff, 0xd8, 0xff, _]) => b.ends_with(&[0xff, 0xd9]) && matches!(b.get(6..10), Some(b"JFIF" | b"Exif")),
+        Some([0x1f, 0x8b, 8, _]) => crate::unlock::gunzip(b).is_some(),
+        _ => false,
+    }
+}
+
+fn adler32(b: &[u8]) -> u32 {
+    let (mut x, mut y) = (1u32, 0u32);
+    for c in b.chunks(5552) {
+        c.iter().for_each(|v| {
+            x += *v as u32;
+            y += x;
+        });
+        (x, y) = (x % 65521, y % 65521);
+    }
+    y << 16 | x
+}
+
+/// the whole thing has to be json, one letter off in the wrong place and it isn't
+pub fn is_json(b: &[u8]) -> bool {
+    let space = |mut i: usize| {
+        while b.get(i).is_some_and(|c| b" \t\r\n".contains(c)) {
+            i += 1;
+        }
+        i
+    };
+    let string = |mut i: usize| -> Option<usize> {
+        loop {
+            match b.get(i)? {
+                b'"' => return Some(i + 1),
+                b'\\' if b"\"\\/bfnrtu".contains(b.get(i + 1)?) => i += 2,
+                32.. => i += 1,
+                _ => return None,
+            }
+        }
+    };
+    // what we're inside of. a list so a million brackets can't run us out of stack
+    let mut open: Vec<u8> = vec![];
+    let mut i = space(0);
+    if !matches!(b.get(i), Some(b'{' | b'[')) || std::str::from_utf8(b).is_err() {
+        return false;
+    }
+    loop {
+        // a value starts here
+        i = space(i);
+        let next = match b.get(i) {
+            Some(b'{') => {
+                open.push(b'{');
+                i = space(i + 1);
+                if b.get(i) == Some(&b'}') { Some(i) } else { key(b, i, &space, &string).map(|x| { i = x; 0 }) }
+            }
+            Some(b'[') => {
+                open.push(b'[');
+                i = space(i + 1);
+                Some(if b.get(i) == Some(&b']') { i } else { 0 })
+            }
+            Some(b'"') => string(i + 1),
+            Some(b't') if b[i..].starts_with(b"true") => Some(i + 4),
+            Some(b'n') if b[i..].starts_with(b"null") => Some(i + 4),
+            Some(b'f') if b[i..].starts_with(b"false") => Some(i + 5),
+            Some(b'-' | b'0'..=b'9') => {
+                let n = b[i..].iter().take_while(|c| b"+-.eE0123456789".contains(c)).count();
+                std::str::from_utf8(&b[i..i + n]).unwrap().parse::<f64>().is_ok().then_some(i + n)
+            }
+            _ => None,
+        };
+        match next {
+            None => return false,
+            Some(0) => continue,
+            Some(x) => i = x,
+        }
+        // and ends here, maybe with everything around it
+        loop {
+            i = space(i);
+            match (b.get(i), open.last()) {
+                (None, None) => return true,
+                (Some(b'}'), Some(b'{')) | (Some(b']'), Some(b'[')) => {
+                    open.pop();
+                    i += 1;
+                }
+                (Some(b','), Some(b'[')) => {
+                    i += 1;
+                    break;
+                }
+                (Some(b','), Some(b'{')) => match key(b, space(i + 1), &space, &string) {
+                    Some(x) => {
+                        i = x;
+                        break;
+                    }
+                    None => return false,
+                },
+                _ => return false,
+            }
+        }
+    }
+}
+
+/// `"name":`, gives back where the value starts
+fn key(b: &[u8], i: usize, space: &dyn Fn(usize) -> usize, string: &dyn Fn(usize) -> Option<usize>) -> Option<usize> {
+    let i = space((b.get(i)? == &b'"').then(|| string(i + 1)).flatten()?);
+    (b.get(i)? == &b':').then_some(i + 1)
+}
+
+/// every tag that opens closes again
+fn is_xml(b: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(b) else { return false };
+    let s = s.trim_start_matches('\u{feff}').trim();
+    if !s.starts_with("<?xml ") {
+        return false;
+    }
+    let mut open = vec![];
+    let mut some = false;
+    for part in s.split('<').skip(1) {
+        let Some((tag, _)) = part.split_once('>') else { return part.starts_with("!--") };
+        let name = tag.trim_start_matches('/').split([' ', '\t', '\r', '\n', '/']).next().unwrap_or("");
+        match tag.as_bytes().first() {
+            Some(b'?' | b'!') => {}
+            Some(b'/') => if open.pop() != Some(name) { return false },
+            Some(c) if c.is_ascii_alphabetic() || *c == b'_' => {
+                some = true;
+                if !tag.ends_with('/') {
+                    open.push(name);
+                }
+            }
+            _ => return false,
+        }
+    }
+    some && open.is_empty()
+}
+
+/// strict = something in it could be a few letters off (wrong start value, xor), so just being text isn't enough
+pub fn proven(name: &str, b: &[u8], strict: bool) -> bool {
+    if b.len() < 16 {
+        return false;
+    }
+    // json has to be json, whatever else it could pass as
+    if checks_out(b) || is_json(b) || is_xml(b) {
+        return true;
+    }
+    // random bytes are text about 1 in 3 times each, so 40 in a row never happens
+    !strict && b.len() >= 40 && is_text(b) && ext(name) != "json"
+}
