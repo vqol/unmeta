@@ -1,19 +1,28 @@
 name: test
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
 permissions:
   contents: read
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             target
-          key: ${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-debug
       - run: sudo apt-get update && sudo apt-get install -y clang lld cmake
+      - run: cargo clippy --release --locked --all-targets -- -D warnings
       - run: tests/samples.sh "$RUNNER_TEMP/samples"
-      - run: UNMETA_SAMPLES="$RUNNER_TEMP/samples" cargo test --release
+      - run: UNMETA_SAMPLES="$RUNNER_TEMP/samples" cargo test --release --locked
+      # slower, but panics on number overflows that release quietly wraps
+      - run: cargo test --locked
