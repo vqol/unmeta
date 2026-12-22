@@ -741,7 +741,8 @@ impl<'a> Emu<'a> {
             watch(&mut uc)?;
         }
         // null deref after the decrypt is fine, rest of il2cpp isn't set up
-        let end = uc.emu_start(LOAD_BASE + entry, DONE, if how.watch { 240_000_000 } else { 60_000_000 }, 0);
+        // microseconds. real ones take a second or two, a broken one can fill all the memory one byte at a time
+        let end = uc.emu_start(LOAD_BASE + entry, DONE, if how.watch { 60_000_000 } else { 20_000_000 }, 0);
         let raw_pc = uc.reg_read(R::PC).unwrap_or(0);
         let pc = if raw_pc >= LOAD_BASE && raw_pc < LOAD_BASE + self.e.image.len() as u64 { raw_pc - LOAD_BASE } else { raw_pc };
         let s = uc.get_data();
