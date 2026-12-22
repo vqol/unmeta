@@ -8,10 +8,10 @@ use std::process::{Child, Command, Stdio};
 use std::{env, fs};
 
 /// where brew and people put things. an app started from the dock on a mac doesn't get the PATH a terminal has
-const PLACES: [&str; 4] = ["/opt/homebrew/bin", "/usr/local/bin", "/home/linuxbrew/.linuxbrew/bin", "/usr/bin"];
+pub const PLACES: [&str; 4] = ["/opt/homebrew/bin", "/usr/local/bin", "/home/linuxbrew/.linuxbrew/bin", "/usr/bin"];
 
 /// where the installers put java, jadx and ghidra
-fn ours(what: &str) -> Option<PathBuf> {
+pub fn ours(what: &str) -> Option<PathBuf> {
     let d = if cfg!(windows) { PathBuf::from(env::var_os("LOCALAPPDATA")?).join("unmeta/tools") } else { PathBuf::from(env::var_os("HOME")?).join(".unmeta-tools") };
     Some(d.join(what)).filter(|p| p.is_dir())
 }
