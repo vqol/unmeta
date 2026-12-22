@@ -71,7 +71,7 @@ fn unpack<'a>(e: &Entry<'a>, total: &mut usize) -> Result<Cow<'a, [u8]>, String>
     let out = match e.method {
         8 => miniz_oxide::inflate::decompress_to_vec_with_limit(e.data, e.size).ok().map(Cow::Owned),
         // junk method but the size didn't change = it isn't packed at all
-        _ => (e.data.len() == e.size).then(|| Cow::Borrowed(e.data)),
+        _ => (e.data.len() == e.size).then_some(Cow::Borrowed(e.data)),
     };
     // an apk inside has its own checksums for everything we take out of it
     out.filter(|x| x.len() == e.size && (e.name.ends_with(b".apk") || crc32(x) == e.crc)).ok_or(format!("{name} is damaged inside the apk"))

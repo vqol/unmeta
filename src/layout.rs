@@ -206,7 +206,7 @@ impl<'a> View<'a> {
             "genericMethodFunctions" => self.points(name, "spec", self.generic_methods()),
             "genericMethodFunctionsAdjusted" => self.points(name, "spec", self.generic_methods()) && self.points(name, "adjustor", self.count(name)),
             "invokerIndices" => self.count(name) == self.count("methods"),
-            "attributeData" => !self.t.counts || self.sec(name).len() % 4 == 0,
+            "attributeData" => !self.t.counts || self.sec(name).len().is_multiple_of(4),
             "rgctxRanges" => self.count(name) == self.end("images", "rgctx", "rgctxCount"),
             "rgctxValues" => self.count(name) == self.end("rgctxRanges", "start", "count"),
             "staticConstructors" => self.count(name) == self.sum("images", "staticCtorCount") && self.points(name, "type", self.count("typeDefinitions")),
@@ -310,6 +310,9 @@ const MAX_NODES: usize = 3_000_000;
 /// full checks are slow on big files
 const MAX_VERIFIED: usize = 2_000;
 
+/// (section, rows it has to have)
+type Need = (&'static str, usize);
+
 /// one way to fill a section, not caring about the other sections yet
 struct Pick {
     /// padding before it
@@ -342,7 +345,7 @@ struct Search<'a> {
     /// section -> every shape its rows can have
     shapes: Vec<Vec<Sec>>,
     /// types table (offset, size, index sizes) -> rows it needs in the sections it points at
-    needs: HashMap<(usize, usize, Sizes), Vec<(&'static str, usize)>>,
+    needs: HashMap<(usize, usize, Sizes), Vec<Need>>,
 }
 
 /// every way to fill in the index sizes this section still needs. only the ones that add up to `stride`, if given
