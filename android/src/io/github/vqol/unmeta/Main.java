@@ -21,7 +21,7 @@ import java.util.zip.*;
 /** home: your apps. tap one: what's locked in it, unlock it, save it. and settings */
 public class Main extends Look {
     static final int PICK = 1, SAVE = 2;
-    enum Page { HOME, APP, SETTINGS }
+    enum Page { HOME, APP, SETTINGS, FILES, FILE }
 
     final Handler ui = new Handler(Looper.getMainLooper());
     final ExecutorService back = Executors.newSingleThreadExecutor(), icons = Executors.newFixedThreadPool(2);
@@ -46,8 +46,9 @@ public class Main extends Look {
     boolean unlocking, details, anyLocked;
     Steps steps;
     TextView head, sub, log;
-    LinearLayout actions, files;
+    LinearLayout actions;
     long started;
+    Viewer viewer;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -76,6 +77,8 @@ public class Main extends Look {
             case HOME -> showHome(false);
             case SETTINGS -> showSettings();
             case APP -> showApp();
+            case FILES -> viewer.showFolder(false);
+            case FILE -> viewer.showFile();
         }
     }
 
@@ -87,11 +90,17 @@ public class Main extends Look {
 
     @Override public void onBackPressed() { goBack(); }
 
+    void hideKeyboard() { ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(root.getWindowToken(), 0); }
+
     void goBack() {
         if (page == Page.HOME) {
             if (query.isEmpty()) { finish(); return; }
             query = "";
             home = null;
+        }
+        if (page == Page.FILES || page == Page.FILE) {
+            if (!viewer.goBack()) showApp();
+            return;
         }
         stop();
         showHome(true);
@@ -127,37 +136,8 @@ public class Main extends Look {
         top.addView(icon(R.drawable.tune, ink, "Settings", this::showSettings), dp(48), dp(48));
         v.addView(top);
 
-        LinearLayout box = line();
-        box.setBackground(round(card, 28));
-        box.setPadding(dp(16), 0, dp(4), 0);
-        box.addView(icon(R.drawable.search, dim, null, null), dp(24), dp(56));
-        EditText find = new EditText(this);
-        find.setText(query);
-        find.setHint("Search your apps");
-        find.setHintTextColor(dim);
-        find.setTextColor(ink);
-        find.setTextSize(16);
-        find.setTypeface(font(450));
-        find.setBackground(null);
-        find.setSingleLine();
-        find.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        find.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH | android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI);
-        find.setPadding(dp(12), 0, dp(8), 0);
-        box.addView(find, rest(dp(56)));
-        ImageView clear = icon(R.drawable.close, dim, "Clear search", () -> find.setText(""));
-        clear.setVisibility(query.isEmpty() ? View.GONE : View.VISIBLE);
-        box.addView(clear, dp(48), dp(48));
-        find.addTextChangedListener(new TextWatcher() {
-            public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
-            public void onTextChanged(CharSequence s, int a, int b, int c) {}
-            public void afterTextChanged(Editable s) {
-                query = s.toString().trim();
-                clear.setVisibility(s.length() == 0 ? View.GONE : View.VISIBLE);
-                filter();
-            }
-        });
         LinearLayout pad = col(16, 6, 0);
-        pad.addView(box);
+        pad.addView(search("Search your apps", query, s -> { query = s.trim(); filter(); }, null));
         filters = line();
         add(pad, filters, 12);
         v.addView(pad);
@@ -318,7 +298,7 @@ public class Main extends Look {
 
     void showSettings() {
         page = Page.SETTINGS;
-        ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(root.getWindowToken(), 0);
+        hideKeyboard();
         LinearLayout v = scrollPage("Settings");
         int gap = 14;
         add(cardIn(v, "Theme", null), choice(new String[]{"System", "Light", "Dark"}, prefs().getInt("theme", 0), k -> set("theme", k)), gap);
@@ -418,7 +398,7 @@ public class Main extends Look {
     void openApp(Apps.Item a) {
         stop();
         app = a;
-        ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(root.getWindowToken(), 0);
+        hideKeyboard();
         look();
     }
 
@@ -500,8 +480,6 @@ public class Main extends Look {
         add(v, c, 22);
         actions = col(0, 0, 0);
         add(v, actions, 14);
-        files = col(0, 0, 0);
-        add(v, files, 0);
         LinearLayout more = line();
         more.setMinimumHeight(dp(52));
         more.setBackground(round(0, 16));
@@ -569,7 +547,6 @@ public class Main extends Look {
         }
         state = now;
         actions.removeAllViews();
-        files.removeAllViews();
         switch (now) {
             case "looking" -> { head.setText("Looking inside"); sub.setText("Checking what this app is made with and what's locked."); }
             case "broken" -> { head.setText("Can't open this"); sub.setText(sentence(e.error)); action("Send log", false, this::sendLog); }
@@ -597,9 +574,11 @@ public class Main extends Look {
                 head.setText(nothing ? "Got the code" : e.left == 0 ? e.plain ? "Wasn't locked" : "Unlocked" : "Partly unlocked");
                 sub.setText((e.version != null ? "Metadata v" + e.version + ", every check passed. " : nothing ? "" : count(e.got.size(), "file") + " unlocked, every one checked. ")
                     + (e.left > 0 ? e.left + (e.left == 1 ? " is" : " are") + " still locked. " : "") + "The folder has " + count(e.files, "file") + ", " + size(folderSize(out())) + ".");
-                action("Save to Downloads", true, () -> back.execute(this::save));
+                action("Look through the files", true, () -> viewer.showFolder(false));
+                action("Save to Downloads", false, () -> back.execute(this::save));
                 action("Share", false, () -> back.execute(this::share));
-                list();
+                // gone on the next unlock, so it's made new every time
+                viewer = new Viewer(this, out(), e.got);
             }
             case "failed" -> {
                 head.setText("Couldn't unlock it");
@@ -626,23 +605,6 @@ public class Main extends Look {
         long n = in == null ? f.length() : 0;
         if (in != null) for (File x : in) n += folderSize(x);
         return n;
-    }
-
-    /** what's in the folder, biggest first */
-    void list() {
-        List<File> all = new ArrayList<>();
-        walk(out(), all);
-        all.sort((a, b) -> Long.compare(b.length(), a.length()));
-        LinearLayout c = cardIn(files, "In the folder", null);
-        for (File f : all.subList(0, Math.min(30, all.size()))) {
-            LinearLayout r = line();
-            TextView t = text(inside(f), 14, 430, ink);
-            t.setPadding(0, 0, dp(12), 0);
-            r.addView(t, rest(-2));
-            r.addView(text(size(f.length()), 14, 430, dim));
-            add(c, r, 8);
-        }
-        if (all.size() > 30) add(c, text("and " + (all.size() - 30) + " more", 14, 550, ink), 8);
     }
 
     static void walk(File d, List<File> into) {

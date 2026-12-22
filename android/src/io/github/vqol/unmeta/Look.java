@@ -6,8 +6,9 @@ import android.content.res.*;
 import android.graphics.*;
 import android.graphics.drawable.*;
 import android.os.*;
-import android.text.TextUtils;
+import android.text.*;
 import android.view.*;
+import android.view.inputmethod.EditorInfo;
 import android.widget.*;
 
 /** colors, type and the few building blocks every page is made of */
@@ -111,6 +112,45 @@ abstract class Look extends Activity {
         b.setPadding(dp(20), 0, dp(20), 0);
         b.setOnClickListener(v -> go.run());
         return b;
+    }
+
+    /** typed = on every letter, go = when they press search. either can be null */
+    LinearLayout search(String hint, String now, java.util.function.Consumer<String> typed, java.util.function.Consumer<String> go) {
+        LinearLayout box = line();
+        box.setBackground(round(card, 28));
+        box.setPadding(dp(16), 0, dp(4), 0);
+        box.addView(icon(R.drawable.search, dim, null, null), dp(24), dp(56));
+        EditText find = new EditText(this);
+        find.setTag("text");
+        find.setText(now);
+        find.setHint(hint);
+        find.setHintTextColor(dim);
+        find.setTextColor(ink);
+        find.setTextSize(16);
+        find.setTypeface(font(450));
+        find.setBackground(null);
+        find.setSingleLine();
+        find.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        find.setImeOptions(EditorInfo.IME_ACTION_SEARCH | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        find.setPadding(dp(12), 0, dp(8), 0);
+        box.addView(find, rest(dp(56)));
+        ImageView clear = icon(R.drawable.close, dim, "Clear search", () -> find.setText(""));
+        clear.setVisibility(now.isEmpty() ? View.GONE : View.VISIBLE);
+        box.addView(clear, dp(48), dp(48));
+        find.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            public void onTextChanged(CharSequence s, int a, int b, int c) {}
+            public void afterTextChanged(Editable s) {
+                clear.setVisibility(s.length() == 0 ? View.GONE : View.VISIBLE);
+                if (typed != null) typed.accept(s.toString());
+            }
+        });
+        // true = keep the keyboard, so pressing it again goes to the next one
+        if (go != null) find.setOnEditorActionListener((v, what, key) -> {
+            if (key == null || key.getAction() == KeyEvent.ACTION_DOWN) go.accept(find.getText().toString());
+            return true;
+        });
+        return box;
     }
 
     LinearLayout col(int side, int top, int bottom) {
