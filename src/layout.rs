@@ -384,6 +384,11 @@ fn never(s: &Sec) -> bool {
     s.name.starts_with("windowsRuntime")
 }
 
+/// the only other ones a real game leaves empty, even an empty project has something in the rest
+fn often_empty(s: &Sec) -> bool {
+    matches!(s.name, "typeInlineArrays" | "rgctxEntries")
+}
+
 impl Search<'_> {
     fn picks_at(&self, i: usize, at: usize, gap: usize, v: &mut Vec<Pick>) {
         let at = at + gap;
@@ -540,6 +545,11 @@ impl Search<'_> {
             *s = s.resize(&self.sizes);
         }
         let mut new = grade(self.b, &self.t, &self.cur);
+        // the size of a section might just not be in the header we got. then it looks empty, and either something slides into
+        // its place or the bytes before it swallow it. none of the checks can tell, so don't believe in empty ones
+        let ok = !self.t.secs.iter().zip(&self.cur).any(|(s, x)| x.1 == 0 && !never(s) && !often_empty(s));
+        new.checks.push(("no section is missing from the header", ok));
+        new.score.0 += !ok as usize;
         if self.t.counts && new.score.0 == 0 {
             let v = View { b: self.b, t: &self.t, l: &self.cur };
             // the other counts already took their slots
