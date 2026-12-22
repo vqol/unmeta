@@ -67,6 +67,10 @@ fn look(e: &Elf, s: u64, end: u64) -> Func {
             // real imports aren't a known func, but still count as a call
             f.calls.push(e.funcs.binary_search_by_key(&t, |x| x.0).unwrap_or(usize::MAX));
         }
+        // through a pointer, no telling where it goes. hooked and virtual funcs are always like that
+        if i & 0xffff_fc1f == 0xd63f_0000 {
+            f.calls.push(usize::MAX);
+        }
         // short backwards branch = tight loop (plain `b` too, -O0 tests at the top)
         let back = if i >> 24 == 0x54 || (i >> 25) & 0x3f == 0x1a {
             ((i << 8) as i32 >> 13) as i64
