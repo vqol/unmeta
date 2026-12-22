@@ -26,6 +26,7 @@ def aes(b,key,iv=None,name='aes',pad=True):   # openssl does the work, so it's n
     c=f'-{name}-{len(key)*8}-' if name=='aes' else '-des-ede3-'
     c=['openssl','enc','-e',c+('cbc' if iv else 'ecb') if name=='aes' or iv else '-des-ede3','-K',key.hex()]+(['-iv',iv.hex()] if iv else [])+([] if pad else ['-nopad'])
     return subprocess.run(c,input=b,capture_output=True,check=True).stdout
+def ctr(b,key,iv): return subprocess.run(['openssl','enc','-e',f'-aes-{len(key)*8}-ctr','-K',key.hex(),'-iv',iv.hex()],input=b,capture_output=True,check=True).stdout
 def gcm(b,key,nonce):
     e=lambda x: aes(x,key,pad=False); h=int.from_bytes(e(bytes(16)),'big'); n=-(-len(b)//16)
     ks=e(b''.join(nonce+(i+1).to_bytes(4,'big') for i in range(n+1))); c=bytes(x^y for x,y in zip(b,ks[16:])); y=0
@@ -46,6 +47,11 @@ WORDS=['hello world','Lcom/fake/Main;','onCreate','api_url','https://example.com
 NICE=json.dumps({'api':'https://example.com','items':[{'id':i,'name':f'thing {i}'} for i in range(20)]}).encode()
 chunk=lambda t,b: struct.pack('>I',len(b))+t+b+struct.pack('>I',zlib.crc32(t+b))
 PNG=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',8,8,8,0,0,0,0))+chunk(b'IDAT',zlib.compress(bytes(72)))+chunk(b'IEND',b'')
+# what every c# compiler puts in front of a dll, one section behind it
+DLL=bytes.fromhex('4d5a90000300000004000000ffff0000b800000000000000400000000000000000000000000000000000000000000000000000000000000000000000800000000e1fba0e00b409cd21b8014ccd21')+b'This program cannot be run in DOS mode.\r\r\n$'+bytes(7)
+DLL+=b'PE\0\0'+struct.pack('<HHIIIHH',0x14c,1,0,0,0,0xe0,0x2102)+b'\x0b\1'.ljust(0xe0,b'\0')+struct.pack('<8sIIII',b'.text',0x300,0x2000,0x400,0x200)+bytes(16); DLL=DLL.ljust(0x200,b'\0')+bytes((i*i>>3)&255 for i in range(0x400))
+LUA51=b'\x1bLua\x51\0\1\4\x08\4\x08\0'+struct.pack('<Q',6)+b'@a.lua'[:5]+b'\0'+bytes((i*7>>2)&255 for i in range(300))
+HERMES=bytes.fromhex('c61fbc03c103191f')+struct.pack('<I',96)+bytes(20)+struct.pack('<I',36+500+20)+bytes((i*5>>1)&255 for i in range(500)); HERMES+=hashlib.sha1(HERMES).digest()
 files,want=[('classes.dex',b'dex\n035\0'*99),('assets/readme.txt',b'hi')],[]
 if kind=='js':   # what cocos creator does: gzip, then xxtea
     files+=[(n,xxtea(gzip.compress(b),KEY)) for n,b in JS]; want=[(n[:-1],b) for n,b in JS]; so=('libcocos2djs.so',lib('-DKEY="%s"'%KEY.decode()))
@@ -76,6 +82,17 @@ elif kind.startswith('any_'):   # not a game, just an app that hides its files. 
     elif k=='hidden_dex': s=['some password']; d=dex(WORDS+['the real app']); hide('assets/core.dat',d,aes(d,hashlib.md5(s[0].encode()).digest(),bytes(16)))
     elif k=='array': arrays=[bytes((i*73+11)&255 for i in range(16)),IV]; hide('assets/logo.png',PNG,aes(PNG,arrays[0],arrays[1]))
     elif k=='gcm': s=['correct horse']; hide('assets/config.bin',NICE,gcm(NICE,hashlib.sha256(s[0].encode()).digest(),os.urandom(12)))
+    elif k=='ctr': s=['Zq8#kP2m!vR5tY7w']; r=os.urandom(15)+b'\xff'; hide('assets/config.bin',NICE,r+ctr(NICE,s[0].encode(),r))
+    elif k=='ctr_iv': s=['Zq8#kP2m!vR5tY7w',IV.decode()]; hide('assets/config.bin',NICE,ctr(NICE,s[0].encode(),IV))
+    elif k=='dll': s=['Zq8#kP2m!vR5tY7w',IV.decode()]; hide('assets/bin/Data/Managed/Assembly-CSharp.dll',DLL,aes(DLL,s[0].encode(),IV))
+    elif k=='dll_xor': s=['a longer xor key']; hide('assets/bin/Data/Managed/Assembly-CSharp.dll',DLL,bytes(c^s[0].encode()[i%16] for i,c in enumerate(DLL)))
+    elif k=='dll_unknown_iv': s=['Zq8#kP2m!vR5tY7w']; files.append(('assets/bin/Data/Managed/Assembly-CSharp.dll',aes(DLL,s[0].encode(),b'0123456789abcdeX')))
+    elif k=='lua': s=['Zq8#kP2m!vR5tY7w']; hide('assets/main.luac',LUA51,aes(LUA51,s[0].encode()))
+    elif k=='lua_close_iv':   # the app has an iv that's only wrong in the last byte. everything looks right, it isn't
+        s=['Zq8#kP2m!vR5tY7w','9f8e7d6c5b4a392_']; files.append(('assets/main.luac',aes(LUA51,s[0].encode(),IV)))
+    elif k=='hermes': s=['Zq8#kP2m!vR5tY7w',IV.decode()]; hide('assets/index.android.bundle',HERMES,aes(HERMES,s[0].encode(),IV))
+    elif k=='key_in_code': so=('libthing.so',lib('-DINLINE="k3y-0f-th3-g4m"')); hide('assets/config.json',NICE,aes(NICE,hashlib.md5(b'k3y-0f-th3-g4m').digest(),bytes(16)))
+    elif k=='long_key_in_code': so=('libthing.so',lib('-DPARTS','-O1')); hide('assets/config.json',NICE,aes(NICE,b'one-letter-at-a-time-32-letters!',bytes(16)))
     elif k=='des': s=['8bytekey']; x=b'<?xml version="1.0"?>\n<a>'+b'<b c="d"/>'*50+b'</a>\n'; hide('assets/layout.xml',x,aes(x,s[0].encode()*3,name='des'))
     elif k=='des3': s=['twentyfour bytes of key!']; hide('assets/config.json',NICE,aes(NICE,s[0].encode(),b'\1\2\3\4\5\6\7\x08',name='des')); arrays=[bytes(range(1,9))]
     elif k=='rc4': s=['rc4 password']; hide('assets/config.json',NICE,rc4(NICE,s[0].encode()))

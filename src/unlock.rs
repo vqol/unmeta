@@ -316,7 +316,7 @@ pub fn run(apks: &[impl Deref<Target = [u8]>], out: &Path, skip: bool, verbose: 
         }
         Ok(())
     })?;
-    let keys = find_keys(&samples, &code, verbose);
+    let keys = find_keys(&samples, &code, Instant::now() + Duration::from_secs(crate::max_time()), verbose);
     if keys.is_empty() && folder && !samples.keys().any(|k| sure(k)) {
         println!("{locked} file{} only {} encrypted, no key in the app opens {}", if locked == 1 { "" } else { "s" }, if locked == 1 { "looks" } else { "look" }, if locked == 1 { "it" } else { "them" });
         let mut to = Folder::new(out)?;
@@ -361,8 +361,7 @@ pub fn run(apks: &[impl Deref<Target = [u8]>], out: &Path, skip: bool, verbose: 
     }
 }
 
-fn find_keys(samples: &Samples, code: &[Code], verbose: bool) -> Vec<Key> {
-    let stop = Instant::now() + Duration::from_secs(crate::max_time());
+fn find_keys(samples: &Samples, code: &[Code], stop: Instant, verbose: bool) -> Vec<Key> {
     let mut found: Vec<Key> = vec![];
     if let Some(v) = samples.get(GODOT) {
         let keys = byte_keys(code);
@@ -370,62 +369,90 @@ fn find_keys(samples: &Samples, code: &[Code], verbose: bool) -> Vec<Key> {
         found.extend(v.iter().find_map(|(name, b)| hunt(&keys, stop, (0.0, 1.0), &|k| Some(Key::Godot(**k)).filter(|k| k.open(name, b).is_some()))));
         found.iter().for_each(|k| println!("found it: {}", k.name()));
     }
-    // (what we're trying, how to get them). cheap ones first, and only made when needed
-    type Make<'a> = Box<dyn Fn() -> Vec<[u8; 16]> + 'a>;
-    let ways: [(&str, Make); 4] = [
-        ("strings in the app", Box::new(|| text_keys(code, true))),
-        ("parts of strings", Box::new(|| text_keys(code, false))),
-        ("strings its code makes", Box::new(|| made_keys(code, stop))),
-        ("bytes in its libraries", Box::new(|| byte_keys(code).into_iter().copied().collect())),
-    ];
-    // aes and so on first, that's what most apps use. it's also the only thing that opens files with odd names
-    if samples.keys().any(|k| k != GODOT) {
-        crate::at(2, 0.0, "collecting everything that could be a key");
-        let arrays: Vec<&[u8]> = code.iter().filter(|c| ext(&c.name) == "dex").flat_map(|c| keys::dex_arrays(&c.bytes)).collect();
-        let text = code.iter().flat_map(|c| match ext(&c.name) {
-            "dex" => keys::dex_strings(&c.bytes),
-            "so" => data_of(&c.bytes).into_iter().flat_map(keys::c_strings).collect(),
-            _ => keys::c_strings(&c.bytes),
-        });
-        let k = keys::from_strings(text, &arrays);
-        println!("trying {} keys from strings with aes, des, rc4 and xor", k.sized.len() + k.raw.len());
-        found.extend(plain_keys(samples, &k.sized, &k, stop, verbose));
-        if samples.iter().any(|(kind, v)| kind != GODOT && !any_opens(&found, v)) {
-            let mut bytes: Vec<Vec<u8>> = byte_keys::<16>(code).into_iter().map(|k| k.to_vec()).collect();
-            bytes.extend(byte_keys::<32>(code).into_iter().map(|k| k.to_vec()));
-            println!("trying {} keys from bytes in its libraries", bytes.len());
-            let left = samples.iter().filter(|(_, v)| !any_opens(&found, v)).map(|(k, v)| (k.clone(), v.clone())).collect();
-            found.extend(plain_keys(&left, &bytes, &k, stop, verbose));
-        }
-    }
     // one kind of file usually has the same key as the rest
-    let open = any_opens;
-    for (way, (what, make)) in ways.iter().enumerate() {
-        let start = 0.5 + way as f32 / ways.len() as f32 / 2.0;
-        let left: Vec<_> = samples.iter().filter(|(kind, v)| as_named(kind, b"").is_some() && !open(&found, v)).map(|x| x.1).collect();
-        if left.is_empty() || Instant::now() > stop {
+    let left = |found: &[Key]| -> Samples { samples.iter().filter(|(kind, v)| *kind != GODOT && !any_opens(found, v)).map(|(k, v)| (k.clone(), v.clone())).collect() };
+    if left(&found).is_empty() {
+        return found;
+    }
+    crate::at(2, 0.0, "collecting everything that could be a key");
+    let arrays: Vec<&[u8]> = code.iter().filter(|c| ext(&c.name) == "dex").flat_map(|c| keys::dex_arrays(&c.bytes)).collect();
+    let text = code.iter().flat_map(|c| match ext(&c.name) {
+        "dex" => keys::dex_strings(&c.bytes),
+        "so" => data_of(&c.bytes).into_iter().flat_map(keys::c_strings).collect(),
+        _ => keys::c_strings(&c.bytes),
+    });
+    let mut all = keys::from_strings(text, &arrays);
+    // cheap ones first, and only made when needed. aes and so on before xxtea, that's what most apps use, and it's the
+    // only thing that opens files with odd names
+    for (way, what) in ["strings in the app", "parts of strings", "strings its code makes", "bytes in its libraries"].into_iter().enumerate() {
+        let now = left(&found);
+        if now.is_empty() || Instant::now() > stop {
             break;
         }
-        crate::at(2, start, format_args!("looking for {what}"));
-        let keys = make();
-        println!("trying {} {what}", keys.len());
-        let (mut nth, each) = (0.0, 0.5 / ways.len() as f32 / left.iter().map(|v| v.len()).sum::<usize>() as f32);
-        for v in left {
-            for (name, b) in v {
-                let part = (start + nth * each, each);
-                nth += 1.0;
-                if open(&found, v) {
-                    break;
+        let part = (way as f32 / 4.0, 0.125);
+        crate::at(2, part.0, format_args!("looking for {what}"));
+        let made = if way == 2 { made_strings(code, stop) } else { vec![] };
+        let sized = match way {
+            0 => std::mem::take(&mut all.sized),
+            2 => {
+                let k = keys::from_strings(made.iter().map(|s| &s[..]), &[]);
+                all.raw = k.raw;
+                k.sized
+            }
+            3 => byte_keys::<16>(code).into_iter().map(|k| k.to_vec()).chain(byte_keys::<32>(code).into_iter().map(|k| k.to_vec())).collect(),
+            _ => vec![],
+        };
+        if way == 0 {
+            // start values get made the same way as keys. most people just leave it all zeros
+            all.ivs = [vec![0; 16], vec![0; 8]].into_iter().chain(sized.iter().filter(|k| k.len() <= 16).cloned()).collect();
+        }
+        if way == 2 {
+            all.ivs.extend(sized.iter().filter(|k| k.len() <= 16).cloned());
+        }
+        if !sized.is_empty() {
+            println!("trying {} keys from {what} with aes, des, rc4 and xor", sized.len() + all.raw.len());
+            found.extend(plain_keys(&now, &sized, &all, stop, part, verbose));
+            // rc4 and xor don't get tried with raw bytes, everything fits those
+            all.raw.clear();
+        }
+        let now: Samples = left(&found).into_iter().filter(|(kind, _)| as_named(kind, b"").is_some()).collect();
+        if !now.is_empty() {
+            let keys: Vec<[u8; 16]> = match way {
+                0 | 1 => text_keys(code, way == 0),
+                2 => {
+                    let mut k: Vec<_> = made.iter().map(|s| text_key(&std::array::from_fn(|i| s.get(i).copied().unwrap_or(0)))).collect();
+                    k.sort_unstable();
+                    k.dedup();
+                    k
                 }
-                let tags = tags(b);
-                let test = |k: &[u8; 16]| tags.iter().find_map(|t| Some(Key::Xxtea { key: *k, tag: t.clone() }).filter(|k| k.open(name, b).is_some()));
-                if let Some(k) = hunt(&keys, stop, part, &test) {
-                    println!("found it: {}", k.name());
-                    if verbose {
-                        println!("  opens {name}");
-                    }
-                    found.push(k);
+                _ => byte_keys(code).into_iter().copied().collect(),
+            };
+            println!("trying {} {what} with xxtea", keys.len());
+            found.extend(xxtea_keys(&now, &keys, stop, (part.0 + 0.125, 0.125), verbose));
+        }
+    }
+    found
+}
+
+fn xxtea_keys(samples: &Samples, keys: &[[u8; 16]], stop: Instant, part: (f32, f32), verbose: bool) -> Vec<Key> {
+    let mut found = vec![];
+    let each = part.1 / samples.values().map(|v| v.len()).sum::<usize>() as f32;
+    let mut nth = 0.0;
+    for v in samples.values() {
+        for (name, b) in v {
+            let part = (part.0 + nth * each, each);
+            nth += 1.0;
+            if any_opens(&found, v) {
+                break;
+            }
+            let tags = tags(b);
+            let test = |k: &[u8; 16]| tags.iter().find_map(|t| Some(Key::Xxtea { key: *k, tag: t.clone() }).filter(|k| k.open(name, b).is_some()));
+            if let Some(k) = hunt(keys, stop, part, &test) {
+                println!("found it: {}", k.name());
+                if verbose {
+                    println!("  opens {name}");
                 }
+                found.push(k);
             }
         }
     }
@@ -437,10 +464,8 @@ fn any_opens(found: &[Key], v: &[(String, Vec<u8>)]) -> bool {
 }
 
 /// tries keys with every normal cipher on every kind of file
-fn plain_keys(samples: &Samples, sized: &[Vec<u8>], all: &keys::Keys, stop: Instant, verbose: bool) -> Vec<Key> {
+fn plain_keys(samples: &Samples, sized: &[Vec<u8>], all: &keys::Keys, stop: Instant, part: (f32, f32), verbose: bool) -> Vec<Key> {
     let mut found: Vec<Key> = vec![];
-    // start values get made the same way as keys. most people just leave it all zeros
-    let ivs: Vec<Vec<u8>> = [vec![0; 16], vec![0; 8]].into_iter().chain(all.sized.iter().filter(|k| k.len() <= 16).cloned()).collect();
     for (name, b) in samples.iter().filter(|(k, _)| *k != GODOT).flat_map(|x| x.1) {
         if any_opens(&found, &[(name.clone(), b.clone())]) || Instant::now() > stop {
             continue;
@@ -451,9 +476,9 @@ fn plain_keys(samples: &Samples, sized: &[Vec<u8>], all: &keys::Keys, stop: Inst
         let done = |cipher| Key::Plain { cipher, coded };
         // one byte for the whole file is a classic too
         let single: Vec<Vec<u8>> = (1..=255u8).map(|x| vec![x]).collect();
-        let hit = hunt(&single, stop, (0.0, 0.0), &|k| s.try_raw(k).filter(|c| c.mode == Mode::Xor).map(done))
-            .or_else(|| hunt(&all.raw, stop, (0.0, 0.1), &|k| s.try_raw(k).map(done)))
-            .or_else(|| hunt(sized, stop, (0.1, 0.4), &|k| s.try_sized(k, &ivs).map(done)));
+        let hit = hunt(&single, stop, (part.0, 0.0), &|k| s.try_raw(k).filter(|c| c.mode == Mode::Xor).map(done))
+            .or_else(|| hunt(&all.raw, stop, (part.0, part.1 * 0.2), &|k| s.try_raw(k).map(done)))
+            .or_else(|| hunt(sized, stop, (part.0 + part.1 * 0.2, part.1 * 0.8), &|k| s.try_sized(k, &all.ivs).map(done)));
         if let Some(k) = hit {
             println!("found it: {}", k.name());
             if verbose {
@@ -471,7 +496,7 @@ fn tags(b: &[u8]) -> Vec<Vec<u8>> {
     (0..=text).filter(|n| b.len() > n + 8 && (b.len() - n) % 4 == 0).map(|n| b[..n].to_vec()).collect()
 }
 
-fn made_keys(code: &[Code], stop: Instant) -> Vec<[u8; 16]> {
+fn made_strings(code: &[Code], stop: Instant) -> Vec<Vec<u8>> {
     let mut out = vec![];
     for c in code {
         // only arm64 ones run in here

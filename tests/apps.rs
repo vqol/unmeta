@@ -61,7 +61,7 @@ fn encrypted_scripts() {
 /// normal apps that hide a file, one for every way we know
 #[test]
 fn any_app() {
-    let kinds = ["ecb", "cbc", "cbc_256", "iv_in_front", "hidden_dex", "array", "gcm", "des", "des3", "rc4", "xor", "in_resources", "in_lib"];
+    let kinds = ["ecb", "cbc", "cbc_256", "iv_in_front", "hidden_dex", "array", "gcm", "des", "des3", "rc4", "xor", "in_resources", "in_lib", "ctr", "ctr_iv", "dll", "dll_xor", "lua", "hermes", "key_in_code", "long_key_in_code"];
     let bad: Vec<String> = kinds.iter().filter_map(|k| std::panic::catch_unwind(|| exact(&format!("any_{k}"))).err().map(|_| k.to_string())).collect();
     assert!(bad.is_empty(), "{bad:?}");
 }
@@ -69,7 +69,7 @@ fn any_app() {
 /// most of the file comes out right with any iv. most isn't good enough
 #[test]
 fn right_key_but_no_iv() {
-    for kind in ["any_unknown_iv", "any_unknown_iv_text"] {
+    for kind in ["any_unknown_iv", "any_unknown_iv_text", "any_dll_unknown_iv", "any_lua_close_iv"] {
         let said = unlock(&fake(kind)).unwrap_err();
         assert!(said.contains("error: 1 file is locked"), "{kind}: {said}");
     }
