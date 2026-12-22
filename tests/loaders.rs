@@ -441,6 +441,32 @@ fn folder_with_the_games_code() {
     assert!(read("loose/global-metadata.dat") == want && read("loose/libil2cpp.so") == read("libO2.so"));
 }
 
+/// what decrypts it can be in another library than the game
+#[test]
+fn loader_in_two_libs() {
+    let want = &clean().1;
+    for how in ["LINKED", "DLSYM", "HOOK"] {
+        for opt in ["-O2", "-O0"] {
+            let d = dir(&format!("two_libs_{how}{opt}"));
+            let p = |n: &str| d.join(n).display().to_string();
+            let cc = |out: &str, more: &[String]| {
+                let base = ["--target=aarch64-linux-android24", "-fuse-ld=lld", "-shared", "-nostdlib", "-fPIC", "-ffreestanding", "-fno-builtin", "-funwind-tables", "-w", "-Wl,--eh-frame-hdr", opt];
+                let soname = format!("-Wl,-soname,{out}");
+                sh("clang", &base.iter().map(|x| x.to_string()).chain([soname, format!("-DSIZE={}", want.len()), format!("-D{how}"), "-o".into(), p(out)]).chain(more.iter().cloned()).collect::<Vec<_>>());
+            };
+            let src = format!("{SRC}/loaders/two_libs.c");
+            cc("libc.so", &[format!("{SRC}/loaders/libc.c")]);
+            cc("libhelp.so", &["-DHELP".into(), src.clone(), p("libc.so")]);
+            cc("libil2cpp.so", &[src, p("libhelp.so"), p("libc.so")]);
+            fs::write(p("meta.dat"), xor(want)).unwrap();
+            sh("python3", &[format!("{SRC}/fake/apk.py"), p("libil2cpp.so"), p("meta.dat"), p("game.apk"), "with_help".into()]);
+            exact(unmeta_apk(&p("game.apk"), &p("out.dat")), want);
+            // same thing with loose files
+            exact(unmeta_apks(&[&p("libil2cpp.so"), &p("meta.dat"), &p("libhelp.so")], &p("loose.dat")), want);
+        }
+    }
+}
+
 /// the metadata isn't always the only locked thing
 #[test]
 fn other_locked_files_in_a_unity_game() {
