@@ -26,6 +26,22 @@ pub struct Elf {
     pub imports: Vec<String>,
     /// constructors, run before anything else on a phone
     pub init: Vec<u64>,
+    /// one or more, the game is always first
+    pub libs: Vec<Lib>,
+}
+
+/// where a lib sits in the image and what it lets others use
+pub struct Lib {
+    pub name: String,
+    pub exports: HashMap<String, u64>,
+}
+
+/// a lib that's laid out like in memory, but not connected to anything yet
+struct Part {
+    image: Vec<u8>,
+    ph: Vec<(u32, u32, u64, u64, u64, u64)>,
+    exec: Vec<(u64, u64)>,
+    dy: HashMap<u64, u64>,
 }
 
 /// where, type + symbol, addend
@@ -36,8 +52,8 @@ const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_EH_FRAME: u32 = 0x6474_e550;
 
-impl Elf {
-    pub fn load(b: &[u8]) -> Result<Elf, String> {
+impl Part {
+    fn read(b: &[u8]) -> Result<Part, String> {
         if b.get(..6) != Some(b"\x7fELF\x02\x01") {
             return Err("not a little endian 64 bit ELF".into());
         }
@@ -79,10 +95,93 @@ impl Elf {
                 dy.insert(tag, val);
             }
         }
+        Ok(Part { image, ph, exec, dy })
+    }
+
+    fn tag(&self, t: u64) -> usize {
+        self.dy.get(&t).copied().unwrap_or(0) as usize
+    }
+
+    /// how many symbols there are. nothing just says it, but the hash table everybody has gives it away
+    fn symbols(&self) -> usize {
+        let b = &self.image;
+        let most = b.len() / 24;
+        let old = self.tag(4);
+        if old != 0 {
+            return (u32at(b, old.saturating_add(4)) as usize).min(most);
+        }
+        let at = self.tag(0x6fff_fef5);
+        if at == 0 {
+            return 0;
+        }
+        let word = |i: usize| u32at(b, at.saturating_add(i.saturating_mul(4))) as usize;
+        let (buckets, first, bloom) = (word(0).min(most), word(1), word(2));
+        let chains = bloom.saturating_mul(2).saturating_add(4 + buckets);
+        let mut last = (0..buckets).map(|i| word(bloom.saturating_mul(2).saturating_add(4 + i))).max().unwrap_or(0);
+        if last < first {
+            return first.min(most);
+        }
+        // a chain ends at an odd one
+        while last < most && word(chains.saturating_add(last - first)) & 1 == 0 {
+            last += 1;
+        }
+        (last + 1).min(most)
+    }
+
+    /// name -> address in the big image, for everything others can use
+    fn exports(&self, base: u64) -> HashMap<String, u64> {
+        let (b, strtab, symtab) = (&self.image, self.tag(5), self.tag(6));
+        (1..self.symbols()).filter_map(|i| {
+            let s = symtab.checked_add(i * 24)?;
+            // 0 = it's from somewhere else, local ones are nobody's business
+            if u16at(b, s.checked_add(6)?) == 0 || b.get(s + 4)? >> 4 == 0 {
+                return None;
+            }
+            Some((cstr(b, strtab.checked_add(u32at(b, s) as usize)?), base.wrapping_add(u64at(b, s + 8))))
+        }).collect()
+    }
+}
+
+impl Elf {
+    pub fn load(b: &[u8]) -> Result<Elf, String> {
+        Self::link(&[("libil2cpp.so", b)])
+    }
+
+    /// several libs that use each other, one behind the other in the same image. only the first one has to be fine
+    pub fn link(files: &[(&str, &[u8])]) -> Result<Elf, String> {
+        let mut out = Elf { image: vec![], funcs: vec![], imports: vec![], init: vec![], libs: vec![] };
+        let (mut parts, mut end) = (vec![], 0u64);
+        for (i, (name, b)) in files.iter().enumerate() {
+            let p = match Part::read(b) {
+                Err(e) if i == 0 => return Err(e),
+                Err(_) => continue,
+                Ok(p) if end + p.image.len() as u64 > 1 << 30 => {
+                    drop(p);
+                    continue;
+                }
+                Ok(p) => p,
+            };
+            out.libs.push(Lib { name: name.to_string(), exports: p.exports(end) });
+            let base = end;
+            // some libs count on 64 KB steps
+            end = (end + p.image.len() as u64 + 0xffff) & !0xffff;
+            parts.push((base, p));
+        }
+        let mut slot = HashMap::new();
+        for (base, p) in parts {
+            out.join(p, base, &mut slot)?;
+        }
+        // the others are loaded before anything runs, and that's when they change things in the game
+        out.init.reverse();
+        out.funcs.sort_unstable();
+        Ok(out)
+    }
+
+    fn join(&mut self, p: Part, base: u64, slot: &mut HashMap<String, u64>) -> Result<(), String> {
+        let load = LOAD_BASE + base;
+        let Part { mut image, ph, exec, dy } = p;
         let g = |t: u64| dy.get(&t).copied().unwrap_or(0) as usize;
         let (strtab, symtab) = (g(5), g(6));
-        let mut imports: Vec<String> = vec![];
-        let mut slot: HashMap<String, u64> = HashMap::new();
         let mut relocs: Vec<Reloc> = vec![];
         for (tab, size) in [(g(7), g(8)), (g(23), g(2))] {
             for r in (tab..tab.saturating_add(size).min(image.len())).step_by(24) {
@@ -100,20 +199,22 @@ impl Elf {
         for (at, info, add) in relocs {
             let at = at as usize;
             let val = match info & 0xffff_ffff {
-                RELATIVE => LOAD_BASE.wrapping_add(add), // relative
+                RELATIVE => load.wrapping_add(add), // relative
                 257 | 1025 | 1026 => {
                     let s = symtab.saturating_add((info >> 32) as usize * 24);
                     let value = u64at(&image, s.saturating_add(8));
                     if u16at(&image, s.saturating_add(6)) != 0 {
-                        LOAD_BASE.wrapping_add(value).wrapping_add(add)
+                        load.wrapping_add(value).wrapping_add(add)
                     } else {
                         let n = strtab.saturating_add(u32at(&image, s) as usize);
                         let name = cstr(&image, n);
-                        let k = *slot.entry(name.clone()).or_insert_with(|| {
-                            imports.push(name);
-                            imports.len() as u64 - 1
-                        });
-                        IMPORT_BASE + k * 16
+                        match self.libs.iter().find_map(|l| l.exports.get(&name)) {
+                            Some(at) => LOAD_BASE.wrapping_add(*at).wrapping_add(add),
+                            None => IMPORT_BASE + 16 * *slot.entry(name.clone()).or_insert_with(|| {
+                                self.imports.push(name);
+                                self.imports.len() as u64 - 1
+                            }),
+                        }
                     }
                 }
                 _ => continue,
@@ -127,9 +228,9 @@ impl Elf {
         let (at, size) = (g(25), g(27));
         let mut init: Vec<u64> = (at..at.saturating_add(size).min(image.len())).step_by(8).map(|o| u64at(&image, o)).collect();
         if g(12) != 0 {
-            init.insert(0, LOAD_BASE.wrapping_add(g(12) as u64));
+            init.insert(0, load.wrapping_add(g(12) as u64));
         }
-        init.retain(|a| exec.iter().any(|x| (x.0..x.1).contains(&a.wrapping_sub(LOAD_BASE))));
+        init.retain(|a| exec.iter().any(|x| (x.0..x.1).contains(&a.wrapping_sub(load))));
 
         let mut starts: Vec<u64> = vec![];
         if let Some(e) = ph.iter().find(|p| p.0 == PT_EH_FRAME) {
@@ -160,8 +261,12 @@ impl Elf {
         starts.dedup();
         let end = exec.iter().map(|x| x.1).max().unwrap_or(0);
         starts.retain(|s| *s < end);
-        let funcs = (0..starts.len()).map(|i| (starts[i], *starts.get(i + 1).unwrap_or(&end))).collect();
-        Ok(Elf { image, funcs, imports, init })
+        self.funcs.extend((0..starts.len()).map(|i| (base + starts[i], base + *starts.get(i + 1).unwrap_or(&end))));
+        // backwards, link turns the whole list around
+        self.init.extend(init.into_iter().rev());
+        self.image.resize(base as usize, 0);
+        self.image.append(&mut image);
+        Ok(())
     }
 }
 

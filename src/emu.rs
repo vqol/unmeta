@@ -20,6 +20,10 @@ const MAX_HEAP: u64 = 512 << 20;
 /// first fake fd. FILE* and AAsset* use the same numbers, nobody looks inside those
 const FILES: u64 = 0x100;
 const FAIL: u64 = u64::MAX;
+/// what dlopen gives out, + 1 + which lib. on its own it's android's own libs
+const LIBS: u64 = 0x5f00_0000_0000;
+/// how many funcs a game can look up by name that it doesn't import
+const LOOKED_UP: usize = 256;
 /// our own import, funcs we call for the game return to it
 const BACK: &str = "@back";
 const SAVED: [R; 13] = [R::X19, R::X20, R::X21, R::X22, R::X23, R::X24, R::X25, R::X26, R::X27, R::X28, R::X29, R::LR, R::SP];
@@ -76,6 +80,10 @@ struct Unzip {
 
 struct State {
     imports: Vec<String>,
+    /// which one of those is BACK
+    back_at: u64,
+    /// (name, what it exports) for every lib in here
+    libs: Rc<[(String, HashMap<String, u64>)]>,
     funcs: HashSet<u64>,
     meta: Rc<[u8]>,
     heap: u64,
@@ -263,7 +271,7 @@ fn call(uc: &mut Unicorn<State>, f: u64, arg: u64) {
     let regs = SAVED.iter().map(|r| uc.reg_read(*r).unwrap_or(0)).collect();
     let s = uc.get_data_mut();
     s.back.push(regs);
-    let at = IMPORT_BASE + (s.imports.len() as u64 - 1) * 16;
+    let at = IMPORT_BASE + s.back_at * 16;
     if s.back.len() > 64 {
         s.note = "too many threads inside threads".into();
         let _ = uc.emu_stop();
@@ -532,6 +540,14 @@ fn import(uc: &mut Unicorn<State>, addr: u64) {
             put(uc, a, &2u32.to_le_bytes());
             return call(uc, b, 0);
         }
+        "dlopen" | "android_dlopen_ext" => {
+            // 0 = everything that's loaded
+            let n = if a == 0 { vec![] } else { read_cstr(uc, a) };
+            let file = n.rsplit(|c| *c == b'/').next().unwrap_or(&[]);
+            let i = uc.get_data().libs.iter().position(|l| l.0.as_bytes() == file && a != 0);
+            LIBS + i.map_or(0, |i| i as u64 + 1)
+        }
+        "dlsym" | "dlvsym" => find_symbol(uc, a, &String::from_utf8_lossy(&read_cstr(uc, b))),
         // a thread can quit from anywhere
         BACK | "pthread_exit" => return back(uc),
         _ => file_import(uc, &name, [a, b, c, d]).or_else(|| zlib_import(uc, &name, [a, b, c, d])).unwrap_or(0),
@@ -541,6 +557,26 @@ fn import(uc: &mut Unicorn<State>, addr: u64) {
         return;
     }
     ret(uc, v);
+}
+
+/// a func from one of the libs, or one of ours. games look up the normal ones like this too, so nobody sees them
+fn find_symbol(uc: &mut Unicorn<State>, lib: u64, name: &str) -> u64 {
+    let s = uc.get_data_mut();
+    let one = lib.checked_sub(LIBS + 1).and_then(|i| s.libs.get(i as usize));
+    let hit = match one {
+        Some(l) => l.1.get(name),
+        None => s.libs.iter().find_map(|l| l.1.get(name)),
+    };
+    if let Some(at) = hit {
+        return LOAD_BASE.wrapping_add(*at);
+    }
+    let i = s.imports.iter().position(|n| n == name).or_else(|| {
+        (one.is_none() && !name.is_empty() && s.imports.len() < s.back_at as usize + LOOKED_UP).then(|| {
+            s.imports.push(name.into());
+            s.imports.len() - 1
+        })
+    });
+    i.filter(|i| *i as u64 != s.back_at && one.is_none()).map_or(0, |i| IMPORT_BASE + i as u64 * 16)
 }
 
 /// None = not a file func, or not one we know
@@ -650,6 +686,7 @@ pub struct Emu<'a> {
     /// pages the constructors changed, on top of image + metadata + zeros
     saved: HashMap<u64, Vec<u8>>,
     heap: u64,
+    imports: Vec<String>,
 }
 
 fn er(x: unicorn_engine::uc_error) -> String {
@@ -660,6 +697,8 @@ fn er(x: unicorn_engine::uc_error) -> String {
 fn machine<'a>(e: &Elf, meta: &[u8]) -> Result<Unicorn<'a, State>, String> {
     let st = State {
         imports: e.imports.iter().cloned().chain([BACK.to_string()]).collect(),
+        back_at: e.imports.len() as u64,
+        libs: Rc::new([]),
         funcs: e.funcs.iter().map(|f| f.0 + LOAD_BASE).collect(),
         meta: meta.into(),
         heap: HEAP,
@@ -686,7 +725,7 @@ fn machine<'a>(e: &Elf, meta: &[u8]) -> Result<Unicorn<'a, State>, String> {
     let mut uc = Unicorn::new_with_data(Arch::ARM64, Mode::LITTLE_ENDIAN, st).map_err(er)?;
     uc.mem_map(LOAD_BASE, e.image.len() as u64, Prot::ALL).map_err(er)?;
     uc.mem_write(LOAD_BASE, &e.image).map_err(er)?;
-    let imp = page(e.imports.len() as u64 * 16 + 32);
+    let imp = page((e.imports.len() + 1 + LOOKED_UP) as u64 * 16);
     for (a, n) in [(STACK, STACK_SZ), (TLS, 0x1000), (ARGS, 0x10000), (META, page(meta.len() as u64) + 0x1000), (HEAP, MAX_HEAP), (IMPORT_BASE, imp), (DONE, 0x1000)] {
         uc.mem_map(a, n, Prot::ALL).map_err(er)?;
     }
@@ -716,8 +755,9 @@ impl<'a> Emu<'a> {
                 true
             })
             .map_err(er)?;
+        scout.get_data_mut().libs = e.libs.iter().map(|l| (l.name.clone(), l.exports.clone())).collect();
         let regs = scout.context_init().map_err(er)?;
-        let mut m = Emu { scout, e, meta, regs, saved: HashMap::new(), heap: HEAP };
+        let mut m = Emu { scout, e, meta, regs, saved: HashMap::new(), heap: HEAP, imports: vec![] };
         m.boot()?;
         Ok(m)
     }
@@ -740,6 +780,7 @@ impl<'a> Emu<'a> {
             }
         }
         self.heap = self.scout.get_data().heap;
+        self.imports = self.scout.get_data().imports.clone();
         self.scout.get_data_mut().booting = false;
         self.scout.get_data_mut().scouting = true;
         self.rewind()
@@ -765,6 +806,7 @@ impl<'a> Emu<'a> {
         self.scout.context_restore(&self.regs).map_err(er)?;
         let s = self.scout.get_data_mut();
         s.heap = self.heap;
+        s.imports.truncate(self.imports.len());
         s.asked = None;
         s.early = false;
         s.copies.clear();
@@ -808,6 +850,9 @@ impl<'a> Emu<'a> {
         }
         let s = uc.get_data_mut();
         s.heap = self.heap;
+        // constructors can hold on to addresses they looked up
+        s.libs = self.scout.get_data().libs.clone();
+        s.imports = self.imports.clone();
         s.sizes = self.scout.get_data().sizes.iter().filter(|x| *x.0 < self.heap).map(|(a, n)| (*a, *n)).collect();
         s.shortcut = how.shortcut;
         if how.watch {
@@ -887,6 +932,7 @@ fn hooks(uc: &mut Unicorn<State>) -> Result<(), String> {
         }
         let s = uc.get_data_mut();
         s.blocks += 1;
+
         if s.passed.is_some() && s.blocks > KEY_BLOCKS {
             let _ = uc.emu_stop();
             return;

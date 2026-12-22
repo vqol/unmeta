@@ -204,6 +204,19 @@ pub fn each(apks: &[impl std::ops::Deref<Target = [u8]>], want: &mut dyn FnMut(&
     Ok(())
 }
 
+/// (name, contents) of every other arm64 lib. unity's own engine is huge and never has anything to do with it
+pub fn other_libs(apks: &[impl std::ops::Deref<Target = [u8]>]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut out: Vec<(String, Vec<u8>)> = vec![];
+    each(apks, &mut |n, _, _| n.starts_with("lib/arm64-v8a/") && n.ends_with(".so") && n != SO && !n.ends_with("/libunity.so"), &mut |n, b| {
+        let n = n.rsplit('/').next().unwrap_or(n);
+        if !out.iter().any(|x| x.0 == n) {
+            out.push((n.into(), b));
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
 /// where the game keeps it, so it can go back in the same place
 pub fn metadata_name(apks: &[impl std::ops::Deref<Target = [u8]>]) -> String {
     let mut name = "global-metadata.dat".to_string();

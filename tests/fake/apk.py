@@ -41,6 +41,7 @@ elif kind=='more_locked':   # its own files are encrypted too. one key is a c# s
     aes=lambda b,k: subprocess.run(['openssl','enc','-e','-aes-128-cbc','-K',k.hex(),'-iv','0'*32],input=b,capture_output=True,check=True).stdout
     conf=json.dumps({'levels':[{'id':i,'name':f'level {i}'} for i in range(30)]}).encode()
     b=pack(both+[('assets/levels.json',aes(conf,hashlib.md5(b'literal number 4 ').digest())),('assets/shop.json',aes(conf,b'not in there....'))])
+elif kind=='with_help': b=pack(both+[('lib/arm64-v8a/libhelp.so',open(sys.argv[1].rsplit('/',1)[0]+'/libhelp.so','rb').read()),('lib/arm64-v8a/libbroken.so',b'\x7fELF\2\1'+bytes(range(256)))])
 elif kind=='two_libs': b=pack([('a.apk',pack(both)),('b.apk',pack([(SO,so+b'x')]))])
 elif kind=='bomb':   # one 60 MB apk full of nothing, listed 2000 times
     b=pack([('x.apk',pack([('zeros',bytes(60<<20))],zipfile.ZIP_STORED))]); at=struct.unpack_from('<I',b,len(b)-6)[0]; row=b[at:-22]

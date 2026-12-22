@@ -178,7 +178,8 @@ pub fn run(mut args: Vec<String>) {
             }
             apk::open(&apks).unwrap_or_else(|e| die(e))
         }
-        Some(_) if files.len() == 2 => {
+        // anything behind those two is a lib the loader needs
+        Some(_) if files.len() >= 2 && !apks.iter().any(|b| apk::is_app(b)) => {
             apks.clear();
             (read(files[0]), read(files[1]))
         }
@@ -215,9 +216,6 @@ pub fn run(mut args: Vec<String>) {
         println!("metadata is {} bytes, starts with {:02x?}, {}% looks encrypted", meta.len(), &meta[..meta.len().min(16)], locked * 100 / blocks.len().max(1));
     }
     let (mut packed, mut gave_up) = (false, String::new());
-    let e = elf::Elf::load(&so).unwrap_or_else(|e| die(e));
-    let (c, good) = find::candidates(&e, 400);
-    println!("{} functions, {good} could be the loader", e.funcs.len());
     // the attempt that got furthest is the one worth telling about
     let mut last = (0, "nothing asked for the metadata file".to_string());
     let mut note = |rank: usize, m: String| {
@@ -225,141 +223,168 @@ pub fn run(mut args: Vec<String>) {
             last = (rank, m);
         }
     };
-    let mut emu = emu::Emu::new(&e, &meta).unwrap_or_else(|x| die(x));
     let how = |shortcut, watch| emu::How { shortcut, watch };
     // cheapest first, most games are done after the first one
     let tries = [how(true, false), how(false, false), how(true, true), how(false, true)];
-    let (mut last_asker, mut wild, mut early) = (None, false, true);
-    for (rank, f, how) in c.iter().enumerate().flat_map(|(i, f)| tries.map(|h| (i, *f, h))) {
-        if rank >= good {
-            // none of the guesses worked, so try everything. most funcs crash right away, so it's quicker than it sounds
-            if !std::mem::replace(&mut wild, true) {
-                println!("none of those worked, trying all {} other functions", c.len() - good);
+    let mut game = Some(elf::Elf::load(&so).unwrap_or_else(|e| die(e)));
+    // first go: only the good guesses, only the game itself
+    let mut alone = true;
+    while let Some(e) = game.take() {
+        let (c, good) = find::candidates(&e, 400);
+        println!("{} functions, {good} could be the loader", e.funcs.len());
+        // no other libs = those were all tried already
+        let from = if !alone && e.libs.len() == 1 { good } else { 0 };
+        let mut emu = emu::Emu::new(&e, &meta).unwrap_or_else(|x| die(x));
+        let (mut last_asker, mut wild, mut early) = (None, false, true);
+        for (rank, f, how) in c.iter().enumerate().skip(from).flat_map(|(i, f)| tries.map(|h| (i, *f, h))) {
+            if rank >= good && alone {
+                break;
             }
-        }
-        let of = if rank < good { good } else { c.len() };
-        at(2, rank as f32 / of as f32, format_args!("trying function {} of {of}", rank + 1));
-        if t0.elapsed().as_secs() > max_time() {
-            gave_up = format!("\n       (stopped after {rank} of {} functions, {} minutes is the limit)", c.len(), max_time() / 60);
-            break;
-        }
-        if how.shortcut && !how.watch {
-            last_asker = emu.asks(f).unwrap_or_else(|x| die(x)).then_some(f);
-        }
-        // nothing to hand over early last time = this one would be the same run again
-        if last_asker != Some(f) || !how.shortcut && !early {
-            continue;
-        }
-        at(3, 0.0, "running the game's own loader");
-        let Some(r) = emu.run(f, how, stop).unwrap_or_else(|x| die(x)) else {
-            early = true;
-            continue;
-        };
-        early = r.early;
-        if verbose || how.shortcut && !how.watch {
-            println!("loader at {f:#x} (guess #{}), it opened \"{}\"", rank + 1, r.asked);
-        }
-        if verbose {
-            println!("  file handed over {}{}", if r.early { "early" } else { "through the file api" }, if how.watch { ", watching memory" } else { "" });
-        }
-        // real loader mallocs ~filesize; way more means it read lengths out of still-wrapped bytes
-        if r.max_alloc > 4 * meta.len() as u64 {
-            packed = true;
-        }
-        at(4, 0.0, "putting the file back together");
-        for b in &r.images {
-            let Ok(s) = layout::solve(b, Some(&[]), &[], only) else { continue };
-            if !s.failed.is_empty() {
-                note(2, format!("found a decrypted file but {} of {} checks failed: {}", s.failed.len(), s.checks, s.failed.join(", ")));
+            if rank >= good {
+                // none of the guesses worked, so try everything. most funcs crash right away, so it's quicker than it sounds
+                if !std::mem::replace(&mut wild, true) {
+                    println!("none of those worked, trying all {} other functions", c.len() - good);
+                }
+            }
+            let of = if rank < good { good } else { c.len() };
+            at(2, rank as f32 / of as f32, format_args!("trying function {} of {of}", rank + 1));
+            if t0.elapsed().as_secs() > max_time() {
+                gave_up = format!("\n       (stopped after {rank} of {} functions, {} minutes is the limit)", c.len(), max_time() / 60);
+                break;
+            }
+            if how.shortcut && !how.watch {
+                last_asker = emu.asks(f).unwrap_or_else(|x| die(x)).then_some(f);
+            }
+            // nothing to hand over early last time = this one would be the same run again
+            if last_asker != Some(f) || !how.shortcut && !early {
                 continue;
             }
-            // the buffer can be longer than the file
-            let end = s.sections.iter().map(|x| x.1 + x.2).max().unwrap_or(0).next_multiple_of(4).min(b.len());
-            println!("v{}, {}, whole file was in memory", s.version, s.how);
-            let more = save(out, &s, &s.bytes[..end], &so, &apks, stop, verbose);
-            println!("ok, {} checks passed{more} in {:.2}s -> {}", s.checks, t0.elapsed().as_secs_f32(), out);
-            return;
-        }
-        let mut body = r.in_place;
-        let mut header: Option<((bool, bool, usize), Vec<u8>)> = None;
-        let mut done = vec![];
-        // guesses first so real copies land on top of them
-        let (mut guesses, copies): (Vec<_>, Vec<_>) = r.pieces.into_iter().partition(|p| p.guess);
-        guesses.sort_by_key(|p| std::cmp::Reverse(p.bytes.len()));
-        for p in guesses.into_iter().chain(copies) {
-            let (o, n) = (p.at, p.bytes.len());
-            let changed = meta[o..].iter().zip(&p.bytes).filter(|(x, y)| x != y).count();
+            at(3, 0.0, "running the game's own loader");
+            let Some(r) = emu.run(f, how, stop).unwrap_or_else(|x| die(x)) else {
+                early = true;
+                continue;
+            };
+            early = r.early;
+            if verbose || how.shortcut && !how.watch {
+                println!("loader at {f:#x} (guess #{}), it opened \"{}\"", rank + 1, r.asked);
+            }
             if verbose {
-                println!("  piece {o:#x} len {n:#x}, {changed} bytes changed{}", if p.guess { " (guess)" } else { "" });
+                println!("  file handed over {}{}", if r.early { "early" } else { "through the file api" }, if how.watch { ", watching memory" } else { "" });
             }
-            if o == 0 && n <= meta.len() / 2 {
-                // decrypted beats raw, a real copy beats a guess, longer beats shorter
-                let rank = (changed > 0, !p.guess, n);
-                if header.as_ref().is_none_or(|h| rank >= h.0) {
-                    header = Some((rank, p.bytes));
-                }
-                continue;
+            // real loader mallocs ~filesize; way more means it read lengths out of still-wrapped bytes
+            if r.max_alloc > 4 * meta.len() as u64 {
+                packed = true;
             }
-            // the game already decrypted this in place, don't let a guess mess it up
-            if p.guess && body[o..o + n] != meta[o..o + n] {
-                continue;
-            }
-            if changed > 0 {
-                body[o..o + n].copy_from_slice(&p.bytes);
-            }
-            // over half the file = the whole body, not one section
-            if !p.soft && o > 0 && n <= meta.len() / 2 {
-                done.push((o, n, changed > 0));
-            }
-        }
-        // decrypted into another buffer = the raw copy of the same bytes says nothing
-        let fresh: Vec<_> = done.iter().filter(|x| x.2).copied().collect();
-        done.retain(|x| x.2 || !fresh.iter().any(|y| x.0 < y.0 + y.1 && y.0 < x.0 + x.1));
-        let done: Vec<(usize, usize)> = done.iter().map(|x| (x.0, x.1)).collect();
-        if verbose {
-            println!("  run ended: {}", r.stopped);
-        }
-        let header = header.map(|h| h.1);
-        if let Some(h) = header.as_ref().filter(|h| elf::u32at(h, 0) == layout::MAGIC) {
-            body[..h.len()].copy_from_slice(h);
-        }
-        match layout::solve(&body, header.as_deref(), &done, only) {
-            Ok(s) => {
-                if verbose {
-                    for (n, o, z) in &s.sections {
-                        println!("  {n:<28} {o:#9x} {z:#9x}");
-                    }
-                }
-                let how = if done.is_empty() { "decrypted in place".into() } else { format!("{} pieces decrypted", done.len()) };
-                println!("v{}, {}, {how}", s.version, s.how);
+            at(4, 0.0, "putting the file back together");
+            for b in &r.images {
+                let Ok(s) = layout::solve(b, Some(&[]), &[], only) else { continue };
                 if !s.failed.is_empty() {
-                    note(2, format!("decrypted something but {} of {} checks failed: {}", s.failed.len(), s.checks, s.failed.join(", ")));
+                    note(2, format!("found a decrypted file but {} of {} checks failed: {}", s.failed.len(), s.checks, s.failed.join(", ")));
                     continue;
                 }
-                if s.cut {
-                    note(3, "decrypted fine, but there are too many possible layouts to check them all so I won't guess".into());
-                    continue;
-                }
-                if !s.rivals.is_empty() {
-                    // running it again won't change that
-                    tell(format_args!("which {} {}", s.version, s.rivals.join(" ")));
-                    die(format!("decrypted fine, but it could be v{} or v{} and the header doesn't say. if you know which, add -m <version>", s.version, s.rivals.join(" or v")))
-                }
-                if s.ties > 0 {
-                    // guessing here hands back a file that looks fine but lies
-                    note(3, format!("decrypted fine, but {} layouts fit equally well so I won't guess", s.ties + 1));
-                    continue;
-                }
-                let more = save(out, &s, &s.bytes, &so, &apks, stop, verbose);
+                // the buffer can be longer than the file
+                let end = s.sections.iter().map(|x| x.1 + x.2).max().unwrap_or(0).next_multiple_of(4).min(b.len());
+                println!("v{}, {}, whole file was in memory", s.version, s.how);
+                let more = save(out, &s, &s.bytes[..end], &so, &apks, stop, verbose);
                 println!("ok, {} checks passed{more} in {:.2}s -> {}", s.checks, t0.elapsed().as_secs_f32(), out);
                 return;
             }
-            Err(x) => {
+            let mut body = r.in_place;
+            let mut header: Option<((bool, bool, usize), Vec<u8>)> = None;
+            let mut done = vec![];
+            // guesses first so real copies land on top of them
+            let (mut guesses, copies): (Vec<_>, Vec<_>) = r.pieces.into_iter().partition(|p| p.guess);
+            guesses.sort_by_key(|p| std::cmp::Reverse(p.bytes.len()));
+            for p in guesses.into_iter().chain(copies) {
+                let (o, n) = (p.at, p.bytes.len());
+                let changed = meta[o..].iter().zip(&p.bytes).filter(|(x, y)| x != y).count();
                 if verbose {
-                    println!("  {x}");
+                    println!("  piece {o:#x} len {n:#x}, {changed} bytes changed{}", if p.guess { " (guess)" } else { "" });
                 }
-                note(1, x)
+                if o == 0 && n <= meta.len() / 2 {
+                    // decrypted beats raw, a real copy beats a guess, longer beats shorter
+                    let rank = (changed > 0, !p.guess, n);
+                    if header.as_ref().is_none_or(|h| rank >= h.0) {
+                        header = Some((rank, p.bytes));
+                    }
+                    continue;
+                }
+                // the game already decrypted this in place, don't let a guess mess it up
+                if p.guess && body[o..o + n] != meta[o..o + n] {
+                    continue;
+                }
+                if changed > 0 {
+                    body[o..o + n].copy_from_slice(&p.bytes);
+                }
+                // over half the file = the whole body, not one section
+                if !p.soft && o > 0 && n <= meta.len() / 2 {
+                    done.push((o, n, changed > 0));
+                }
             }
+            // decrypted into another buffer = the raw copy of the same bytes says nothing
+            let fresh: Vec<_> = done.iter().filter(|x| x.2).copied().collect();
+            done.retain(|x| x.2 || !fresh.iter().any(|y| x.0 < y.0 + y.1 && y.0 < x.0 + x.1));
+            let done: Vec<(usize, usize)> = done.iter().map(|x| (x.0, x.1)).collect();
+            if verbose {
+                println!("  run ended: {}", r.stopped);
+            }
+            let header = header.map(|h| h.1);
+            if let Some(h) = header.as_ref().filter(|h| elf::u32at(h, 0) == layout::MAGIC) {
+                body[..h.len()].copy_from_slice(h);
+            }
+            match layout::solve(&body, header.as_deref(), &done, only) {
+                Ok(s) => {
+                    if verbose {
+                        for (n, o, z) in &s.sections {
+                            println!("  {n:<28} {o:#9x} {z:#9x}");
+                        }
+                    }
+                    let how = if done.is_empty() { "decrypted in place".into() } else { format!("{} pieces decrypted", done.len()) };
+                    println!("v{}, {}, {how}", s.version, s.how);
+                    if !s.failed.is_empty() {
+                        note(2, format!("decrypted something but {} of {} checks failed: {}", s.failed.len(), s.checks, s.failed.join(", ")));
+                        continue;
+                    }
+                    if s.cut {
+                        note(3, "decrypted fine, but there are too many possible layouts to check them all so I won't guess".into());
+                        continue;
+                    }
+                    if !s.rivals.is_empty() {
+                        // running it again won't change that
+                        tell(format_args!("which {} {}", s.version, s.rivals.join(" ")));
+                        die(format!("decrypted fine, but it could be v{} or v{} and the header doesn't say. if you know which, add -m <version>", s.version, s.rivals.join(" or v")))
+                    }
+                    if s.ties > 0 {
+                        // guessing here hands back a file that looks fine but lies
+                        note(3, format!("decrypted fine, but {} layouts fit equally well so I won't guess", s.ties + 1));
+                        continue;
+                    }
+                    let more = save(out, &s, &s.bytes, &so, &apks, stop, verbose);
+                    println!("ok, {} checks passed{more} in {:.2}s -> {}", s.checks, t0.elapsed().as_secs_f32(), out);
+                    return;
+                }
+                Err(x) => {
+                    if verbose {
+                        println!("  {x}");
+                    }
+                    note(1, x)
+                }
+            }
+        }
+        // maybe half of the loader is in another lib. those have to be in there for real before trying everything
+        if std::mem::take(&mut alone) && gave_up.is_empty() {
+            let more = if !apks.is_empty() {
+                apk::other_libs(&apks).unwrap_or_else(|e| die(e))
+            } else {
+                files[2..].iter().map(|p| (p.rsplit(['/', '\\']).next().unwrap_or(p).to_string(), read(p))).collect()
+            };
+            let all: Vec<(&str, &[u8])> = [("libil2cpp.so", &so[..])].into_iter().chain(more.iter().map(|(n, b)| (&n[..], &b[..]))).collect();
+            let linked = elf::Elf::link(&all).unwrap_or_else(|e| die(e));
+            let n = linked.libs.len() - 1;
+            if n > 0 {
+                println!("none of those worked, trying again with {n} more of its libraries");
+            }
+            game = Some(linked);
         }
     }
     let last = last.1;
