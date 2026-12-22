@@ -31,6 +31,9 @@ public class Main extends Look {
     String query = "";
     boolean games;
     volatile int checked;
+    /** a newer version, and what the settings say about it */
+    String newest, updates = "";
+    Thread asking;
 
     // home
     View home;
@@ -62,6 +65,7 @@ public class Main extends Look {
         colors();
         showHome(false);
         back.execute(this::findApps);
+        checkUpdate();
     }
 
     @Override public void onConfigurationChanged(Configuration c) {
@@ -89,6 +93,43 @@ public class Main extends Look {
     }
 
     @Override public void onBackPressed() { goBack(); }
+
+    /** without the "-dev" the ones you build yourself have */
+    String mine() { return version().split("-")[0]; }
+
+    String version() {
+        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (PackageManager.NameNotFoundException e) { return ""; /* it's us */ }
+    }
+
+    void checkUpdate() {
+        newest = null;
+        updates = "";
+        asking = null;
+        if (prefs().getInt("updates", 1) == 0) return;
+        String mine = mine();
+        // its own thread, or a slow answer would hold up the list of apps
+        asking = new Thread(() -> {
+            String found = null, say = "This is the newest one. ";
+            try {
+                found = Update.check(Update.PAGE, mine);
+                if (found != null) say = "Version " + found + " is out. ";
+            } catch (IOException | RuntimeException e) { say = "Couldn't check for a newer one. "; }
+            String n = found, s = say;
+            Thread me = Thread.currentThread();
+            ui.post(() -> {
+                if (asking != me || isDestroyed()) return;   // turned off or asked again since
+                newest = n;
+                updates = s;
+                if (page == Page.HOME && n != null) filter();
+                if (page == Page.SETTINGS) again();
+            });
+        });
+        asking.start();
+    }
+
+    void browse(String to) {
+        try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(to))); } catch (ActivityNotFoundException e) { /* a phone without a browser */ }
+    }
 
     void hideKeyboard() { ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(root.getWindowToken(), 0); }
 
@@ -189,6 +230,11 @@ public class Main extends Look {
         View b = chip("Games", games, () -> { games = true; filter(); list.setSelection(0); });
         ((LinearLayout.LayoutParams) b.getLayoutParams()).leftMargin = dp(8);
         filters.addView(b);
+        if (newest != null) {
+            View n = chip("Get " + newest, false, () -> browse(Update.PAGE));
+            ((LinearLayout.LayoutParams) n.getLayoutParams()).leftMargin = dp(8);
+            filters.addView(n);
+        }
         boolean looking = apps == null || checked < apps.size();
         empty.setVisibility(shown.isEmpty() ? View.VISIBLE : View.GONE);
         empty.setText(!q.isEmpty() ? "No app called \"" + query + "\"" : looking ? "Looking through your apps…"
@@ -309,15 +355,21 @@ public class Main extends Look {
             choice(new String[]{"3 min", "10 min", "30 min"}, limit == 3 ? 0 : limit == 10 ? 1 : 2, k -> set("minutes", minutes[k])), gap);
         add(cardIn(v, "Readable code", "Also saves the code as text: java listings, and for unity games every class with where its code is. Takes longer and more space."),
             choice(new String[]{"Off", "On"}, prefs().getInt("readable", 0), k -> set("readable", k)), gap);
-        String version = "";
-        try { version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (PackageManager.NameNotFoundException e) { /* it's us */ }
-        LinearLayout about = cardIn(v, "unmeta " + version, "Only use it on apps you're allowed to look inside. Everything stays on this phone, the app can't go online.");
+        add(cardIn(v, "Updates", "Asks GitHub for the newest version when it opens. That's the only time it goes online."),
+            choice(new String[]{"Off", "On"}, prefs().getInt("updates", 1), k -> { prefs().edit().putInt("updates", k).apply(); checkUpdate(); again(); }), gap);
+        LinearLayout about = cardIn(v, "unmeta " + version(), updates + "Only use it on apps you're allowed to look inside. Your files stay on this phone.");
+        if (newest != null) add(about, button("Get " + newest, true, () -> browse(Update.PAGE)), gap);
         add(about, button("Licenses", false, this::showLicenses), gap);
         show(((View) v.getParent()), false);
     }
 
     void set(String what, int to) {
         prefs().edit().putInt(what, to).apply();
+        again();
+    }
+
+    /** same settings page again, still scrolled to the same place */
+    void again() {
         ScrollView old = (ScrollView) root.getChildAt(0);
         int y = old.getScrollY();
         repaint();

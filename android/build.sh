@@ -1,9 +1,10 @@
 #!/bin/bash
-# makes unmeta.apk. no gradle, it's only a few java files. usage: build.sh out.apk [version name] [version code]
+# makes unmeta.apk. no gradle, it's only a few java files. usage: build.sh out.apk [version name] [version code]. no name = the one in Cargo.toml + "-dev"
 # needs ANDROID_NDK_HOME, BUILD_TOOLS (folder with aapt2, d8..), ANDROID_JAR and java 17+
 # signs with KEYSTORE + KEYSTORE_PASS. without them it makes a throwaway test key
 set -e
-here="$(cd "$(dirname "$0")" && pwd)"; out="$(realpath -m "$1")"; name="${2:-dev}"; code="${3:-1}"
+here="$(cd "$(dirname "$0")" && pwd)"; out="$(realpath -m "$1")"; name="$2"; code="${3:-1}"
+[ -n "$name" ] || name="$(sed -n 's/^version = "\(.*\)"/\1/p' "$here/../Cargo.toml" | head -1)-dev"
 engine=$("$here/engine.sh"); cd "$here/.."; engine="$(realpath "$engine")"; cd "$here"
 w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
 mkdir -p "$w/java" "$w/apk/lib/arm64-v8a"

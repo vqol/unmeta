@@ -11,6 +11,8 @@ use eframe::egui::{self, vec2, Align, Color32, CornerRadius, Layout, RichText, S
 use engine::Engine;
 use look::{Look, ACCENTS};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use unmeta::update;
 use viewer::Viewer;
 
 fn main() -> eframe::Result {
@@ -35,6 +37,8 @@ struct Settings {
     limit: usize,
     /// 1 = also save the code as text
     readable: usize,
+    /// 1 = ask github for a newer version when it opens
+    updates: usize,
     recent: Vec<Vec<PathBuf>>,
 }
 
@@ -50,6 +54,7 @@ impl Settings {
             accent: num("accent").min(ACCENTS.len() - 1),
             limit: num("limit").min(2),
             readable: num("readable").min(1),
+            updates: s.and_then(|s| s.get_string("updates")).is_none_or(|v| v != "0") as usize,
             recent: recent.lines().map(|l| l.split('\t').map(PathBuf::from).collect()).take(RECENT).collect(),
         }
     }
@@ -59,6 +64,7 @@ impl Settings {
         s.set_string("accent", self.accent.to_string());
         s.set_string("limit", self.limit.to_string());
         s.set_string("readable", self.readable.to_string());
+        s.set_string("updates", self.updates.to_string());
         s.set_string("recent", self.recent.iter().map(|f| f.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>().join("\n"));
     }
 }
@@ -89,7 +95,11 @@ struct App {
     inside: Vec<(String, u64)>,
     viewer: Option<Viewer>,
     any_locked: bool,
+    /// what github said about a newer version. None = didn't ask, or no answer yet
+    newest: Newest,
 }
+
+type Newest = Arc<Mutex<Option<Result<Option<String>, String>>>>;
 
 impl App {
     fn new(cc: &eframe::CreationContext, files: Vec<PathBuf>) -> App {
@@ -111,11 +121,25 @@ impl App {
             inside: vec![],
             viewer: None,
             any_locked: true,
+            newest: Newest::default(),
         };
+        if a.set.updates == 1 {
+            a.check(&cc.egui_ctx);
+        }
         if !files.is_empty() {
             a.open(files, &cc.egui_ctx);
         }
         a
+    }
+
+    fn check(&mut self, ctx: &egui::Context) {
+        self.newest = Newest::default(); // an older answer that's still on its way goes nowhere
+        let (to, ctx) = (self.newest.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let said = update::check(update::PAGE, update::MINE);
+            *to.lock().unwrap() = Some(said);
+            ctx.request_repaint();
+        });
     }
 
     fn open(&mut self, mut files: Vec<PathBuf>, ctx: &egui::Context) {
@@ -217,7 +241,11 @@ impl App {
             self.pick(&ui.ctx().clone());
         }
         ui.add_space(18.0);
-        let bottom = 56.0;
+        let new = match &*self.newest.lock().unwrap() {
+            Some(Ok(Some(v))) if self.set.updates == 1 => Some(v.clone()),
+            _ => None,
+        };
+        let bottom = if new.is_some() { 104.0 } else { 56.0 };
         let h = ui.available_height() - bottom;
         egui::ScrollArea::vertical().max_height(h).auto_shrink([false, false]).show(ui, |ui| {
             if !self.set.recent.is_empty() {
@@ -240,6 +268,11 @@ impl App {
             ui.add_space(12.0);
             if l.row(ui, "Settings", self.page == Page::Settings).clicked() {
                 self.page = Page::Settings;
+            }
+            if let Some(v) = new {
+                if l.row(ui, &format!("Get unmeta {v}"), true).clicked() {
+                    browse(update::PAGE);
+                }
             }
         });
     }
@@ -395,8 +428,26 @@ impl App {
         card(ui, "Accent color", "", &mut |ui| l.accents(ui, &mut self.set.accent));
         card(ui, "Give up after", "Stubborn apps need longer.", &mut |ui| l.choice(ui, &["3 min", "10 min", "30 min"], &mut self.set.limit));
         card(ui, "Readable code", "Also saves the code as text: java listings, and for unity games every class with where its code is. Takes longer and more space.", &mut |ui| l.choice(ui, &["Off", "On"], &mut self.set.readable));
-        card(ui, concat!("unmeta ", env!("CARGO_PKG_VERSION")), "Only use it on apps you're allowed to look inside. Everything stays on this computer, it never goes online. unmeta is MIT, the emulator inside it (unicorn) is GPL 2, the fonts are Google Sans Flex (OFL) and Hack (MIT).", &mut |_| {});
+        let was = self.set.updates;
+        card(ui, "Updates", "Asks GitHub for the newest version when it opens. That's the only time it goes online.", &mut |ui| l.choice(ui, &["Off", "On"], &mut self.set.updates));
+        if self.set.updates != was && self.set.updates == 1 {
+            self.check(ui.ctx());
+        }
+        let said = self.newest.lock().unwrap().clone().filter(|_| self.set.updates == 1);
+        let about = match said {
+            Some(Ok(Some(v))) => format!("Version {v} is out. "),
+            Some(Ok(None)) => "This is the newest one. ".into(),
+            Some(Err(_)) => "Couldn't check for a newer one. ".into(),
+            None => String::new(),
+        };
+        card(ui, concat!("unmeta ", env!("CARGO_PKG_VERSION")), &(about + "Only use it on apps you're allowed to look inside. Your files stay on this computer. unmeta is MIT, the emulator inside it (unicorn) is GPL 2, the fonts are Google Sans Flex (OFL) and Hack (MIT)."), &mut |_| {});
     }
+}
+
+/// opens a page in whatever browser they use
+fn browse(page: &str) {
+    let with = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let _ = std::process::Command::new(with).arg(page).spawn();
 }
 
 /// every file in there with its size, biggest first

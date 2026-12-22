@@ -13,6 +13,7 @@ mod phone;
 mod proof;
 mod schema;
 mod unlock;
+pub mod update;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::{fs, process::exit, sync::Mutex, time::Instant};
@@ -239,6 +240,14 @@ fn put_together(r: emu::Run, base: Option<&[u8]>, only: Option<u32>, verbose: bo
 
 /// the whole command line tool. prints as it goes and ends the process when something's wrong
 pub fn run(mut args: Vec<String>) {
+    // only when asked. unlocking something never goes online
+    if args == ["--update"] {
+        return match update::check(update::PAGE, update::MINE) {
+            Ok(Some(v)) => println!("unmeta {v} is out, this is {}\n{}", update::MINE, update::PAGE),
+            Ok(None) => println!("unmeta {} is the newest", update::MINE),
+            Err(e) => die(format!("couldn't check: {e}")),
+        };
+    }
     let verbose = args.iter().any(|a| a == "-v");
     let mut only = None;
     if let Some(i) = args.iter().position(|a| a == "-m") {
@@ -259,7 +268,7 @@ pub fn run(mut args: Vec<String>) {
     READABLE.store(args.iter().any(|a| a == "--readable"), Relaxed);
     let a: Vec<&String> = args.iter().filter(|a| !matches!(a.as_str(), "-v" | "--ui" | "--look" | "--skip-locked" | "--readable")).collect();
     if a.is_empty() {
-        eprintln!("usage: unmeta <any.apk>    (just says what's in there. several split ones: add --look)\n       unmeta <any.apk>... <folder> [-v] [-t minutes] [-m version] [--skip-locked]    (everything it runs, unlocked)\n       unmeta <unity game.apk>... <out.dat> [-v] [-t minutes] [-m version]\n       unmeta <any other app.apk>... <out.zip> [-v] [-t minutes]\n       unmeta <libil2cpp.so> <global-metadata.dat> <out.dat> [-v] [-m version]");
+        eprintln!("usage: unmeta <any.apk>    (just says what's in there. several split ones: add --look)\n       unmeta <any.apk>... <folder> [-v] [-t minutes] [-m version] [--skip-locked]    (everything it runs, unlocked)\n       unmeta <unity game.apk>... <out.dat> [-v] [-t minutes] [-m version]\n       unmeta <any other app.apk>... <out.zip> [-v] [-t minutes]\n       unmeta <libil2cpp.so> <global-metadata.dat> <out.dat> [-v] [-m version]\n       unmeta --update    (is there a newer one?)");
         exit(2)
     }
     let read = |p: &str| fs::read(p).unwrap_or_else(|e| die(format!("{p}: {e}")));
