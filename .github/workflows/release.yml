@@ -1,0 +1,102 @@
+name: release
+# a v* tag makes a draft release, somebody still has to press publish. run by hand = just the builds, no release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  # one fake encrypted apk + the right answer, so every build gets tried on the system it's for
+  sample:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y clang lld
+      - run: |
+          python3 tests/fake/clean.py clean.dat 31
+          python3 tests/fake/make.py clean.dat s
+          mkdir sample && cp s/want.dat sample/
+          python3 tests/fake/apk.py s/libO2.so s/global-metadata.dat sample/game.apk split
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sample
+          path: sample
+          retention-days: 1
+
+  build:
+    needs: sample
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, name: linux-x64 } # old on purpose, so it runs on older distros too
+          - { os: windows-latest, name: windows-x64, exe: .exe }
+          - { os: macos-latest, name: mac-arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    steps:
+      - uses: actions/checkout@v7
+      - if: runner.os == 'Windows' # so nobody has to install the visual c++ runtime
+        run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+      - run: cargo build --release --locked
+      - uses: actions/download-artifact@v8
+        with:
+          name: sample
+          path: sample
+      - run: |
+          target/release/unmeta${{ matrix.exe }} sample/game.apk out.dat
+          cmp out.dat sample/want.dat
+      - run: |
+          d=unmeta-${{ matrix.name }}
+          mkdir $d
+          cp target/release/unmeta${{ matrix.exe }} README.md LICENSE $d/
+          cp ~/.cargo/registry/src/*/unicorn-engine-sys-*/COPYING $d/LICENSE-GPL2
+          if [ "$RUNNER_OS" = Windows ]; then 7z a $d.zip $d; else tar czf $d.tar.gz $d; fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: unmeta-${{ matrix.name }}
+          path: unmeta-${{ matrix.name }}.*
+
+  # the emulator is gpl-2, so whoever gets a build also gets the exact source of everything in it
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          mkdir -p unmeta-source/.cargo
+          git archive HEAD | tar x -C unmeta-source
+          cd unmeta-source
+          cargo vendor --locked > .cargo/config.toml
+          cd ..
+          tar czf unmeta-source.tar.gz unmeta-source
+      - uses: actions/upload-artifact@v7
+        with:
+          name: unmeta-source
+          path: unmeta-source.tar.gz
+
+  draft:
+    if: github.ref_type == 'tag'
+    needs: [build, source]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: unmeta-*
+          path: files
+          merge-multiple: true
+      - run: cd files && sha256sum * > sha256sums.txt
+      - run: gh release create "$GITHUB_REF_NAME" files/* --draft --verify-tag --generate-notes --title "unmeta $GITHUB_REF_NAME"
+        env:
+          GH_TOKEN: ${{ github.token }}
