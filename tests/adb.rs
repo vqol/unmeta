@@ -21,6 +21,7 @@ esac
 [ "$1" = -s ] && [ "$2" = "$(cat "$d/serial")" ] || { echo "adb: device '$2' not found" >&2; exit 1; }
 shift 2
 case "$*" in
+"shell getprop ro.serialno") echo ABC123 ;;
 "shell pm list packages -3 --user 0") printf 'package:com.b.game\r\npackage:com.a.game\r\npackage:com.x;reboot\r\nnonsense\r\n' ;;
 "shell pm path --user 0 com.a.game") cat "$d/paths" ;;
 "shell pm path"*) exit 1 ;;
@@ -60,7 +61,7 @@ impl Phone {
     }
     /// what it said, and if it worked
     fn run(&self, args: &[&str]) -> (bool, String) {
-        let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).arg("adb").args(args).env("ADB", self.0.join("adb")).env("TMPDIR", self.0.join("tmp")).current_dir(&self.0).output().unwrap();
+        let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).arg("adb").args(args).env("ADB", self.0.join("adb")).env("HOME", self.0.join("home")).env("TMPDIR", self.0.join("tmp")).current_dir(&self.0).output().unwrap();
         // never leaves gigabytes of apk behind
         assert_eq!(fs::read_dir(self.0.join("tmp")).unwrap().count(), 0, "{args:?}");
         (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr))
@@ -153,6 +154,38 @@ fn over_wifi() {
     for bad in [["pair", "192.168.1.5:37000", "12x456"], ["pair", "-x", "123456"]] {
         assert!(!p.run(&bad).0);
     }
+}
+
+#[test]
+fn knows_who_was_here() {
+    let p = Phone::new("known");
+    assert_eq!(p.run(&["known"]), (true, String::new()));
+    p.run(&["apps"]);
+    assert_eq!(p.run(&["known"]), (true, "Pixel 9 (ABC123)\n".into()));
+    // it's here now, so it isn't one from before
+    assert_eq!(p.run(&[]), (true, "ABC123  Pixel 9\n".into()));
+    // same phone over wifi is still one phone. plus one that only adb knows, and one with an id that looks different
+    p.set("devices", "");
+    p.set("serial", "192.168.1.5:41234");
+    p.run(&["pair", "192.168.1.5:37000", "123456"]);
+    p.run(&["apps"]);
+    fs::create_dir_all(p.0.join("home/.android")).unwrap();
+    let hosts = |guids: &[&str]| guids.iter().flat_map(|g| [&[10, g.len() as u8 + 2, 10, g.len() as u8], g.as_bytes()].concat()).collect::<Vec<u8>>();
+    let pb = p.0.join("home/.android/adb_known_hosts.pb");
+    let all = hosts(&["adb-ABC123-aB3xYz", "adb-R5-CT-0Zq1Lm", "strange"]);
+    fs::write(&pb, &all).unwrap();
+    assert_eq!(p.run(&["known"]), (true, "Pixel 9 (ABC123)\nR5-CT\nstrange\n".into()));
+    fs::remove_file(p.0.join("joined")).unwrap();
+    let (ok, said) = p.run(&[]);
+    assert!(ok && said.contains("ABC123  Pixel 9  (was here before, over wifi at 192.168.1.5:41234)\nR5-CT  R5-CT  (was here before)\n"), "{said}");
+    // broken lists are no list
+    for n in 0..all.len() {
+        fs::write(&pb, &all[..n]).unwrap();
+        assert!(p.run(&["known"]).0);
+    }
+    fs::write(&pb, [10, 255, 255, 255, 255, 15]).unwrap();
+    fs::write(p.0.join("home/.unmeta-tools/phones"), "\t\t\nx\n\u{1b}[2J\tevil\t\nXYZ\tOther\t-bad\n").unwrap();
+    assert_eq!(p.run(&["known"]), (true, "Other (XYZ)\n".into()));
 }
 
 #[test]

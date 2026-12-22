@@ -10,10 +10,14 @@ use std::{env, fs};
 /// where brew and people put things. an app started from the dock on a mac doesn't get the PATH a terminal has
 pub const PLACES: [&str; 4] = ["/opt/homebrew/bin", "/usr/local/bin", "/home/linuxbrew/.linuxbrew/bin", "/usr/bin"];
 
+/// the folder that's ours on this computer
+pub fn home() -> Option<PathBuf> {
+    Some(if cfg!(windows) { PathBuf::from(env::var_os("LOCALAPPDATA")?).join("unmeta/tools") } else { PathBuf::from(env::var_os("HOME")?).join(".unmeta-tools") })
+}
+
 /// where the installers put java, jadx and ghidra
 pub fn ours(what: &str) -> Option<PathBuf> {
-    let d = if cfg!(windows) { PathBuf::from(env::var_os("LOCALAPPDATA")?).join("unmeta/tools") } else { PathBuf::from(env::var_os("HOME")?).join(".unmeta-tools") };
-    Some(d.join(what)).filter(|p| p.is_dir())
+    home().map(|d| d.join(what)).filter(|p| p.is_dir())
 }
 
 /// a program: where the variable says it is, or anywhere a terminal would find it
