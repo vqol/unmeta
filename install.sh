@@ -2,7 +2,7 @@
 # builds unmeta and installs it: the app + the command line tool. mac and linux. run it again to update
 # usage: ./install.sh [--yes]     yes = don't ask, just get what's missing
 # or without having the code: curl -fsSL https://raw.githubusercontent.com/vqol/unmeta/main/install.sh | bash
-# macs still come with bash 3.2, so nothing newer than that in here
+# macs still come with bash 3.2, so nothing newer than that in here. it also needs ${name} in front of anything that's not plain ascii
 
 # not next to the code? then get the code first, and go on with the install.sh in there
 if [ -z "${BASH_SOURCE[0]}" ] || [ ! -f "$(dirname "${BASH_SOURCE[0]}")/desktop/Cargo.toml" ]; then
@@ -62,13 +62,13 @@ mark=(
 colors=('174;205;246' '8;28;109' '69;117;246' '81;202;251' '26;112;150' '127;159;221' '209;237;253' '48;153;202' '8;67;111' '36;86;183' '120;219;251' '63;141;250' '131;192;250' '99;136;248' '23;65;152' '161;187;239' '180;235;252' '9;47;113' '39;116;191' '122;157;249' '192;221;249' '151;229;252' '64;176;251' '17;86;136')
 # same ones for terminals that only know 256, like the one on older macs
 colors256=(153 17 69 81 24 110 195 68 23 25 117 69 111 69 24 147 153 17 31 111 153 117 75 24)
-# the word: which quarters of a character are filled in
+# the word: which quarters of a character are filled in. straight parts fill whole ones, so they stay in one piece
 word=(
-    0000000000000000000000000000000000000fd0000000000
-    8f500af4afdfffd0afcfffcefff40cf7bfc0bfff18e73ff40
-    af500af5af500af0af500ff00af5afdccef50ff000ccccff0
-    afd08ef5af500af0af500ff00af52fd008c00ff00ff408ff0
-    0333323023100230231003300031023333100233123331330
+    00000000000000000000000000000000000000ef000000000
+    ef000fd0ffefffd0ffefffcefffd08ef3fd40ffff58e73bf4
+    ff000ff0ff000ff0ff000ff000ff0ffcccff00ff000ccccff
+    ff000ff0ff000ff0ff000ff000ff0ff0000000ff00ff000ff
+    bfdc7ff0ff000ff0ff000ff000ff03fdcef100bfc4bfdc7ff
 )
 quarters=(' ' ▘ ▝ ▀ ▖ ▌ ▞ ▛ ▗ ▚ ▐ ▜ ▄ ▙ ▟ █)
 
@@ -80,7 +80,7 @@ off=; bold=; dim=; red=; green=; low=
 if [ $fancy ]; then off=$'\e[0m'; bold=$'\e[1m'; dim=$'\e[38;5;245m'; red=$'\e[38;5;203m'; green=$'\e[38;5;81m'; low=$'\e[38;5;239m'; fi
 
 W=0 H=0 LW=0 LH=0 frame=0 changed=1
-step=0 part=0 shown=0 words= said= since=0 failed= question= hint=
+step=0 part=0 shown=0 words= failed= question= hint=
 secret=99 busy= wave=-1 waveX=0 waveY=0 details= feed=() keys= TOP=0
 
 # a color for the terminal. $1 = 38 for the letter, 48 for behind it, $2 = "r;g;b" or a number
@@ -105,27 +105,28 @@ arrange() {
     elif ((W >= 53)); then LW=49 LH=5 mx=-1 wx=0 wy=0
     else LW=0 LH=0; fi
     # hot: til which frame there's something behind it. glint: what it looks like when the light goes over it
+    # filled in = the background, not a block: those have gaps between them when the terminal puts space between its lines
+    local on=$'\e[7m' un=$'\e[27m'
     cell=() glint=() hot=(); for ((x = 0; x < LW * LH; x++)); do cell[x]=' ' glint[x]=' ' hot[x]=0; done
     if ((LW > 0 && mx >= 0)); then
         if [ $true ]; then pal=("${colors[@]}"); else pal=("${colors256[@]}"); fi
         for ((y = 0; y < 10; y++)); do for ((x = 0; x < 20; x++)); do
             a=${mark[y * 2]:x:1} b=${mark[y * 2 + 1]:x:1} s=
             [ "$a$b" = .. ] && continue
-            if [ "$a" = . ]; then f=${abc%%$b*}; paint 38 "${pal[${#f}]}"; s="$REPLY▄"
-            else
-                f=${abc%%$a*}; paint 38 "${pal[${#f}]}"; s=$REPLY
-                if [ "$b" != . ]; then f=${abc%%$b*}; paint 48 "${pal[${#f}]}"; s+=$REPLY; fi
-                s+='▀'
-            fi
-            cell[y * LW + mx + x]="$s$off"
-            case "$a$b" in .*) glint[y * LW + mx + x]="$bold▄$off" ;; *.) glint[y * LW + mx + x]="$bold▀$off" ;; *) glint[y * LW + mx + x]="$bold█$off" ;; esac
+            [ "$b" = . ] || { f=${abc%%$b*}; paint 38 "${pal[${#f}]}"; s=$REPLY; }
+            if [ "$a" = . ]; then s+='▄'
+            elif [ "$b" = . ]; then f=${abc%%$a*}; paint 38 "${pal[${#f}]}"; s="${REPLY}${on}▄"
+            else f=${abc%%$a*}; paint 48 "${pal[${#f}]}"; s+="${REPLY}▄"; fi
+            cell[y * LW + mx + x]="${s}${off}"
+            case "$a$b" in .*) s='▄' ;; *.) s="${on}▄" ;; *) s="${on} " ;; esac
+            glint[y * LW + mx + x]="${bold}${s}${off}"
         done; done
     fi
     if ((LW > 0)); then
         for ((y = 0; y < 5; y++)); do for ((x = 0; x < 49; x++)); do
             a=$((16#${word[y]:x:1})); ((a)) || continue
-            cell[(y + wy) * LW + wx + x]=${quarters[a]}
-            glint[(y + wy) * LW + wx + x]=${quarters[a]}
+            s=${quarters[a]}; (((a & 3) == 3)) && s="${on}${quarters[15 - a]}${un}"
+            cell[(y + wy) * LW + wx + x]=$s glint[(y + wy) * LW + wx + x]=$s
         done; done
     fi
     # the line is as wide as the logo
@@ -221,20 +222,13 @@ draw() {
     n=$((shown * SW / 1000)) s=
     for ((i = 0; i < SW; i++)); do
         w=$(((i + SW * 9 - frame % SW) % SW))
-        if ((i == n - 1 && n < SW)) && [ ! $failed ]; then s+="$off$bold━$off"; elif ((i < n)); then s+="${blue[i]}━"; elif [ $failed ]; then s+="$red━"
+        if ((i == n - 1 && n < SW)) && [ ! $failed ]; then s+="$off${bold}━$off"; elif ((i < n)); then s+="${blue[i]}━"; elif [ $failed ]; then s+="${red}━"
         elif ((w < 3)); then s+=$'\e[38;5;247m━'; elif ((w < 7)); then s+=$'\e[38;5;242m━'; else s+=$'\e[38;5;236m━'; fi
     done
     page+=(''); put "$s$off" $SW; page+=('')
     # what it's doing on the left, how far on the right. a question takes the whole line
     if [ -n "$question" ]; then right="[Y/n]" name=$question; else right="$((shown / 10))%" name=$words; fi
     name=${name:0:SW-7}
-    # new text decrypts too
-    [ "$name" = "$said" ] || { said=$name; since=$frame; }
-    n=$(((frame - since) * 4))
-    if ((n < ${#name})); then
-        w=${name:0:n}; for ((i = n; i < ${#name} && i < n + 8; i++)); do w+=${hex:RANDOM % 16:1}; done
-        name=$(printf '%-*s' ${#name} "$w")
-    fi
     s="$dim"; [ -n "$question" ] && s="$bold"; [ $failed ] && s="$red"
     put "$s$name$off$(printf '%*s' $((SW - ${#name} - ${#right})) '')$dim$right$off" $SW
     if [ $details ]; then
