@@ -226,6 +226,41 @@ fn shuffled_header_in_one_buffer() {
     }
 }
 
+/// one number gone from the header = one section we can't know about. it can't end up as "that one's just empty"
+#[test]
+fn missing_header_number() {
+    let d = dir("missing_number");
+    for v in ["27", "31"] {
+        let (_, clean) = made_up(&d, v);
+        let first = u32::from_le_bytes(clean[8..12].try_into().unwrap()) as usize;
+        let mut b = clean.clone();
+        b[..4].fill(0x55);
+        let mut words: Vec<[u8; 4]> = b[8..first].chunks_exact(4).map(|w| w.try_into().unwrap()).collect();
+        words.reverse();
+        b[8..first].copy_from_slice(&words.concat());
+        let name = format!("missing_number{v}");
+        exact(build(&name, "in_place", &["-O2"], &xor(&b)), &clean);
+        let at = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let (at, b, clean) = (&at, &b, &clean);
+        std::thread::scope(|scope| {
+            for t in 0..4 {
+                scope.spawn(move || {
+                    let p = |n: String| at.join(n).display().to_string();
+                    for (o, junk) in (8..first).step_by(4).flat_map(|o| [(o, 0), (o, 212)]).skip(t).step_by(4) {
+                        let mut bad = b.clone();
+                        // 212 = two neighbours added up, so one can swallow the other
+                        bad[o..o + 4].copy_from_slice(&[junk, 0, 0, 0]);
+                        fs::write(p(format!("bad{t}.dat")), xor(&bad)).unwrap();
+                        if let Ok(got) = unmeta(&p("game.so".into()), &p(format!("bad{t}.dat")), &p(format!("out{t}.dat"))) {
+                            assert!(got == *clean, "v{v}: wiped {o:#x} and it saved a wrong file");
+                        }
+                    }
+                });
+            }
+        });
+    }
+}
+
 #[test]
 fn says_when_version_is_unknown() {
     let mut b = clean().1.clone();
