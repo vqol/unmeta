@@ -35,6 +35,12 @@ good to know:
 - `tests/samples.sh` grabs real files (v24.4, v31, v106, v108) from cpp2il. trust those over any spec
 - other projects are fine to read for layouts, never copy their code (il2cppinspectorredux is agpl)
 
+github actions:
+- `test.yml` every push, release + debug (debug panics on number overflows, release hides them)
+- `fuzz.yml` every night, runs `tests/fuzz.py` with new seeds. anything bad is in the run's `bad` file
+- `release.yml` on a `v*` tag, builds all 3 systems, tries each on a fake apk, makes a *draft* release. only the owner
+  publishes. mac minutes cost ~10x while the repo is private, so don't build mac anywhere else
+
 ## rules
 
 1. **never write a file that might be wrong.** failed check, tie, or search cut short = save nothing and say why.
