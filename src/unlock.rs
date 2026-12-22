@@ -3,7 +3,7 @@
 //! every app that can read its own files has the key somewhere. so try everything in there that could be one, and only
 //! believe it when the whole file makes sense
 use crate::code::{self, Folder};
-use crate::apk::{as_named, each, ext, is_text};
+use crate::apk::{as_named, each, ext, is_text, META};
 use crate::godot::{self, Blob, Pack};
 use crate::cipher::{Cipher, Mode, Sample};
 use crate::keys::{self, unbase64};
@@ -261,16 +261,31 @@ fn who_knows(name: &str, size: usize, b: &[u8]) -> bool {
 
 const GODOT: &str = "godot";
 
-type Samples = BTreeMap<String, Vec<(String, Vec<u8>)>>;
-
-/// (unlocked, still locked). writes nothing if it can't open anything, except when skip says that's fine
-pub fn run(apks: &[impl Deref<Target = [u8]>], out: &Path, skip: bool, verbose: bool) -> Result<(usize, usize), String> {
-    let mut samples = Samples::new();
-    let mut packs: Vec<Vec<u8>> = vec![];
+/// everything in a unity game that's locked besides the metadata: (unlocked, still locked). its keys are usually c# strings,
+/// and those are in the metadata
+pub fn rest(apks: &[impl Deref<Target = [u8]>], s: &crate::layout::Solved, to: &mut Folder, stop: Instant, verbose: bool) -> Result<(usize, usize), String> {
     let mut sizes = BTreeMap::<String, Vec<usize>>::new();
+    let locked = count(apks, &mut sizes, true, &mut |_| ())?;
+    if locked == 0 {
+        return Ok((0, 0));
+    }
+    println!("{locked} other file{} locked too", if locked == 1 { " is" } else { "s are" });
+    // the game itself is huge and all c#, nothing in there that isn't in the metadata
+    let (samples, mut code) = gather(apks, &sizes, &|n| !n.ends_with("/libil2cpp.so") && !n.ends_with("/libunity.so"), true)?;
+    code.push(Code { name: "strings".into(), bytes: s.literals() });
+    code.push(Code { name: "constants.so".into(), bytes: s.constants().to_vec() });
+    // the metadata's done, don't keep anybody waiting for files that might not even be encrypted
+    let stop = if samples.keys().any(|k| sure(k)) { stop } else { stop.min(Instant::now() + Duration::from_secs(30)) };
+    let keys = find_keys(&samples, &code, stop, verbose);
+    let n = if keys.is_empty() { 0 } else { write_all(apks, &[], &keys, &mut |n, b| to.add(n, b), locked)? };
+    Ok((n, locked - n))
+}
+
+/// how many are locked, and the sizes of the smallest ones of each kind. packs gets godot's packs
+fn count(apks: &[impl Deref<Target = [u8]>], sizes: &mut BTreeMap<String, Vec<usize>>, unity: bool, packs: &mut dyn FnMut(Vec<u8>)) -> Result<usize, String> {
     let mut locked = 0;
     each(apks, &mut |n, size, head| {
-        if let Some(kind) = locked_kind(n, size, head) {
+        if let Some(kind) = locked_kind(n, size, head).filter(|_| !(unity && n.ends_with(META))) {
             locked += 1;
             let v = sizes.entry(kind).or_default();
             v.push(size);
@@ -279,9 +294,40 @@ pub fn run(apks: &[impl Deref<Target = [u8]>], out: &Path, skip: bool, verbose: 
         }
         size > 100 && head().starts_with(b"GDPC")
     }, &mut |_, b| {
-        packs.push(b);
+        packs(b);
         Ok(())
     })?;
+    Ok(locked)
+}
+
+/// the smallest locked files, and everything that could have a key in it
+fn gather(apks: &[impl Deref<Target = [u8]>], sizes: &BTreeMap<String, Vec<usize>>, want: &dyn Fn(&str) -> bool, unity: bool) -> Result<(Samples, Vec<Code>), String> {
+    let (mut samples, mut code) = (Samples::new(), vec![]);
+    each(apks, &mut |n, size, head| {
+        let e = ext(n);
+        want(n) && (e == "so" || e == "dex" && !n.contains('/') || n == "resources.arsc") || !(unity && n.ends_with(META)) && sizes.values().any(|v| v.contains(&size)) && locked_kind(n, size, head).is_some()
+    }, &mut |n, b| {
+        if let Some(kind) = locked_kind(n, b.len(), &|| b[..b.len().min(4096)].to_vec()) {
+            let v = samples.entry(kind).or_default();
+            if v.len() < SAMPLES {
+                v.push((n.into(), b));
+            }
+        } else if matches!(ext(n), "so" | "dex" | "arsc") {
+            code.push(Code { name: n.into(), bytes: b });
+        }
+        Ok(())
+    })?;
+    Ok((samples, code))
+}
+
+type Samples = BTreeMap<String, Vec<(String, Vec<u8>)>>;
+
+/// (unlocked, still locked). writes nothing if it can't open anything, except when skip says that's fine
+pub fn run(apks: &[impl Deref<Target = [u8]>], out: &Path, skip: bool, verbose: bool) -> Result<(usize, usize), String> {
+    let mut samples = Samples::new();
+    let mut packs: Vec<Vec<u8>> = vec![];
+    let mut sizes = BTreeMap::<String, Vec<usize>>::new();
+    let mut locked = count(apks, &mut sizes, false, &mut |b| packs.push(b))?;
     let packs: Vec<Pack> = packs.iter().filter_map(|b| Pack::read(b)).collect();
     for p in &packs {
         let mut blobs: Vec<Blob> = p.locked_list().into_iter().collect();
@@ -307,21 +353,12 @@ pub fn run(apks: &[impl Deref<Target = [u8]>], out: &Path, skip: bool, verbose: 
         crate::tell(format_args!("left {locked}"));
         return Ok((0, locked));
     }
-    let mut code = vec![];
-    each(apks, &mut |n, size, head| {
-        let e = ext(n);
-        (e == "so" || e == "dex" && !n.contains('/') || n == "resources.arsc") || sizes.values().any(|v| v.contains(&size)) && locked_kind(n, size, head).is_some()
-    }, &mut |n, b| {
-        if let Some(kind) = locked_kind(n, b.len(), &|| b[..b.len().min(4096)].to_vec()) {
-            let v = samples.entry(kind).or_default();
-            if v.len() < SAMPLES {
-                v.push((n.into(), b));
-            }
-        } else if matches!(ext(n), "so" | "dex" | "arsc") {
-            code.push(Code { name: n.into(), bytes: b });
-        }
-        Ok(())
-    })?;
+    let (more, code) = gather(apks, &sizes, &|_| true, false)?;
+    for (kind, v) in more {
+        let have = samples.entry(kind).or_default();
+        have.extend(v);
+        have.truncate(SAMPLES);
+    }
     let keys = find_keys(&samples, &code, Instant::now() + Duration::from_secs(crate::max_time()), verbose);
     if keys.is_empty() && folder && !samples.keys().any(|k| sure(k)) {
         println!("{locked} file{} only {} encrypted, no key in the app opens {}", if locked == 1 { "" } else { "s" }, if locked == 1 { "looks" } else { "look" }, if locked == 1 { "it" } else { "them" });

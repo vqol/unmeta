@@ -441,6 +441,19 @@ fn folder_with_the_games_code() {
     assert!(read("loose/global-metadata.dat") == want && read("loose/libil2cpp.so") == read("libO2.so"));
 }
 
+/// the metadata isn't always the only locked thing
+#[test]
+fn other_locked_files_in_a_unity_game() {
+    let (d, apk, want) = fake_apk("more_locked", "35");
+    let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).args([apk("more_locked"), d.join("all").display().to_string(), "--ui".into()]).output().unwrap();
+    let said = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(o.status.success(), "{o:?}");
+    assert!(fs::read(d.join("all/assets/bin/Data/Managed/Metadata/global-metadata.dat")).unwrap() == want);
+    let levels: String = (0..30).map(|i| format!("{{\"id\": {i}, \"name\": \"level {i}\"}}")).collect::<Vec<_>>().join(", ");
+    assert_eq!(fs::read_to_string(d.join("all/assets/levels.json")).unwrap(), format!("{{\"levels\": [{levels}]}}"));
+    assert!(!d.join("all/assets/shop.json").exists() && said.contains("@left 1\n") && said.contains("1 still locked"), "{said}");
+}
+
 /// what the progress squares are made of
 #[test]
 fn says_which_step_its_on() {

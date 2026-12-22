@@ -8,7 +8,7 @@ use std::borrow::Cow;
 
 const SO: &str = "lib/arm64-v8a/libil2cpp.so";
 const SO_32: &str = "lib/armeabi-v7a/libil2cpp.so";
-const META: &str = "/global-metadata.dat";
+pub const META: &str = "/global-metadata.dat";
 /// way bigger than any real one. a tiny zip can claim to unpack to anything
 const MAX: usize = 1 << 30;
 /// for everything we read out of one apk, else it can list the same huge file 65535 times
