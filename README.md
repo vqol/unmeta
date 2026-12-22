@@ -8,6 +8,9 @@ most unity games on android/quest encrypt `global-metadata.dat` so Il2CppDumper 
 wants you to hand-write a decryptor per game. unmeta doesn't crack anything, it just lets the game decrypt
 its own metadata in an emulator and copies the result out.
 
+grab a build for linux, windows or mac (apple silicon) from [releases](https://github.com/vqol/unmeta/releases), or
+build it yourself. macs block apps that aren't signed, so there run `xattr -d com.apple.quarantine unmeta` once.
+
 ```
 cargo build --release          # needs cmake, first build ~1 min
 ./target/release/unmeta game.apk out.dat [-v] [-m version]
