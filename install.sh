@@ -1,7 +1,35 @@
 #!/bin/bash
 # builds unmeta and installs it: the app + the command line tool. mac and linux. run it again to update
 # usage: ./install.sh [--yes]     yes = don't ask, just get what's missing
+# or without having the code: curl -fsSL https://raw.githubusercontent.com/vqol/unmeta/main/install.sh | bash
 # macs still come with bash 3.2, so nothing newer than that in here
+
+# not next to the code? then get the code first, and go on with the install.sh in there
+if [ -z "${BASH_SOURCE[0]}" ] || [ ! -f "$(dirname "${BASH_SOURCE[0]}")/desktop/Cargo.toml" ]; then
+    # the rest of this file is still coming in, and curl complains when nobody reads it
+    [ -n "${BASH_SOURCE[0]}" ] || cat >/dev/null
+    from=https://github.com/vqol/unmeta to="$HOME/.unmeta"
+    no() { echo "✗ $1" >&2; exit 1; }
+    # without these, git on a mac is only a popup
+    if [ "$(uname -s)" = Darwin ] && ! xcode-select -p >/dev/null 2>&1; then
+        xcode-select --install >/dev/null 2>&1
+        no "needs apple's command line tools. a window just asked to install them, say yes and run this again when it's done"
+    fi
+    command -v git >/dev/null || no "needs git, install that first"
+    export GIT_TERMINAL_PROMPT=0
+    if [ -e "$to" ]; then
+        [ "$(git -C "$to" config remote.origin.url 2>/dev/null | sed 's/\.git$//')" = "$from" ] || no "$to is there already and it's not unmeta. move it somewhere else and run this again"
+        [ -z "$(git -C "$to" status --porcelain)" ] || no "something in $to was changed, so it's not getting updated. run $to/install.sh to install it like that"
+        echo "getting the newest unmeta.."
+        git -C "$to" fetch -q --depth 1 origin main && git -C "$to" checkout -q --detach FETCH_HEAD || no "couldn't update $to"
+    else
+        echo "getting unmeta.."
+        # gh knows who you are, for as long as the repo is private
+        git clone -q --depth 1 "$from" "$to" 2>/dev/null || { command -v gh >/dev/null && gh repo clone "$from" "$to" -- -q --depth 1; } || no "couldn't download it from $from"
+    fi
+    # what's coming in is this file, not the keyboard
+    if (: </dev/tty) 2>/dev/null; then exec bash "$to/install.sh" "$@" </dev/tty; else exec bash "$to/install.sh" "$@" </dev/null; fi
+fi
 cd "$(dirname "$0")" || exit 1
 os=$(uname -s); yes=; [ "$1" = --yes ] && yes=1
 path0=$PATH

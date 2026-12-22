@@ -80,13 +80,13 @@ saying every file has a password. all tested with fake apks that `cargo test` bu
 ## on your computer
 
 ```
-./install.sh        # mac and linux. gets what's missing (asks first), builds it, installs it
+curl -fsSL https://raw.githubusercontent.com/vqol/unmeta/main/install.sh | bash
 ```
 
-you get an app with a window (drop an app in, unlock it, look through the files, save the folder) and an `unmeta` command for
-the terminal. run it again to update. only tried on linux so far.
+mac and linux. it downloads the code to `~/.unmeta`, gets what's missing (asks first), builds it and installs it. you get an app with a window (drop an app in, unlock it, look through the files, save the folder) and an `unmeta` command for
+the terminal. same command again to update. only tried on linux so far.
 
-just want to try the window? `cargo run --release -p unmeta-desktop`
+already have the code? `./install.sh` does the same with that. just want to try the window? `cargo run --release -p unmeta-desktop`
 
 ## on your phone
 
