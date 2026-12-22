@@ -15,6 +15,9 @@ build it yourself. macs block apps that aren't signed, so there run `xattr -d co
 cargo build --release          # needs cmake, first build ~1 min
 ./target/release/unmeta game.apk out.dat [-v] [-m version]
 
+# any apk, unity or not: what it's made with, and which files in it look encrypted
+./target/release/unmeta any.apk
+
 # a split game, any order
 ./target/release/unmeta base.apk split_config.arm64_v8a.apk out.dat
 

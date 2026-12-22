@@ -354,14 +354,31 @@ fn several_apks() {
     assert!(unmeta_apks(&[&assets, &assets], &out).unwrap_err().contains("no libil2cpp.so"));
 }
 
+/// one apk and nothing else = just say what's in there
+#[test]
+fn looks_at_any_apk() {
+    let (_, apk, _) = fake_apk("looks", "31");
+    for (kind, want) in [
+        ("normal", "made with: unity (il2cpp)\n"),
+        ("split", "made with: unity (il2cpp)\n"),
+        ("not_unity", "made with: plain java / kotlin\n"),
+        ("flutter", "made with: flutter\n"),
+        ("locked", "made with: cocos\n1 .dex file isn't really .dex inside, probably encrypted: classes2.dex\n2 .lua files aren't really .lua inside, probably encrypted: assets/a.lua ...\n"),
+    ] {
+        let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).arg(apk(kind)).output().unwrap();
+        assert_eq!((String::from_utf8_lossy(&o.stdout).as_ref(), o.status.code()), (want, Some(0)), "{kind}");
+    }
+}
+
 #[test]
 fn bad_apks_say_why() {
     let (d, apk, _) = fake_apk("bad_apk", "31");
     let out = d.join("out.dat").display().to_string();
-    for (kind, why) in [("only_32bit", "32-bit"), ("no_metadata", "no global-metadata.dat"), ("not_unity", "no libil2cpp.so"), ("two_libs", "more than one"), ("damaged", "damaged"), ("bomb", "too much")] {
+    for (kind, why) in [("only_32bit", "32-bit"), ("no_metadata", "no global-metadata.dat"), ("not_unity", "only unlocks unity"), ("locked", "only unlocks unity"), ("two_libs", "more than one"), ("damaged", "damaged"), ("bomb", "too much")] {
         let said = unmeta_apk(&apk(kind), &out).unwrap_err();
         assert!(said.contains(why), "{kind}: {said}");
     }
+    assert!(!std::path::Path::new(&out).exists());
     // cut short or full of junk has to be an error too, not a panic
     let whole = fs::read(apk("normal")).unwrap();
     let cut = d.join("cut.apk").display().to_string();

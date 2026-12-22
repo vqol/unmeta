@@ -24,17 +24,27 @@ fn main() {
         args.drain(i..i + 2);
     }
     let a: Vec<&String> = args.iter().filter(|a| *a != "-v").collect();
-    if a.len() < 2 {
-        eprintln!("usage: unmeta <game.apk>... <out.dat> [-v] [-m version]\n       unmeta <libil2cpp.so> <global-metadata.dat> <out.dat> [-v] [-m version]");
+    if a.is_empty() {
+        eprintln!("usage: unmeta <any.apk>    (just says what's in there)\n       unmeta <game.apk>... <out.dat> [-v] [-m version]\n       unmeta <libil2cpp.so> <global-metadata.dat> <out.dat> [-v] [-m version]");
         exit(2)
     }
     let read = |p: &str| fs::read(p).unwrap_or_else(|e| die(format!("{p}: {e}")));
     // apks can be gigabytes and we need a few MB of it. mapping is only unsafe if somebody changes the file while we read
     let map = |p: &str| fs::File::open(p).and_then(|f| unsafe { memmap2::Mmap::map(&f) }).unwrap_or_else(|e| die(format!("{p}: {e}")));
+    if let [one] = a[..] {
+        let b = map(one);
+        if !apk::is_zip(&b) {
+            die(format!("{one} isn't an apk"));
+        }
+        return println!("{}", apk::look(&[b]).unwrap_or_else(|e| die(e)).join("\n"));
+    }
     let (out, files) = a.split_last().unwrap();
     let apks: Vec<_> = files.iter().map(|p| map(p)).collect();
     let (so, meta) = match apks.iter().position(|b| !apk::is_zip(b)) {
-        None => apk::open(&apks).unwrap_or_else(|e| die(e)),
+        None => {
+            println!("{}", apk::look(&apks).unwrap_or_else(|e| die(e)).join("\n"));
+            apk::open(&apks).unwrap_or_else(|e| die(e))
+        }
         Some(_) if files.len() == 2 => (read(files[0]), read(files[1])),
         Some(i) => die(format!("{} isn't an apk. for loose files give it both: libil2cpp.so global-metadata.dat out.dat", files[i])),
     };

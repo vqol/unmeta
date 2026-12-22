@@ -82,41 +82,129 @@ struct Found {
     so: Option<Vec<u8>>,
     meta: Option<Vec<u8>>,
     only_32: bool,
-    total: usize,
 }
 
-fn search(b: &[u8], nested: bool, f: &mut Found) -> Result<(), String> {
+type Visit<'v> = dyn FnMut(&Entry, &mut usize) -> Result<(), String> + 'v;
+
+/// every file in there, and in the apks inside it
+fn walk(b: &[u8], nested: bool, total: &mut usize, visit: &mut Visit) -> Result<(), String> {
     for e in entries(b).ok_or("that apk is damaged or cut short")? {
-        let slot = if e.name == SO.as_bytes() {
-            &mut f.so
-        } else if e.name.ends_with(META.as_bytes()) {
-            &mut f.meta
+        if !nested && e.name.ends_with(b".apk") {
+            walk(&unpack(&e, total)?, true, total, visit)?;
         } else {
-            f.only_32 |= e.name == SO_32.as_bytes();
-            if !nested && e.name.ends_with(b".apk") {
-                search(&unpack(&e, &mut f.total)?, true, f)?;
-            }
-            continue;
-        };
-        let new = unpack(&e, &mut f.total)?;
-        if slot.as_ref().is_some_and(|old| *old != *new) {
-            return Err(format!("there's more than one {} in there and they're different, unzip the right one yourself", String::from_utf8_lossy(e.name)));
+            visit(&e, total)?;
         }
-        *slot = Some(new.into_owned());
     }
     Ok(())
 }
 
+fn take(e: &Entry, total: &mut usize, f: &mut Found) -> Result<(), String> {
+    let slot = if e.name == SO.as_bytes() {
+        &mut f.so
+    } else if e.name.ends_with(META.as_bytes()) {
+        &mut f.meta
+    } else {
+        f.only_32 |= e.name == SO_32.as_bytes();
+        return Ok(());
+    };
+    let new = unpack(e, total)?;
+    if slot.as_ref().is_some_and(|old| *old != *new) {
+        return Err(format!("there's more than one {} in there and they're different, unzip the right one yourself", String::from_utf8_lossy(e.name)));
+    }
+    *slot = Some(new.into_owned());
+    Ok(())
+}
+
+/// file that gives it away -> what the app is made with. first one wins
+const MADE_WITH: [(&str, &str); 14] = [
+    ("libil2cpp.so", "unity (il2cpp)"),
+    ("global-metadata.dat", "unity (il2cpp)"),
+    ("Assembly-CSharp.dll", "unity (mono)"),
+    ("libunity.so", "unity"),
+    ("libUE4.so", "unreal"),
+    ("libUnreal.so", "unreal"),
+    ("libgodot_android.so", "godot"),
+    ("libcocos2dcpp.so", "cocos"),
+    ("libcocos2djs.so", "cocos"),
+    ("libcocos2dlua.so", "cocos"),
+    ("libflutter.so", "flutter"),
+    ("libreactnativejni.so", "react native"),
+    ("libmonodroid.so", ".net"),
+    ("classes.dex", "plain java / kotlin"),
+];
+
+/// does a file start like its name says it should? None = no idea what it should look like
+fn as_named(ext: &str, b: &[u8]) -> Option<bool> {
+    let any = |m: &[&[u8]]| m.iter().any(|m| b.starts_with(m));
+    Some(match ext {
+        "dex" => any(&[b"dex\n", b"cdex"]),
+        "so" => any(&[b"\x7fELF"]),
+        "dll" => any(&[b"MZ"]),
+        // lots of apps have webp files called .png
+        "png" | "jpg" | "webp" => any(&[b"\x89PNG", b"\xff\xd8", b"RIFF", b"GIF8"]),
+        // these can be compiled too: lua, luajit, react native's hermes
+        "lua" | "js" | "json" | "bundle" => any(&[b"\x1bLua", b"\x1bLJ", b"\xc6\x1f\xbc\x03"]) || is_text(b),
+        _ => return None,
+    })
+}
+
+fn is_text(b: &[u8]) -> bool {
+    let ok = match std::str::from_utf8(b) {
+        Ok(_) => true,
+        // we only read the start, that can cut a letter in half
+        Err(e) => e.error_len().is_none() && b.len() - e.valid_up_to() < 4,
+    };
+    ok && !b.iter().any(|c| *c < 32 && !b"\t\n\r\x0c".contains(c))
+}
+
+/// what any apk is made with and which files in it look encrypted. works for everything, not just unity
+pub fn look(apks: &[impl std::ops::Deref<Target = [u8]>]) -> Result<Vec<String>, String> {
+    const HEAD: usize = 4096;
+    let (mut made, mut total) = (MADE_WITH.len(), 0);
+    let mut locked = std::collections::BTreeMap::<String, (usize, String)>::new();
+    for b in apks {
+        walk(b, false, &mut total, &mut |e, total| {
+            let name = String::from_utf8_lossy(e.name);
+            let file = name.rsplit('/').next().unwrap_or("");
+            made = made.min(MADE_WITH.iter().position(|(n, _)| *n == file).unwrap_or(made));
+            let ext = file.rsplit_once('.').map_or("", |x| x.1);
+            // the start is enough, and nobody should wait for a whole game to unpack
+            if as_named(ext, b"").is_none() || e.size == 0 {
+                return Ok(());
+            }
+            *total += HEAD;
+            let head = match e.method {
+                8 => match miniz_oxide::inflate::decompress_to_vec_with_limit(e.data, HEAD) {
+                    Ok(x) => x,
+                    Err(x) => x.output,
+                },
+                _ => e.data[..e.data.len().min(HEAD)].to_vec(),
+            };
+            if !head.is_empty() && as_named(ext, &head) == Some(false) {
+                locked.entry(ext.into()).or_insert((0, name.escape_debug().to_string())).0 += 1;
+            }
+            Ok(())
+        })?;
+    }
+    let mut out = vec![format!("made with: {}", MADE_WITH.get(made).map_or("no idea", |m| m.1))];
+    out.extend(locked.into_iter().map(|(ext, (n, first))| match n {
+        1 => format!("1 .{ext} file isn't really .{ext} inside, probably encrypted: {first}"),
+        _ => format!("{n} .{ext} files aren't really .{ext} inside, probably encrypted: {first} ..."),
+    }));
+    Ok(out)
+}
+
 /// (libil2cpp.so, global-metadata.dat), from one apk or all the split ones of a game
 pub fn open(apks: &[impl std::ops::Deref<Target = [u8]>]) -> Result<(Vec<u8>, Vec<u8>), String> {
-    let mut f = Found::default();
+    let (mut f, mut total) = (Found::default(), 0);
     for b in apks {
-        search(b, false, &mut f)?;
+        walk(b, false, &mut total, &mut |e, total| take(e, total, &mut f))?;
     }
     match (f.so, f.meta) {
         (Some(so), Some(meta)) => Ok((so, meta)),
         (None, _) if f.only_32 => Err("this apk only has the 32-bit version of the game, unmeta needs arm64".into()),
-        (None, _) => Err("no libil2cpp.so in there. not a unity il2cpp game, or the code is in another split apk".into()),
+        (None, Some(_)) => Err("no libil2cpp.so in there. the code is probably in another split apk, give it all of them".into()),
+        (None, None) => Err("unmeta only unlocks unity il2cpp games so far, and there's no libil2cpp.so or global-metadata.dat in there".into()),
         (_, None) => Err("no global-metadata.dat in there. it's in another split apk, or the game hides it under another name".into()),
     }
 }
