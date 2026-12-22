@@ -23,7 +23,7 @@ again to update. only tried on linux so far.
 
 - grab a build from [releases](https://github.com/vqol/unmeta/releases), for linux, windows or mac (apple silicon). macs block apps that aren't signed, so there run `xattr -d com.apple.quarantine unmeta` once
 - already have the code? `./install.sh` does the same with that
-- only the command: `cargo build --release`, needs cmake. it ends up in `target/release/unmeta`
+- only the command: `cargo build --release`, needs cmake and pkg-config. it ends up in `target/release/unmeta`
 - only the window: `cargo run --release -p unmeta-desktop`
 - the code lives in `~/.unmeta` when you use the one line above
 

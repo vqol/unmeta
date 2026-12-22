@@ -310,6 +310,9 @@ more() {
 }
 
 build() {
+    # unicorn's build gives up without pkg-config, and a mac doesn't come with one. all it wants to know is if unicorn
+    # is installed already, and "false" says no to everything
+    command -v pkg-config >/dev/null || export PKG_CONFIG=false
     # cargo counts for us when it thinks somebody's looking
     CARGO_TERM_PROGRESS_WHEN=always CARGO_TERM_PROGRESS_WIDTH=100 CARGO_TERM_COLOR=never CARGO_PROFILE_RELEASE_STRIP=symbols \
         cargo build --release --locked -p unmeta -p unmeta-desktop >"$log" 2>&1 </dev/null & job=$!
