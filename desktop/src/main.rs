@@ -5,11 +5,13 @@
 
 mod engine;
 mod look;
+mod viewer;
 
 use eframe::egui::{self, vec2, Align, Color32, CornerRadius, Layout, RichText, Sense, Ui};
 use engine::Engine;
 use look::{Look, ACCENTS};
 use std::path::{Path, PathBuf};
+use viewer::Viewer;
 
 fn main() -> eframe::Result {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -19,7 +21,7 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../android/res/drawable-nodpi/mark.png")).unwrap_or_default();
-    let view = egui::ViewportBuilder::default().with_title("unmeta").with_app_id("unmeta").with_inner_size([940.0, 680.0]).with_min_inner_size([620.0, 480.0]).with_icon(icon);
+    let view = egui::ViewportBuilder::default().with_title("unmeta").with_app_id("unmeta").with_inner_size([1120.0, 740.0]).with_min_inner_size([620.0, 480.0]).with_icon(icon);
     eframe::run_native("unmeta", eframe::NativeOptions { viewport: view, ..Default::default() }, Box::new(|cc| Ok(Box::new(App::new(cc, args.iter().map(PathBuf::from).collect())))))
 }
 
@@ -85,6 +87,7 @@ struct App {
     out: PathBuf,
     /// what's in there, biggest first
     inside: Vec<(String, u64)>,
+    viewer: Option<Viewer>,
     any_locked: bool,
 }
 
@@ -106,6 +109,7 @@ impl App {
             mark: cc.egui_ctx.load_texture("mark", pixels, egui::TextureOptions::LINEAR),
             out: std::env::temp_dir().join(format!("unmeta-{}", std::process::id())),
             inside: vec![],
+            viewer: None,
             any_locked: true,
         };
         if !files.is_empty() {
@@ -140,6 +144,7 @@ impl App {
     fn clean(&mut self) {
         self.engine = None; // or it'd still be writing
         self.inside.clear();
+        self.viewer = None;
         let _ = std::fs::remove_dir_all(&self.out);
         let _ = std::fs::remove_dir_all(self.out.with_extension("part"));
     }
@@ -255,6 +260,35 @@ impl App {
         }
     }
 
+    /// it worked. a short bit about it, and then all the room is for the files
+    fn done(&mut self, ui: &mut Ui, run: &engine::Run) {
+        let (l, ctx) = (self.look, ui.ctx().clone());
+        if self.inside.is_empty() {
+            self.inside = files_in(&self.out);
+        }
+        let mut v = self.viewer.take().unwrap_or_else(|| Viewer::new(self.out.clone(), &self.inside, &run.got, &ctx));
+        let (head, sub) = run.words(engine::State::Done, self.any_locked, self.inside.iter().map(|x| x.1).sum());
+        ui.horizontal(|ui| {
+            ui.set_height(54.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if l.button(ui, "Save folder…", true, 0.0).clicked() {
+                    self.save();
+                }
+                if l.quiet(ui, "Log").clicked() {
+                    v.log(&run.log, &ctx);
+                }
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.add(egui::Label::new(l.bold(&format!("{}: {}", self.name(), head.to_lowercase()), 22.0)).truncate());
+                    let say = if self.note.is_empty() { l.text(&sub, 14.5).color(l.dim) } else { l.text(&self.note, 14.5).color(l.accent_text()) };
+                    ui.add(egui::Label::new(say).truncate());
+                });
+            });
+        });
+        ui.add_space(8.0);
+        v.show(ui, l);
+        self.viewer = Some(v);
+    }
+
     fn app(&mut self, ui: &mut Ui) {
         let l = self.look;
         let Some(run) = self.engine.as_ref().map(|e| e.now()) else { return };
@@ -266,9 +300,6 @@ impl App {
         ui.add_space(16.0);
 
         let state = run.state(self.unlocking);
-        if state == engine::State::Done && self.inside.is_empty() {
-            self.inside = files_in(&self.out);
-        }
         if state == engine::State::Looked {
             self.any_locked = !run.locked.is_empty();
         }
@@ -311,11 +342,6 @@ impl App {
                         }
                     }
                 }
-                engine::State::Done => {
-                    if b(ui, "Save folder…", true) {
-                        self.save();
-                    }
-                }
                 engine::State::Failed => {
                     if b(ui, "Copy log", true) {
                         ctx.copy_text(format!("unmeta log for {}\n{}", self.name(), run.log));
@@ -334,23 +360,6 @@ impl App {
         if !self.note.is_empty() {
             ui.add_space(6.0);
             ui.label(l.text(&self.note, 15.0).color(l.accent_text()));
-        }
-        if state == engine::State::Done {
-            ui.add_space(12.0);
-            egui::Frame::new().fill(l.card).corner_radius(28.0).inner_margin(egui::Margin::symmetric(22, 18)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(l.bold("In the folder", 18.0));
-                ui.add_space(4.0);
-                for (n, size) in self.inside.iter().take(200) {
-                    ui.horizontal(|ui| {
-                        ui.label(l.text(n, 14.0).color(l.ink));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(l.text(&engine::size(*size), 14.0).color(l.dim)));
-                    });
-                }
-                if self.inside.len() > 200 {
-                    ui.label(l.text(&format!("and {} more", self.inside.len() - 200), 14.0).color(l.dim));
-                }
-            });
         }
         ui.add_space(12.0);
         if l.quiet(ui, if self.log { "Hide log" } else { "Show log" }).clicked() {
@@ -386,7 +395,7 @@ impl App {
         card(ui, "Accent color", "", &mut |ui| l.accents(ui, &mut self.set.accent));
         card(ui, "Give up after", "Stubborn apps need longer.", &mut |ui| l.choice(ui, &["3 min", "10 min", "30 min"], &mut self.set.limit));
         card(ui, "Readable code", "Also saves the code as text: java listings, and for unity games every class with where its code is. Takes longer and more space.", &mut |ui| l.choice(ui, &["Off", "On"], &mut self.set.readable));
-        card(ui, concat!("unmeta ", env!("CARGO_PKG_VERSION")), "Only use it on apps you're allowed to look inside. Everything stays on this computer, it never goes online. unmeta is MIT, the emulator inside it (unicorn) is GPL 2, the font (Google Sans Flex) is OFL.", &mut |_| {});
+        card(ui, concat!("unmeta ", env!("CARGO_PKG_VERSION")), "Only use it on apps you're allowed to look inside. Everything stays on this computer, it never goes online. unmeta is MIT, the emulator inside it (unicorn) is GPL 2, the fonts are Google Sans Flex (OFL) and Hack (MIT).", &mut |_| {});
     }
 }
 
@@ -397,7 +406,7 @@ fn files_in(d: &Path) -> Vec<(String, u64)> {
         for f in std::fs::read_dir(p).into_iter().flatten().flatten() {
             match f.metadata() {
                 Ok(m) if m.is_dir() => todo.push(f.path()),
-                Ok(m) => out.extend(f.path().strip_prefix(d).ok().map(|n| (n.display().to_string(), m.len()))),
+                Ok(m) => out.extend(f.path().strip_prefix(d).ok().map(|n| (n.display().to_string().replace('\\', "/"), m.len()))),
                 _ => {}
             }
         }
@@ -435,6 +444,10 @@ impl eframe::App for App {
         egui::CentralPanel::default().frame(fill(self.look.bg, 16, 16)).show(ctx, |ui| match self.page {
             Page::Home => self.home(ui),
             p => {
+                let run = self.engine.as_ref().map(|e| e.now()).filter(|r| p == Page::App && r.state(self.unlocking) == engine::State::Done);
+                if let Some(run) = run {
+                    return self.done(ui, &run);
+                }
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     ui.set_max_width(ui.available_width().min(760.0));
                     if p == Page::App { self.app(ui) } else { self.settings(ui) }
