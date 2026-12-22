@@ -33,6 +33,9 @@ elif kind=='no_key': files+=[(n,xxtea(gzip.compress(b),b'not in there....')) for
 elif kind=='half':   # one file has another key, that one stays locked
     files+=[(JS[0][0],xxtea(gzip.compress(JS[0][1]),KEY)),(JS[1][0],xxtea(gzip.compress(JS[1][1]),b'not in there....'))]; want=[(JS[0][0][:-1],JS[0][1])]; so=('libcocos2djs.so',lib('-DKEY="%s"'%KEY.decode()))
 elif kind=='nothing_locked': files+=[('assets/a.js',b'let a = 1'),('assets/song.ogg',os.urandom(5000))]; so=('libgame.so',lib('-DKEY="%s"'%KEY.decode()))
+elif kind=='bad_names':   # an app that tries to write outside the folder, or something no computer can save
+    files+=[(n,b'let a = %d'%i) for i,n in enumerate(['assets/../../../out.js','/etc/x.js','assets/CON.js','assets/A.js','assets/a.js','assets/a.js/b.js','assets/a:b*?.js','assets/'+'n'*300+'.js','assets/dot. /c.js','assets\\d.js'])]
+    so=('libgame.so',lib('-DKEY="%s"'%KEY.decode()))
 elif kind.startswith('godot_'):   # my own empty project, exported by real godot 3.6, 4.4 and 4.8 with sha256("test") as the key
     v=kind[6:]; z=zipfile.ZipFile(f'{here}/godot/{v}.zip'); files+=[(n,z.read(n)) for n in z.namelist()]
     z=zipfile.ZipFile(f'{here}/godot/want_{v.split("_")[0]}.zip'); want=[(n,z.read(n)) for n in z.namelist() if (v,n)!=('v48','data.json')]   # that one wasn't locked

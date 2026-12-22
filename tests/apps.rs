@@ -73,6 +73,59 @@ fn says_when_it_cant() {
     assert!(said.contains("error: nothing in this app looks locked"), "{said}");
 }
 
+/// no .zip or .dat at the end = a folder with all the code, unlocked or not
+fn folder(kind: &str, more: &[&str]) -> (PathBuf, BTreeMap<String, Vec<u8>>, String) {
+    let d = fake(kind);
+    let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).arg(d.join("app.apk")).arg(d.join("code")).args(more).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let got = files(&d.join("code"));
+    assert!(!d.join("code.part").exists());
+    (d, got, String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+#[test]
+fn folder_with_all_the_code() {
+    for (kind, lib) in [("js", "libcocos2djs.so"), ("half", "libcocos2djs.so"), ("lua", "libcocos2dlua.so"), ("godot_v48", "libgodot_android.so"), ("nothing_locked", "libgame.so")] {
+        let (d, got, said) = folder(kind, &["--ui"]);
+        let mut want = files(&d.join("want"));
+        want.insert("classes.dex".into(), b"dex\n035\0".repeat(99));
+        want.insert(format!("lib/arm64-v8a/{lib}"), fs::read(d.join("lib.so")).unwrap());
+        if kind == "nothing_locked" {
+            want.insert("assets/a.js".into(), b"let a = 1".to_vec());
+        }
+        assert_eq!(got.keys().collect::<Vec<_>>(), want.keys().collect::<Vec<_>>(), "{kind}");
+        assert!(got == want, "{kind}: wrong bytes");
+        assert!(said.contains("|Save\n") && steps(&said) == 4 - (kind == "nothing_locked") as usize * 2, "{kind}: {said}");
+        assert_eq!(said.contains("@left 1\n"), kind == "half", "{said}");
+    }
+}
+
+/// can't unlock it = no folder that looks finished. asking for just the rest is fine
+#[test]
+fn folder_without_the_locked_files() {
+    let d = fake("no_key");
+    let run = |more: &[&str]| Command::new(env!("CARGO_BIN_EXE_unmeta")).arg(d.join("app.apk")).arg(d.join("code")).args(more).output().unwrap();
+    assert!(!run(&[]).status.success() && !d.join("code").exists() && !d.join("code.part").exists());
+    let o = run(&["--skip-locked"]);
+    assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("2 still locked"), "{o:?}");
+    assert_eq!(files(&d.join("code")).into_keys().collect::<Vec<_>>(), ["classes.dex", "lib/arm64-v8a/libcocos2djs.so"]);
+    // never mix it into something that's already there
+    let o = run(&["--skip-locked"]);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("already"), "{o:?}");
+}
+
+#[test]
+fn folder_keeps_everything_inside() {
+    let (d, got, _) = folder("bad_names", &[]);
+    let mut js: Vec<_> = got.iter().filter(|(n, _)| n.ends_with(".js")).map(|(_, b)| b.clone()).collect();
+    js.sort();
+    assert_eq!(js, (0..10).map(|i| format!("let a = {i}").into_bytes()).collect::<Vec<_>>(), "{:?}", got.keys());
+    assert!(!d.join("out.js").exists() && !d.parent().unwrap().join("out.js").exists());
+    for n in got.keys() {
+        assert!(n.split('/').all(|p| p.len() < 200 && !p.contains([':', '*', '?', '\\']) && !p.ends_with(['.', ' ']) && p != "CON.js"), "{n}");
+    }
+}
+
 /// checks the progress lines and gives back the last step it got to
 fn steps(said: &str) -> usize {
     let all = said.lines().filter_map(|l| l.strip_prefix("@stages ")).next_back().expect(said).split('|').count();

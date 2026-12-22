@@ -1,0 +1,134 @@
+//! the folder with all of an app's code in it: what was locked comes out unlocked, the rest is copied as it is
+use crate::{apk::{each, ext}, unlock::locked_kind};
+use std::{collections::HashSet, fs, io, ops::Deref, path::{Path, PathBuf}};
+
+/// a .dat or .zip at the end means just that file
+pub fn is_folder(out: &Path) -> bool {
+    !matches!(ext(&out.to_string_lossy().to_lowercase()), "dat" | "zip")
+}
+
+/// a name out of an app that's safe to make on any computer. never leaves the folder it's in
+pub fn safe_name(name: &str) -> String {
+    name.split(['/', '\\']).filter(|p| !matches!(p.trim(), "" | "." | "..")).map(|p| {
+        let mut s: String = p.chars().map(|c| if c.is_control() || "<>:\"|?*".contains(c) { '_' } else { c }).collect();
+        if s.len() > 150 {
+            // keep the end, that says what it is
+            let at = (s.len() - 150..).find(|i| s.is_char_boundary(*i)).unwrap();
+            s.drain(..at);
+        }
+        if s.ends_with(['.', ' ']) {
+            s.push('_');
+        }
+        // windows thinks these are printers and stuff, even with something behind the dot
+        let stem = s.split('.').next().unwrap().trim().to_lowercase();
+        let odd = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul") || stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt"));
+        if odd { format!("_{s}") } else { s }
+    }).collect::<Vec<_>>().join("/")
+}
+
+/// everything goes in "name.part" first, so there's never a half finished one that looks done
+pub struct Folder {
+    part: PathBuf,
+    to: PathBuf,
+    /// lowercase, since some disks think A and a are the same
+    names: HashSet<String>,
+    files: usize,
+}
+
+impl Folder {
+    /// better to hear it now than after a few minutes of work
+    pub fn free(to: &Path) -> Result<PathBuf, String> {
+        if to.exists() && !(to.is_dir() && fs::read_dir(to).is_ok_and(|mut d| d.next().is_none())) {
+            return Err(format!("{} is already there, pick a new name so nothing gets mixed up", to.display()));
+        }
+        let mut part = to.as_os_str().to_owned();
+        part.push(".part");
+        let part = PathBuf::from(part);
+        if part.exists() {
+            return Err(format!("{} is still there from another run. delete it first", part.display()));
+        }
+        Ok(part)
+    }
+
+    pub fn new(to: &Path) -> Result<Folder, String> {
+        let part = Self::free(to)?;
+        fs::create_dir_all(&part).map_err(|e| format!("{}: {e}", part.display()))?;
+        Ok(Folder { part, to: to.into(), names: HashSet::new(), files: 0 })
+    }
+
+    pub fn add(&mut self, name: &str, b: &[u8]) -> io::Result<()> {
+        let name = match safe_name(name) {
+            n if n.is_empty() => "no name".into(),
+            n => n,
+        };
+        // two with the same name, or a file where another one needs a folder
+        let taken = |n: &str, names: &HashSet<String>| {
+            let n = n.to_lowercase();
+            names.contains(&n) || n.match_indices('/').any(|(i, _)| names.contains(&n[..i])) || self.part.join(&n).is_dir()
+        };
+        let mut free = name.clone();
+        let mut k = 1;
+        while taken(&free, &self.names) {
+            k += 1;
+            free = format!("{k}/{name}");
+        }
+        let p = self.part.join(&free);
+        fs::create_dir_all(p.parent().unwrap())?;
+        fs::write(p, b)?;
+        self.names.insert(free.to_lowercase());
+        self.files += 1;
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<(), String> {
+        // an empty one can be there already, windows won't rename over that
+        let _ = fs::remove_dir(&self.to);
+        fs::rename(&self.part, &self.to).map_err(|e| format!("{}: {e}", self.to.display()))?;
+        crate::tell(format_args!("files {}", self.files));
+        Ok(())
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        // gone already when it worked
+        let _ = fs::remove_dir_all(&self.part);
+    }
+}
+
+/// is it something the app runs?
+pub fn is_code(name: &str, head: &dyn Fn() -> Vec<u8>) -> bool {
+    match ext(name) {
+        "dex" | "so" | "dll" | "js" | "jsc" | "lua" | "luac" | "py" | "pyc" | "gd" | "gdc" | "wasm" | "hbc" | "swf" | "nut" | "cs" | "bc" => true,
+        // react native's code and unity's assets have the same ending
+        "bundle" => !head().starts_with(b"Unity"),
+        _ => false,
+    }
+}
+
+/// everything the app runs that isn't locked, exactly as it is. step = which one this is, for the progress squares
+pub fn copy(apks: &[impl Deref<Target = [u8]>], to: &mut Folder, step: usize) -> Result<(), String> {
+    let mut chips = HashSet::new();
+    each(apks, &mut |n, _, _| {
+        chips.extend(chip(n).map(|c| c.to_string()));
+        false
+    }, &mut |_, _| Ok(()))?;
+    // every kind of phone gets its own copy of the same libraries, one is enough
+    let best = ["arm64-v8a", "armeabi-v7a", "armeabi", "x86_64", "x86"].into_iter().find(|c| chips.contains(*c));
+    let pick = |n: &str, size: usize, head: &dyn Fn() -> Vec<u8>| size > 0 && chip(n).is_none_or(|c| Some(c) == best) && is_code(n, head) && locked_kind(n, size, head).is_none();
+    let (mut total, mut nth) = (0, 0);
+    each(apks, &mut |n, size, head| {
+        total += pick(n, size, head) as usize;
+        false
+    }, &mut |_, _| Ok(()))?;
+    each(apks, &mut |n, size, head| pick(n, size, head), &mut |n, b| {
+        crate::at(step, nth as f32 / total as f32, format_args!("saving file {} of {total}", nth + 1));
+        nth += 1;
+        to.add(n, &b).map_err(|e| format!("{n:?}: {e}"))
+    })
+}
+
+/// "arm64-v8a" out of lib/arm64-v8a/x.so
+fn chip(name: &str) -> Option<&str> {
+    name.strip_prefix("lib/")?.split_once('/').map(|x| x.0)
+}

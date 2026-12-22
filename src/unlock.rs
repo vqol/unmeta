@@ -2,6 +2,7 @@
 //!
 //! every app that can read its own files has the key somewhere. so try everything in there that could be one, and only
 //! believe it when the whole file makes sense
+use crate::code::{self, Folder};
 use crate::apk::{as_named, each, ext};
 use crate::godot::{self, Blob, Pack};
 use crate::{elf::Elf, emu::Emu};
@@ -185,7 +186,7 @@ fn byte_keys<const N: usize>(code: &[Code]) -> Vec<&[u8; N]> {
 }
 
 /// what kind of locked file it is. files of one kind usually share a key
-fn locked_kind(name: &str, size: usize, head: &dyn Fn() -> Vec<u8>) -> Option<String> {
+pub fn locked_kind(name: &str, size: usize, head: &dyn Fn() -> Vec<u8>) -> Option<String> {
     let b = (size > 0).then(head)?;
     match godot::is_blob(&b, size) {
         true => Some(GODOT.into()),
@@ -197,8 +198,8 @@ const GODOT: &str = "godot";
 
 type Samples = BTreeMap<String, Vec<(String, Vec<u8>)>>;
 
-/// (unlocked, still locked). writes nothing if it can't open anything
-pub fn run(apks: &[impl Deref<Target = [u8]>], out: &Path, verbose: bool) -> Result<(usize, usize), String> {
+/// (unlocked, still locked). writes nothing if it can't open anything, except when skip says that's fine
+pub fn run(apks: &[impl Deref<Target = [u8]>], out: &Path, skip: bool, verbose: bool) -> Result<(usize, usize), String> {
     let mut samples = Samples::new();
     let mut packs: Vec<Vec<u8>> = vec![];
     let mut sizes = BTreeMap::<String, Vec<usize>>::new();
@@ -228,8 +229,18 @@ pub fn run(apks: &[impl Deref<Target = [u8]>], out: &Path, verbose: bool) -> Res
             samples.entry(GODOT.into()).or_default().push(("the pack".into(), b.raw()));
         }
     }
-    if locked == 0 {
+    let folder = code::is_folder(out);
+    if locked == 0 && !folder {
         return Err("nothing in this app looks locked, so there's nothing to unlock".into());
+    }
+    if locked == 0 || skip && folder {
+        crate::tell("stages Read|Save");
+        let mut to = Folder::new(out)?;
+        plain_scripts(&packs, &mut to)?;
+        code::copy(apks, &mut to, 2)?;
+        to.finish()?;
+        crate::tell(format_args!("left {locked}"));
+        return Ok((0, locked));
     }
     let mut code = vec![];
     each(apks, &mut |n, size, head| {
@@ -250,8 +261,22 @@ pub fn run(apks: &[impl Deref<Target = [u8]>], out: &Path, verbose: bool) -> Res
     if keys.is_empty() {
         return Err(format!("{} locked, and no key in the app opens {}", if locked == 1 { "1 file is".into() } else { format!("{locked} files are") }, if locked == 1 { "it" } else { "them" }));
     }
+    if folder {
+        let mut to = Folder::new(out)?;
+        let n = write_all(apks, &packs, &keys, &mut |n, b| to.add(n, b), locked)?;
+        if n == 0 {
+            return Err("found a key, but it doesn't open the files after all".into());
+        }
+        plain_scripts(&packs, &mut to)?;
+        code::copy(apks, &mut to, 4)?;
+        to.finish()?;
+        crate::tell(format_args!("left {}", locked - n));
+        return Ok((n, locked - n));
+    }
     let part = out.with_extension("part");
-    let r = write_all(apks, &packs, &keys, &part, locked);
+    let io = |e: std::io::Error| format!("{}: {e}", part.display());
+    let mut z = Zip::new(std::io::BufWriter::new(std::fs::File::create(&part).map_err(io)?));
+    let r = write_all(apks, &packs, &keys, &mut |n, b| z.add(n, b), locked).and_then(|n| z.finish().map_err(io).map(|_| n));
     match r {
         Ok(n) if n > 0 => {
             std::fs::rename(&part, out).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -336,12 +361,28 @@ fn made_keys(code: &[Code], stop: Instant) -> Vec<[u8; 16]> {
     out
 }
 
-fn write_all(apks: &[impl Deref<Target = [u8]>], packs: &[Pack], keys: &[Key], to: &Path, locked: usize) -> Result<usize, String> {
-    let io = |e: std::io::Error| format!("{}: {e}", to.display());
-    let mut z = Zip::new(std::io::BufWriter::new(std::fs::File::create(to).map_err(io)?));
+/// scripts that sit in a pack but aren't locked
+fn plain_scripts(packs: &[Pack], to: &mut Folder) -> Result<(), String> {
+    for p in packs.iter().filter(|p| !p.sparse && !p.list_locked) {
+        for e in p.entries(None).unwrap_or_default().iter().filter(|e| !e.locked && code::is_code(&e.name, &Vec::new)) {
+            if let Some(b) = p.plain(e) {
+                to.add(&e.name, b).map_err(|x| format!("{:?}: {x}", e.name))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// how many it could open
+fn write_all(apks: &[impl Deref<Target = [u8]>], packs: &[Pack], keys: &[Key], put: &mut dyn FnMut(&str, &[u8]) -> std::io::Result<()>, locked: usize) -> Result<usize, String> {
+    let mut n = 0;
+    let mut put = |name: &str, b: &[u8]| {
+        crate::at(3, n as f32 / locked as f32, format_args!("file {} of {locked}", (n + 1).min(locked)));
+        crate::tell(format_args!("got {} {}", b.len(), name.escape_debug()));
+        n += 1;
+        put(name, b).map_err(|e| format!("{name:?}: {e}"))
+    };
     let mut real = HashMap::new();
-    let step = |n: usize| crate::at(3, n as f32 / locked as f32, format_args!("file {} of {locked}", (n + 1).min(locked)));
-    step(0);
     let godot = keys.iter().find_map(|k| if let Key::Godot(k) = k { Some(k) } else { None });
     for p in packs {
         if let (true, Some(k)) = (p.sparse, godot) {
@@ -355,20 +396,14 @@ fn write_all(apks: &[impl Deref<Target = [u8]>], packs: &[Pack], keys: &[Key], t
                 _ => None,
             };
             if let Some(b) = b {
-                step(z.list.len());
-                z.add(&e.name, &b).map_err(io)?;
+                put(&e.name, &b)?;
             }
         }
     }
     each(apks, &mut |n, size, head| locked_kind(n, size, head).is_some(), &mut |n, b| match keys.iter().find_map(|k| k.open(n, &b)) {
-        Some((n, b)) => {
-            step(z.list.len());
-            z.add(n.rsplit('/').next().and_then(|f| real.get(f)).or(n.strip_prefix("assets/").and_then(|f| real.get(f))).unwrap_or(&n), &b).map_err(io)
-        }
+        Some((n, b)) => put(n.rsplit('/').next().and_then(|f| real.get(f)).or(n.strip_prefix("assets/").and_then(|f| real.get(f))).unwrap_or(&n), &b),
         None => Ok(()),
     })?;
-    let n = z.list.len();
-    z.finish().map_err(io)?;
     Ok(n)
 }
 
@@ -390,9 +425,8 @@ impl<W: Write> Zip<W> {
     }
 
     fn add(&mut self, name: &str, b: &[u8]) -> std::io::Result<()> {
-        crate::tell(format_args!("got {} {}", b.len(), name.escape_debug()));
         // whoever unpacks it shouldn't get files outside the folder
-        let name = name.split(['/', '\\']).filter(|p| !p.is_empty() && *p != "." && *p != "..").collect::<Vec<_>>().join("/").replace(':', "_");
+        let name = code::safe_name(name);
         let packed = miniz_oxide::deflate::compress_to_vec(b, 6);
         let mut h = vec![20, 0, 0, 8, 8, 0, 0, 0, 0x21, 0]; // names are utf8, deflate, 1980
         h.extend(crate::apk::crc32(b).to_le_bytes());
