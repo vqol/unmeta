@@ -45,7 +45,7 @@ header doesn't say which, you have to.
 - a **made-up protection** built to share nothing with that game, across 3 compiler settings → byte-exact
 - **16 more made-up loaders** → byte-exact. files read with open/read/mmap/stdio/AAsset, packed
   relocs, names hidden by constructors, hardware aes, rc4, decrypting into new buffers, and more
-- **13 common ciphers** → byte-exact. add/sub, bit flips, lookup tables, xtea, xxtea, chacha20, chained bytes, reversed,
+- **18 common ciphers** → byte-exact. aes, zlib + xor, on another thread, add/sub, bit flips, lookup tables, xtea, xxtea, chacha20, chained bytes, reversed,
   shuffled pages, packed + xor, two on top of each other. when the smart guesses fail it tries every function
 
 ## apks

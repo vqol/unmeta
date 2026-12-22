@@ -116,11 +116,17 @@ fn cipher(name: &str, flags: &[&str]) {
     let mut a: Vec<String> = ["-O1", "-w", "-DHOST", &way].iter().chain(flags).map(|x| x.to_string()).collect();
     a.extend([format!("{SRC}/loaders/ciphers.c"), "-o".into(), p("hide")]);
     sh("clang", &a);
-    sh(&p("hide"), &[from.display().to_string(), p("hidden.dat")]);
+    let mut from = from.display().to_string();
+    if name.starts_with('Z') {
+        let py = "import sys,zlib; open(sys.argv[2],'wb').write(zlib.compress(open(sys.argv[1],'rb').read()))";
+        sh("python3", &["-c".into(), py.into(), from, p("small.dat")]);
+        from = p("small.dat");
+    }
+    sh(&p("hide"), &[from, p("hidden.dat")]);
     let hidden = fs::read(p("hidden.dat")).unwrap();
-    let size = format!("-DSIZE={}", want.len());
+    let (size, whole) = (format!("-DSIZE={}", want.len()), format!("-DWHOLE={}", hidden.len()));
     for opt in ["-O2", "-Os", "-O0"] {
-        let all: Vec<&str> = [opt, &way, &size].into_iter().chain(flags.iter().copied()).collect();
+        let all: Vec<&str> = [opt, &way, &size, &whole].into_iter().chain(flags.iter().copied()).collect();
         exact(build(&format!("cipher_{name}{opt}"), "ciphers", &all, &hidden), want);
     }
 }
@@ -144,6 +150,11 @@ cipher! {
     cipher_iv: "IV" "-DFRONT=16";
     cipher_packed: "PACKED";
     cipher_twice: "TWICE";
+    cipher_aes: "AES";
+    cipher_zlib: "ZLIB";
+    cipher_zlib_in_bites: "ZSTREAM";
+    cipher_on_a_thread: "THREAD";
+    cipher_run_once: "ONCE";
 }
 
 #[test]
