@@ -212,7 +212,8 @@ pub fn run(mut args: Vec<String>) {
             continue;
         }
         at(3, 0.0, "running the game's own loader");
-        let Some(r) = emu.run(f, how).unwrap_or_else(|x| die(x)) else {
+        let deadline = t0 + std::time::Duration::from_secs(max_time());
+        let Some(r) = emu.run(f, how, deadline).unwrap_or_else(|x| die(x)) else {
             early = true;
             continue;
         };

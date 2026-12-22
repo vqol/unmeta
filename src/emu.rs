@@ -31,6 +31,16 @@ const KEY_BLOCKS: u64 = 3000;
 /// same but shared by all constructors, big games have hundreds
 const INIT_BLOCKS: u64 = 20_000_000;
 
+/// microseconds to let one decrypt attempt run. scales with file size (a bigger file takes longer to decrypt, and on a
+/// slow phone the whole game's metadata can be tens of MB), triples when watching memory, and never runs past the time
+/// left for the whole search. floored so a tiny file still gets a fair go
+fn per_try_micros(meta_len: usize, watch: bool, remaining: u64) -> u64 {
+    let mb = meta_len as u64 / (1 << 20);
+    // 15s plus 3s a megabyte, then triple it for the ~3x slowdown of watching every write
+    let budget = (15_000_000 + mb * 3_000_000) * if watch { 3 } else { 1 };
+    budget.min(remaining.max(1)).max(2_000_000)
+}
+
 /// a buffer holding part of the file
 struct Copy {
     dst: u64,
@@ -752,7 +762,7 @@ impl<'a> Emu<'a> {
         Ok(self.scout.get_data_mut().passed.take().unwrap_or_default())
     }
 
-    pub fn run(&self, entry: u64, how: How) -> Result<Option<Run>, String> {
+    pub fn run(&self, entry: u64, how: How, deadline: Instant) -> Result<Option<Run>, String> {
         let mut uc = machine(self.e, self.meta)?;
         for (p, b) in &self.saved {
             uc.mem_write(p << 12, b).map_err(er)?;
@@ -764,9 +774,12 @@ impl<'a> Emu<'a> {
         if how.watch {
             watch(&mut uc)?;
         }
-        // null deref after the decrypt is fine, rest of il2cpp isn't set up
-        // microseconds. real ones take a second or two, a broken one can fill all the memory one byte at a time
-        let end = uc.emu_start(LOAD_BASE + entry, DONE, if how.watch { 60_000_000 } else { 20_000_000 }, 0);
+        // null deref after the decrypt is fine, rest of il2cpp isn't set up.
+        // only funcs that already asked for the file reach here, so a generous budget is safe: a big file takes longer to
+        // decrypt than a small one, and watching memory is ~3x slower again. bounded by the time left for the whole search
+        let remaining = deadline.saturating_duration_since(Instant::now()).as_micros() as u64;
+        let micros = per_try_micros(self.meta.len(), how.watch, remaining);
+        let end = uc.emu_start(LOAD_BASE + entry, DONE, micros, 0);
         let raw_pc = uc.reg_read(R::PC).unwrap_or(0);
         let pc = if raw_pc >= LOAD_BASE && raw_pc < LOAD_BASE + self.e.image.len() as u64 { raw_pc - LOAD_BASE } else { raw_pc };
         let s = uc.get_data();
@@ -889,4 +902,24 @@ fn watch(uc: &mut Unicorn<State>) -> Result<(), String> {
     })
     .map_err(er)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::per_try_micros;
+
+    #[test]
+    fn budget_scales_but_stays_in_bounds() {
+        let lots = u64::MAX;
+        // a small file: 15s base, tripled when watching
+        assert_eq!(per_try_micros(100 << 10, false, lots), 15_000_000);
+        assert_eq!(per_try_micros(100 << 10, true, lots), 45_000_000);
+        // a big file gets more time, and watching more again
+        assert!(per_try_micros(16 << 20, false, lots) > per_try_micros(1 << 20, false, lots));
+        assert_eq!(per_try_micros(16 << 20, false, lots), 15_000_000 + 16 * 3_000_000);
+        assert!(per_try_micros(16 << 20, true, lots) > per_try_micros(16 << 20, false, lots));
+        // never past the time left for the whole search, but always a fair floor
+        assert_eq!(per_try_micros(16 << 20, true, 5_000_000), 5_000_000);
+        assert_eq!(per_try_micros(16 << 20, true, 0), 2_000_000);
+    }
 }
