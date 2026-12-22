@@ -1,9 +1,11 @@
 //! apps that aren't unity: make a fake one with something encrypted in it, want every file back exactly.
 //! needs clang, lld and python3. no real apps.
-use std::{collections::BTreeMap, fs, path::{Path, PathBuf}, process::Command};
+use std::{collections::BTreeMap, fs, path::{Path, PathBuf}, process::Command, sync::atomic::{AtomicUsize, Ordering::Relaxed}};
 
 fn fake(kind: &str) -> PathBuf {
-    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("app_{kind}"));
+    // tests run at the same time, so two of them can't share one
+    static NTH: AtomicUsize = AtomicUsize::new(0);
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("app_{kind}_{}", NTH.fetch_add(1, Relaxed)));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).unwrap();
     let o = Command::new("python3").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake/app.py")).arg(kind).arg(&d).output().unwrap();
