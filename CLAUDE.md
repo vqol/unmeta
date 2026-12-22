@@ -10,6 +10,7 @@ cargo build --release      # needs cmake, first build ~1 min
 cargo test --release       # needs clang + lld + python3 + openssl, about a minute after building
 ./target/release/unmeta libil2cpp.so global-metadata.dat out.dat -v
 cargo run --release -p unmeta-desktop      # the window. plain `cargo build` / `cargo test` skip it
+./install.sh                               # builds + installs the window and the command, mac and linux
 android/build.sh out.apk                   # the phone app. what it needs is at the top of the file
 ```
 
@@ -49,6 +50,7 @@ already have the two files and the loader needs another lib? add those `.so` fil
 | `src/dex.rs` | `.dex` to a readable listing. a disassembler, not a decompiler |
 | `src/lib.rs` | the whole cli (`run`): args, tries runs cheapest first, stitches decrypted pieces together, decides if it's good enough. `main.rs` just calls it |
 | `desktop/` | the window (egui). starts itself again as the cli, so a bad game can't take it down. `viewer.rs` is the file viewer |
+| `install.sh` | the installer. has to run on bash 3.2, macs still come with that. the logo in it is `assets/logo.svg` as characters |
 | `android/` | the phone app: plain java around the same cli. no gradle, `build.sh` does it all. `Viewer.java` is the file viewer |
 
 good to know:
