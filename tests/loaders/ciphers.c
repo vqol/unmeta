@@ -92,18 +92,22 @@ NI void block(u8 *o, const u8 *s, const u8 *k) { u8 b[16], t[16]; for (int i = 0
   for (int i = 0; i < 16; i++) o[i] = b[i]; }
 NI void undo(u8 *o, const u8 *s, u32 n) { static u8 k[176]; tables(); keys(k); memcpy(o, s, n); for (u32 at = 0; at + 16 <= n; at += 16) { block(o + at, s + at, k); for (int i = 0; i < 16; i++) o[at + i] ^= at ? s[at - 16 + i] : 0; } }
 #endif
-#elif defined(ZLIB) || defined(ZSTREAM)   // squashed with real zlib, then xor'd. unpacked by android's own libz
+#elif defined(ZLIB) || defined(ZSTREAM) || defined(ZGZIP)   // squashed with real zlib, then xor'd. unpacked by android's own libz
 #ifdef HOST
 void hide(u8 *o, const u8 *s, u32 n) { EACH o[i] = s[i] ^ KEY2(i); }
 #else
 int uncompress(u8 *, u64 *, const u8 *, u64); int inflateInit2_(void *, int, const char *, int); int inflate(void *, int); int inflateEnd(void *);
+#ifndef BITS
+#define BITS 15
+#define BITE 1000
+#endif
 struct z { const u8 *in; u32 nin; u64 tin; u8 *out; u32 nout; u64 tout; u64 rest[8]; };
 NI void undo(u8 *o, const u8 *s, u32 n) { u8 *t = malloc(WHOLE); u64 got = n; for (u32 i = 0; i < WHOLE; i++) t[i] = s[i] ^ KEY2(i);
 #ifdef ZLIB
   if (uncompress(o, &got, t, WHOLE) || got != n) o[0] = 0;
 #else   // small bites, like a game that streams it
-  struct z z = {0}; int r = inflateInit2_(&z, 15, "1.2.11", sizeof z); z.out = o;
-  for (u32 at = 0; at < WHOLE && r == 0;) { u32 k = WHOLE - at < 1000 ? WHOLE - at : 1000; z.in = t + at; z.nin = k; at += k;
+  struct z z = {0}; int r = inflateInit2_(&z, BITS, "1.2.11", sizeof z); z.out = o;
+  for (u32 at = 0; at < WHOLE && r == 0;) { u32 k = WHOLE - at < BITE ? WHOLE - at : BITE; z.in = t + at; z.nin = k; at += k;
     do { z.nout = 700; r = inflate(&z, 0); } while (r == 0 && z.nout == 0); if (r == -5) r = 0; }   // -5 = wants more, not an error
   if (r != 1 || z.tout != n || z.out != o + n || inflateEnd(&z)) o[0] = 0;
 #endif

@@ -110,7 +110,8 @@ loader! {
 
 /// the file scrambled one way, by the same .c file that has the loader for it
 fn cipher(name: &str, flags: &[&str]) {
-    let (d, (from, want)) = (dir(&format!("cipher_{name}")), clean());
+    let id = flags.iter().fold(name.to_string(), |a, f| a + f);
+    let (d, (from, want)) = (dir(&format!("cipher_{id}")), clean());
     let p = |n: &str| d.join(n).display().to_string();
     let way = format!("-D{name}");
     let mut a: Vec<String> = ["-O1", "-w", "-DHOST", &way].iter().chain(flags).map(|x| x.to_string()).collect();
@@ -118,8 +119,9 @@ fn cipher(name: &str, flags: &[&str]) {
     sh("clang", &a);
     let mut from = from.display().to_string();
     if name.starts_with('Z') {
-        let py = "import sys,zlib; open(sys.argv[2],'wb').write(zlib.compress(open(sys.argv[1],'rb').read()))";
-        sh("python3", &["-c".into(), py.into(), from, p("small.dat")]);
+        // gzip with a name in it, so what's in front isn't always the same size
+        let py = "import sys,zlib,gzip; b=open(sys.argv[1],'rb').read(); f=open(sys.argv[2],'wb')\nif sys.argv[3]=='ZGZIP': gzip.GzipFile('some name.dat','wb',9,f).write(b)\nelse: f.write(zlib.compress(b))";
+        sh("python3", &["-c".into(), py.into(), from, p("small.dat"), name.into()]);
         from = p("small.dat");
     }
     sh(&p("hide"), &[from, p("hidden.dat")]);
@@ -127,7 +129,7 @@ fn cipher(name: &str, flags: &[&str]) {
     let (size, whole) = (format!("-DSIZE={}", want.len()), format!("-DWHOLE={}", hidden.len()));
     for opt in ["-O2", "-Os", "-O0"] {
         let all: Vec<&str> = [opt, &way, &size, &whole].into_iter().chain(flags.iter().copied()).collect();
-        exact(build(&format!("cipher_{name}{opt}"), "ciphers", &all, &hidden), want);
+        exact(build(&format!("cipher_{id}{opt}"), "ciphers", &all, &hidden), want);
     }
 }
 macro_rules! cipher {
@@ -153,6 +155,9 @@ cipher! {
     cipher_aes: "AES";
     cipher_zlib: "ZLIB";
     cipher_zlib_in_bites: "ZSTREAM";
+    cipher_gzip: "ZGZIP" "-DBITS=31" "-DBITE=7";
+    cipher_gzip_or_zlib: "ZGZIP" "-DBITS=47" "-DBITE=1000";
+    cipher_zlib_or_gzip: "ZSTREAM" "-DBITS=47" "-DBITE=7";
     cipher_on_a_thread: "THREAD";
     cipher_run_once: "ONCE";
 }

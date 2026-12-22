@@ -78,7 +78,8 @@ fn finish(name: &str, mut b: Vec<u8>) -> Option<(String, Vec<u8>)> {
     ok.then(|| (if e == "jsc" { name[..name.len() - 1].into() } else { name.into() }, b))
 }
 
-pub fn gunzip(b: &[u8]) -> Option<Vec<u8>> {
+/// how long the part in front of the squashed bytes is. None = that's not all of it yet
+pub fn gzip_head(b: &[u8]) -> Option<usize> {
     let flags = *b.get(3)?;
     let mut at = 10;
     if flags & 4 != 0 {
@@ -88,6 +89,11 @@ pub fn gunzip(b: &[u8]) -> Option<Vec<u8>> {
         at += b.get(at..)?.iter().position(|x| *x == 0)? + 1;
     }
     at += (flags & 2) as usize;
+    (at <= b.len()).then_some(at)
+}
+
+pub fn gunzip(b: &[u8]) -> Option<Vec<u8>> {
+    let at = gzip_head(b)?;
     let end = b.len().checked_sub(8)?;
     let size = u32::from_le_bytes(b[end + 4..].try_into().unwrap()) as usize;
     // deflate can't do better than ~1032x, so a bigger size is a lie
