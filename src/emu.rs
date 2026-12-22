@@ -840,6 +840,12 @@ impl<'a> Emu<'a> {
         Ok(())
     }
 
+    /// the game's lib after its constructors ran
+    pub fn image(&mut self) -> Result<Vec<u8>, String> {
+        self.rewind()?;
+        self.scout.mem_read_as_vec(LOAD_BASE, self.e.image.len()).map_err(er)
+    }
+
     /// does this func ever ask for the metadata file?
     pub fn asks(&mut self, entry: u64) -> Result<bool, String> {
         self.rewind()?;

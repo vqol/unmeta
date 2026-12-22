@@ -514,6 +514,33 @@ fn wrapped_in_a_container() {
     }
 }
 
+/// every method in the metadata has to end up at the address the linker gave it
+#[test]
+fn names_for_the_code() {
+    for (version, how) in [("24.2", ""), ("27", ""), ("29", ""), ("31", ""), ("39", ""), ("106", ""), ("31", "late"), ("31", "bad")] {
+        let d = dir(&format!("names{version}{how}"));
+        let p = |n: &str| d.join(n).display().to_string();
+        let (meta, _) = made_up(&d, version);
+        sh("python3", &[format!("{SRC}/fake/link.py"), p(""), version.into(), how.into()]);
+        let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).args([p("game.so"), meta, p("all"), "--readable".into()]).output().unwrap();
+        let said = String::from_utf8_lossy(&o.stdout).into_owned();
+        assert!(o.status.success(), "{version} {o:?}");
+        if how == "bad" {
+            assert!(!d.join("all/script.json").exists() && !d.join("all/dump.cs").exists() && said.contains("no table for Assembly1.dll"), "{said}");
+            continue;
+        }
+        let py = "import json,sys; a,b=(json.load(open(p)) for p in sys.argv[1:]); assert [{k:x[k] for k in ('Address','Name')} for x in a['ScriptMethod']]==b, a['ScriptMethod'][:3]";
+        assert!(d.join("all/script.json").exists(), "{version}{how}: {said}");
+        sh("python3", &["-c".into(), py.into(), p("all/script.json"), p("want.json")]);
+        let dump = fs::read_to_string(d.join("all/dump.cs")).unwrap();
+        // one of every kind of type
+        for line in [" void Method60(", " int Method61(", " string Method62(", " Fake.Space.Type3[] Method63(", " Fake.Space.Type0<int, string> Method64(", " T Method65(", " int* Method66(", " ref int Method67(",
+            " object Method68(", " int[,] Method69(", " T Method70(", " bool Method71(", " Fake.Space.Type0<T, T>.Type40 Method40(", " Fake.Space.Type1<T, T> field0; // 0x10", " Fake.Space.Type1<T, T> field4; // 0x30", "); // no code\n"] {
+            assert!(dump.contains(line), "{version}{how}: no {line:?} in\n{dump}");
+        }
+    }
+}
+
 /// the metadata isn't always the only locked thing
 #[test]
 fn other_locked_files_in_a_unity_game() {

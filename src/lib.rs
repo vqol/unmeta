@@ -8,6 +8,7 @@ mod find;
 mod godot;
 mod keys;
 mod layout;
+mod link;
 mod phone;
 mod proof;
 mod schema;
@@ -71,6 +72,23 @@ fn read_out(path: &std::path::Path) {
     }
 }
 
+/// (script.json, dump.cs): every c# method and where its code is
+fn names(so: &[u8], s: &layout::Solved) -> Result<(String, String), String> {
+    let e = elf::Elf::load(so)?;
+    let say = |l: link::Linked| {
+        let (n, all) = l.count();
+        println!("--readable: found the code of {n} methods out of {all}, it's in script.json and dump.cs{}", if l.knows_types() { "" } else { ". couldn't find the list of types, those are a ? in there" });
+        (l.script(), l.dump())
+    };
+    let first = match link::link(&e, &e.image, s) {
+        Ok(l) => return Ok(say(l)),
+        Err(e) => e,
+    };
+    // some games only fill those in when they start
+    let after = emu::Emu::new(&e, &[])?.image()?;
+    link::link(&e, &after, s).map(say).map_err(|_| first)
+}
+
 /// a unity game that got unlocked: just the metadata, or a folder with all of its code. gives back what else there is to say about it
 fn save(out: &str, s: &layout::Solved, b: &[u8], so: &[u8], apks: &[memmap2::Mmap], stop: Instant, verbose: bool) -> String {
     tell(format_args!("got {} global-metadata.dat v{}", b.len(), s.version));
@@ -90,6 +108,15 @@ fn save(out: &str, s: &layout::Solved, b: &[u8], so: &[u8], apks: &[memmap2::Mma
         let (n, left) = unlock::rest(apks, s, &mut to, stop, verbose)?;
         HOLD.store(0, Relaxed);
         code::copy(apks, &mut to, 5)?;
+        if READABLE.load(Relaxed) {
+            match names(so, s) {
+                Ok((script, dump)) => {
+                    to.add("script.json", script.as_bytes()).map_err(|e| e.to_string())?;
+                    to.add("dump.cs", dump.as_bytes()).map_err(|e| e.to_string())?;
+                }
+                Err(e) => println!("--readable: can't tell which code belongs to which name: {e}"),
+            }
+        }
         to.finish()?;
         if left > 0 {
             tell(format_args!("left {left}"));
