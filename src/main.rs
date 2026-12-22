@@ -7,6 +7,9 @@ mod schema;
 
 use std::{env, fs, process::exit, time::Instant};
 
+/// seconds. for trying every function when the good guesses are out
+const MAX_WILD: u64 = 120;
+
 fn die(m: impl std::fmt::Display) -> ! {
     eprintln!("error: {m}");
     exit(1)
@@ -73,10 +76,10 @@ fn main() {
         (m.len() == 4 && m.iter().all(|c| (32..127).contains(c)) && elf::u32at(&meta, 0) != layout::MAGIC)
             .then(|| String::from_utf8_lossy(m).into_owned())
     };
-    let mut packed = false;
+    let (mut packed, mut gave_up) = (false, String::new());
     let e = elf::Elf::load(&so).unwrap_or_else(|e| die(e));
-    let c = find::candidates(&e, 400);
-    println!("{} functions, {} could be the loader", e.funcs.len(), c.len());
+    let (c, good) = find::candidates(&e, 400);
+    println!("{} functions, {good} could be the loader", e.funcs.len());
     // the attempt that got furthest is the one worth telling about
     let mut last = (0, "nothing asked for the metadata file".to_string());
     let mut note = |rank: usize, m: String| {
@@ -88,8 +91,19 @@ fn main() {
     let how = |shortcut, watch| emu::How { shortcut, watch };
     // cheapest first, most games are done after the first one
     let tries = [how(true, false), how(false, false), how(true, true), how(false, true)];
-    let mut last_asker = None;
+    let (mut last_asker, mut wild) = (None, None);
     for (rank, f, how) in c.iter().enumerate().flat_map(|(i, f)| tries.map(|h| (i, *f, h))) {
+        if rank >= good {
+            // none of the guesses worked, so try everything. most funcs crash right away, so it's quicker than it sounds
+            let since = *wild.get_or_insert_with(|| {
+                println!("none of those worked, trying all {} other functions", c.len() - good);
+                Instant::now()
+            });
+            if since.elapsed().as_secs() > MAX_WILD {
+                gave_up = format!("\n       (stopped after {} of {} functions, {MAX_WILD} seconds is the limit)", rank, c.len());
+                break;
+            }
+        }
         if how.shortcut && !how.watch {
             last_asker = emu.asks(f).unwrap_or_else(|x| die(x)).then_some(f);
         }
@@ -106,6 +120,19 @@ fn main() {
         // real loader mallocs ~filesize; way more means it read lengths out of still-wrapped bytes
         if r.max_alloc > 4 * meta.len() as u64 {
             packed = true;
+        }
+        for b in &r.images {
+            let Ok(s) = layout::solve(b, Some(&[]), &[], only) else { continue };
+            if !s.failed.is_empty() {
+                note(2, format!("found a decrypted file but {} of {} checks failed: {}", s.failed.len(), s.checks, s.failed.join(", ")));
+                continue;
+            }
+            // the buffer can be longer than the file
+            let end = s.sections.iter().map(|x| x.1 + x.2).max().unwrap_or(0).next_multiple_of(4).min(b.len());
+            println!("v{}, {}, whole file was in memory", s.version, s.how);
+            fs::write(out, &s.bytes[..end]).unwrap_or_else(|e| die(e));
+            println!("ok, {} checks passed in {:.2}s -> {}", s.checks, t0.elapsed().as_secs_f32(), out);
+            return;
         }
         let mut body = r.in_place;
         let mut header: Option<((bool, bool, usize), Vec<u8>)> = None;
@@ -195,5 +222,5 @@ fn main() {
             "this global-metadata.dat looks like a packed/wrapped container{tag}, not raw il2cpp metadata.\n                    the game unpacks it at runtime before il2cpp reads it, so grab the UNPACKED metadata instead:\n                    dump it from the running game (frida: scan memory for the il2cpp magic), or pull it from the app's\n                    data dir after first launch, then run unmeta on that.\n       (last decrypt attempt: {last})"
         ))
     }
-    die(last)
+    die(last + &gave_up)
 }
