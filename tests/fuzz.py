@@ -21,7 +21,7 @@ for v in '24.4 27 31 35 38 39 104 105 106 108'.split():
     src[v]=dict(clean=clean,so=so,apks=apks,lib=read(d+'/libO2.so'),dat=d+'/global-metadata.dat',want=read(d+'/want.dat'))
 junk=lambda r:r.choice([0,1,127,255,r.randrange(256)])
 def go(i):
-    r=random.Random(i); s=src[r.choice(list(src))]; what=r.choice(['under','lib','apk']); p=f'{W}/run{i}'; out=p+'.out'; os.makedirs(p)
+    r=random.Random(i); s=src[r.choice(list(src))]; what=r.choice(['under','lib','apk']); p=f'{W}/run{i}'; out=p+'.dat'; os.makedirs(p)
     want=s['want']
     if what=='under':
         b=bytearray(s['clean']); first=struct.unpack_from('<I',b,8)[0]; w=list(struct.unpack_from(f'<{first//4-2}I',b,8)); r.shuffle(w)
@@ -39,6 +39,10 @@ def go(i):
             for _ in range(r.choice([1,3,10])): b[r.randrange(6,len(b))]=junk(r)
         want=None   # a broken loader can decrypt something else that still adds up, so only look for crashes
         open(p+'/g.so','wb').write(b); args=[p+'/g.so',s['dat']]
+        if r.random()<.5:   # and another broken one it could need
+            x=bytearray(s['lib'])
+            for _ in range(r.choice([0,3,40])): x[r.choice([r.randrange(6,len(x)),r.randrange(6,1500)])]=junk(r)
+            open(p+'/libhelp.so','wb').write(x); args.append(p+'/libhelp.so')
     else:
         b=bytearray(r.choice(s['apks'])); end=b.rfind(b'PK\5\6'); at=struct.unpack_from('<I',b,end+16)[0]
         for _ in range(r.choice([1,1,3,10])): b[r.choice([r.randrange(len(b)),r.randrange(at,len(b)),r.randrange(end,len(b))])]=junk(r)
