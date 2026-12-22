@@ -5,11 +5,14 @@ use std::cmp::Reverse;
 struct Func {
     /// loops that load, mix and store
     loops: usize,
+    /// same without the mix
+    copies: usize,
     calls: Vec<usize>,
 }
 
-/// best guesses first. direct hits and their callers take turns, a loader is about as likely to be either
-pub fn candidates(e: &Elf, max: usize) -> Vec<u64> {
+/// best guesses first, then every other func that calls anything. also says how many are real guesses.
+/// direct hits and their callers take turns, a loader is about as likely to be either
+pub fn candidates(e: &Elf, max: usize) -> (Vec<u64>, usize) {
     let fs: Vec<Func> = e.funcs.iter().map(|&(s, end)| look(e, s, end)).collect();
 
     let mut direct: Vec<(usize, usize)> = (0..fs.len()).filter(|&i| fs[i].loops > 0 && !fs[i].calls.is_empty()).map(|i| (i, fs[i].loops * 4 + fs[i].calls.len().min(16))).collect();
@@ -40,11 +43,17 @@ pub fn candidates(e: &Elf, max: usize) -> Vec<u64> {
             }
         }
     }
-    out
+    let good = out.len();
+    // not everything decrypts with xor. loops that only move bytes around are next, then their callers, then the rest
+    let mut rest: Vec<usize> = (0..fs.len()).filter(|&i| !seen[i] && !fs[i].calls.is_empty()).collect();
+    let copies = |i: usize| fs.get(i).is_some_and(|f| f.copies > 0);
+    rest.sort_by_key(|&i| Reverse((copies(i) as u8 * 2 + fs[i].calls.iter().any(|c| copies(*c)) as u8, fs[i].calls.len().min(16))));
+    out.extend(rest.into_iter().map(|i| e.funcs[i].0));
+    (out, good)
 }
 
 fn look(e: &Elf, s: u64, end: u64) -> Func {
-    let mut f = Func { loops: 0, calls: vec![] };
+    let mut f = Func { loops: 0, copies: 0, calls: vec![] };
     if end - s < 16 || end - s > 0x10000 {
         return f;
     }
@@ -68,8 +77,11 @@ fn look(e: &Elf, s: u64, end: u64) -> Func {
         };
         if (-96..0).contains(&back) {
             let body = &ins[k.saturating_sub((-back) as usize)..k];
-            if body.iter().any(|&x| is_load(x)) && body.iter().any(|&x| is_store(x)) && body.iter().any(|&x| is_mix(x)) {
-                f.loops += 1;
+            if body.iter().any(|&x| is_load(x)) && body.iter().any(|&x| is_store(x)) {
+                match body.iter().any(|&x| is_mix(x)) {
+                    true => f.loops += 1,
+                    false => f.copies += 1,
+                }
             }
         }
     }
