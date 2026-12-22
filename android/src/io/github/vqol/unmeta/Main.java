@@ -327,6 +327,8 @@ public class Main extends Look {
         int[] minutes = {3, 10, 30};
         add(cardIn(v, "Give up after", "Stubborn apps need longer, and so do slow phones."),
             choice(new String[]{"3 min", "10 min", "30 min"}, limit == 3 ? 0 : limit == 10 ? 1 : 2, k -> set("minutes", minutes[k])), gap);
+        add(cardIn(v, "Readable code", "Also saves the code as text: java listings, and for unity games every class with where its code is. Takes longer and more space."),
+            choice(new String[]{"Off", "On"}, prefs().getInt("readable", 0), k -> set("readable", k)), gap);
         String version = "";
         try { version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (PackageManager.NameNotFoundException e) { /* it's us */ }
         LinearLayout about = cardIn(v, "unmeta " + version, "Only use it on apps you're allowed to look inside. Everything stays on this phone, the app can't go online.");
@@ -452,6 +454,7 @@ public class Main extends Look {
         delete(new File(out() + ".part"));
         List<String> args = new ArrayList<>(app.apks);
         args.addAll(List.of(out().getPath(), "-v", "-t", minutes()));
+        if (prefs().getInt("readable", 0) == 1) args.add("--readable");
         args.addAll(List.of(more));
         run(args, true);
     }

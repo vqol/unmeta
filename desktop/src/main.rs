@@ -31,6 +31,8 @@ struct Settings {
     accent: usize,
     /// 0 = 3 min, 1 = 10, 2 = 30
     limit: usize,
+    /// 1 = also save the code as text
+    readable: usize,
     recent: Vec<Vec<PathBuf>>,
 }
 
@@ -45,6 +47,7 @@ impl Settings {
             theme: num("theme").min(2),
             accent: num("accent").min(ACCENTS.len() - 1),
             limit: num("limit").min(2),
+            readable: num("readable").min(1),
             recent: recent.lines().map(|l| l.split('\t').map(PathBuf::from).collect()).take(RECENT).collect(),
         }
     }
@@ -53,6 +56,7 @@ impl Settings {
         s.set_string("theme", self.theme.to_string());
         s.set_string("accent", self.accent.to_string());
         s.set_string("limit", self.limit.to_string());
+        s.set_string("readable", self.readable.to_string());
         s.set_string("recent", self.recent.iter().map(|f| f.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>().join("\n"));
     }
 }
@@ -145,6 +149,9 @@ impl App {
         self.clean();
         let mut args: Vec<String> = self.files.iter().map(|f| f.display().to_string()).collect();
         args.extend([self.out.display().to_string(), "-v".into(), "-t".into(), MINUTES[self.set.limit].to_string()]);
+        if self.set.readable == 1 {
+            args.push("--readable".into());
+        }
         args.extend(more.iter().map(|s| s.to_string()));
         self.start(args, true, ctx);
     }
@@ -378,6 +385,7 @@ impl App {
         card(ui, "Theme", "", &mut |ui| l.choice(ui, &["System", "Light", "Dark"], &mut self.set.theme));
         card(ui, "Accent color", "", &mut |ui| l.accents(ui, &mut self.set.accent));
         card(ui, "Give up after", "Stubborn apps need longer.", &mut |ui| l.choice(ui, &["3 min", "10 min", "30 min"], &mut self.set.limit));
+        card(ui, "Readable code", "Also saves the code as text: java listings, and for unity games every class with where its code is. Takes longer and more space.", &mut |ui| l.choice(ui, &["Off", "On"], &mut self.set.readable));
         card(ui, concat!("unmeta ", env!("CARGO_PKG_VERSION")), "Only use it on apps you're allowed to look inside. Everything stays on this computer, it never goes online. unmeta is MIT, the emulator inside it (unicorn) is GPL 2, the font (Google Sans Flex) is OFL.", &mut |_| {});
     }
 }
