@@ -18,6 +18,8 @@ struct Now {
     before: Vec<(Known, Option<String>)>,
     looking: bool,
     joining: bool,
+    /// just connected to this one, so that's the one they want
+    joined: Option<String>,
     note: String,
     /// this app, bytes so far, bytes in all
     copying: Option<(String, u64, u64)>,
@@ -116,11 +118,11 @@ impl Page {
         n.note = "Connecting…".into();
         let (now, ctx, at, code) = (self.now.clone(), ctx.clone(), self.address.clone(), std::mem::take(&mut self.code));
         std::thread::spawn(move || {
-            let note = if code.trim().is_empty() { adb.connect(&at).map(|_| "Connected.") } else {
-                adb.pair(&at, &code).map(|a| if a.is_some() { "Paired and connected." } else { "Paired. Now put in the other address, the one on the wireless debugging page itself, without a code." })
+            let note = if code.trim().is_empty() { adb.connect(&at).map(|_| (Some(at.trim().to_string()), "Connected.")) } else {
+                adb.pair(&at, &code).map(|a| if a.is_some() { (a, "Paired and connected.") } else { (None, "Paired. Now put in the other address, the one on the wireless debugging page itself, without a code.") })
             };
             let mut n = now.lock().unwrap();
-            n.note = note.map_or_else(|e| crate::engine::sentence(&e), String::from);
+            (n.joined, n.note) = note.map_or_else(|e| (None, crate::engine::sentence(&e)), |(at, s)| (at, s.into()));
             n.joining = false;
             ctx.request_repaint();
         });
@@ -189,7 +191,15 @@ impl Page {
                 ui.label(l.text(&crate::engine::sentence(&e), 14.5).color(l.dim));
             });
         }
+        if let Some(at) = phones.as_ref().and_then(|p| self.now.lock().unwrap().joined.take_if(|a| p.iter().any(|p| p.serial == *a))) {
+            self.on = Some(at);
+            self.last = None;
+        }
         let on = phones.as_ref().and_then(|p| picked(p, self.on.as_deref()));
+        // stays on this one when another shows up
+        if on.is_some() {
+            self.on = on.clone();
+        }
         card(ui, l, |ui| match phones.as_deref() {
             None => drop(ui.label(l.text("Looking for phones…", 15.0).color(l.dim))),
             Some([]) => {
@@ -266,6 +276,7 @@ impl Page {
             }
             (Some(on), Some((from, Err(e)))) if from == on => drop(ui.label(l.text(&crate::engine::sentence(&e), 15.0).color(l.dim))),
             (Some(_), _) => drop(ui.label(l.text("Asking what's installed…", 15.0).color(l.dim))),
+            _ if phones.is_some_and(|p| p.iter().filter(|p| p.wait.is_none()).count() > 1) => drop(ui.label(l.text("Which one? Click it.", 15.0).color(l.dim))),
             _ => {}
         }
         ui.add_space(24.0);
