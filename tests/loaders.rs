@@ -475,6 +475,27 @@ fn loader_in_two_libs() {
     }
 }
 
+fn wrap(from: &str, to: &str) {
+    let py = "import sys,zlib,struct; b=open(sys.argv[1],'rb').read(); z=zlib.compress(b); open(sys.argv[2],'wb').write(b'PKBX'+struct.pack('<II',len(b),len(z))+bytes(x^(i*13+5&255) for i,x in enumerate(z)))";
+    sh("python3", &["-c".into(), py.into(), from.into(), to.into()]);
+}
+
+/// same, but what comes out still has a shuffled header and its own encryption for every section
+#[test]
+fn wrapped_and_shuffled() {
+    for v in ["31", "39"] {
+        let d = dir(&format!("wrapped_shuffled{v}"));
+        let p = |n: &str| d.join(n).display().to_string();
+        sh("python3", &[format!("{SRC}/fake/make.py"), made_up(&d, v).0, p(""), "box".into()]);
+        wrap(&p("global-metadata.dat"), &p("meta.dat"));
+        let want = fs::read(p("want.dat")).unwrap();
+        libs(&d, "wrapped", &[format!("-DSIZE={}", want.len()), format!("-DBOX={}", fs::metadata(p("meta.dat")).unwrap().len()), "-DLINKED".into(), "-O2".into()]);
+        for lib in ["libO2.so", "libOs.so", "libO0.so"] {
+            exact(unmeta_apks(&[&p(lib), &p("meta.dat"), &p("libhelp.so")], &p("out.dat")), &want);
+        }
+    }
+}
+
 /// the file is packed in something il2cpp can't read, another lib unpacks it on the way in
 #[test]
 fn wrapped_in_a_container() {
@@ -484,8 +505,7 @@ fn wrapped_in_a_container() {
             let d = dir(&format!("wrapped{inner}{opt}"));
             let p = |n: &str| d.join(n).display().to_string();
             fs::write(p("inside.dat"), if inner == "-DINNER" { xor(want) } else { want.clone() }).unwrap();
-            let py = "import sys,zlib,struct; b=open(sys.argv[1],'rb').read(); z=zlib.compress(b); open(sys.argv[2],'wb').write(b'PKBX'+struct.pack('<II',len(b),len(z))+bytes(x^(i*13+5&255) for i,x in enumerate(z)))";
-            sh("python3", &["-c".into(), py.into(), p("inside.dat"), p("meta.dat")]);
+            wrap(&p("inside.dat"), &p("meta.dat"));
             let more = [format!("-DSIZE={}", want.len()), format!("-DBOX={}", fs::metadata(p("meta.dat")).unwrap().len()), inner.into(), opt.into()];
             libs(&d, "wrapped", &more);
             sh("python3", &[format!("{SRC}/fake/apk.py"), p("libil2cpp.so"), p("meta.dat"), p("game.apk"), "with_help".into()]);
