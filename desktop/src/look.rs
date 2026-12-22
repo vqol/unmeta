@@ -76,6 +76,10 @@ impl Look {
         v.window_fill = self.card;
         v.selection.bg_fill = mix(self.accent, self.bg, 0.5);
         v.extreme_bg_color = self.card;
+        // text boxes sit in cards with 20 round corners and 8 of padding, so 12 follows the same curve
+        for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+            w.corner_radius = CornerRadius::same(12);
+        }
         ctx.set_visuals(v);
         ctx.style_mut(|s| {
             s.interaction.selectable_labels = false;
