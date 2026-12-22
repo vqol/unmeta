@@ -418,15 +418,15 @@ tools() {
     [ -n "$v" ] && newer "$v" $rust && there+=(rust)
     [ ${#there[@]} != 0 ] && { say "here already: ${there[*]}"; [ $fancy ] && for ((k = 0; k < 25; k++)); do tick; done; }
     if ! command -v cmake >/dev/null; then
-        local v=3.31.10; size=0
+        size=0
         case "$os-$(uname -m)" in
             Darwin-*) url=macos-universal sum=be9f3faeeaf7921cc2d77cea711dd5e6f72c63af2810cacd9205b3ce8d1593c9 ;;
             Linux-x86_64) url=linux-x86_64 sum=3cb3dd247b6a1de2d0f4b20c6fd4326c9024e894cebc9dc8699758887e566ca7 ;;
             Linux-aarch64) url=linux-aarch64 sum=a343c6294f770742904e6a6792e0956b5ff8212abfb63cac99237de2e210fa0f ;;
             *) die "needs cmake, and there's none ready for this kind of computer" ;;
         esac
-        url="https://cmake.org/files/v3.31/cmake-$v-$url.tar.gz"
-        fetch cmake $v 0 0; hash -r
+        url="https://cmake.org/files/v3.31/cmake-3.31.10-$url.tar.gz"
+        fetch cmake 3.31.10 0 0; hash -r
         command -v cmake >/dev/null || die "couldn't get cmake" "what it said is in $log"
     fi
     if [ -n "$v" ] && ! newer "$v" $rust && command -v rustup >/dev/null; then
