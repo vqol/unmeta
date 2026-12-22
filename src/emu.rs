@@ -169,6 +169,8 @@ pub struct Run {
     /// file the func asked for
     pub asked: String,
     pub pieces: Vec<Piece>,
+    /// buffers that start like a clean file, smallest first. there can be junk behind the end
+    pub images: Vec<Vec<u8>>,
     /// whole file after the run, for in-place decryptors
     pub in_place: Vec<u8>,
     pub stopped: String,
@@ -632,8 +634,15 @@ impl<'a> Emu<'a> {
             }))
             .collect();
         let in_place = uc.mem_read_as_vec(META, self.meta.len()).map_err(er)?;
+        // pieces go back where they came from in the file. that's wrong if it got unpacked, reordered or had something in
+        // front, so also grab every buffer that simply looks like a clean file now
+        let clean = |b: &[u8]| b.starts_with(&crate::layout::MAGIC.to_le_bytes());
+        let mut images: Vec<Vec<u8>> = s.sizes.iter().filter(|(at, n)| **n >= 256 && uc.mem_read_as_vec(**at, 4).is_ok_and(|b| clean(&b)))
+            .filter_map(|(at, n)| uc.mem_read_as_vec(*at, *n as usize).ok()).take(8).collect();
+        images.extend((4..in_place.len().min(4096)).find(|i| clean(&in_place[*i..])).map(|i| in_place[i..].to_vec()));
+        images.sort_by_key(|b| b.len());
         let max_alloc = s.max_alloc;
-        Ok(Some(Run { asked, pieces, in_place, stopped, max_alloc }))
+        Ok(Some(Run { asked, images, pieces, in_place, stopped, max_alloc }))
     }
 }
 
