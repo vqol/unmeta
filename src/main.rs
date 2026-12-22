@@ -49,7 +49,7 @@ fn main() {
     }
     let container = {
         let m = &meta[..meta.len().min(4)];
-        // printable ascii tag that isn't the il2cpp magic = some wrapper (e.g. GMW1)
+        // printable ascii tag that isn't the il2cpp magic = some wrapper
         (m.len() == 4 && m.iter().all(|c| (32..127).contains(c)) && elf::u32at(&meta, 0) != layout::MAGIC)
             .then(|| String::from_utf8_lossy(m).into_owned())
     };

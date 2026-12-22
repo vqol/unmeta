@@ -1,4 +1,4 @@
-// fake protection that shares nothing w/ kord: in-place decrypt, stateful add+rotate+xor keystream,
+// fake protection that shares nothing w/ the real game unmeta was first made for: in-place decrypt, stateful add+rotate+xor keystream,
 // xor'd filename, shuffled header slots. real arm64 .so.
 typedef unsigned char u8; typedef unsigned int u32; typedef unsigned long u64;
 void *malloc(u64); void *memcpy(void*,const void*,u64); int open(const char*,int,...);

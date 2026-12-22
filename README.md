@@ -29,9 +29,8 @@ header doesn't say which, you have to.
 
 ## tested on
 
-- **kord** (when the bells ring, unity 2022.3 il2cpp v31, xorshift+sbox section encryption) → byte-exact.
-  also caught a 653-entry overcount in a hand-written decryptor for the same game
-- a **synthetic protection** built to share nothing with kord, across 3 compiler settings → byte-exact
+- **one real protected game** (unity 2022.3, metadata v31) → byte-exact
+- a **made-up protection** built to share nothing with that game, across 3 compiler settings → byte-exact
 - **16 more made-up loaders** → byte-exact. files read with open/read/mmap/stdio/AAsset, packed
   relocs, names hidden by constructors, hardware aes, rc4, decrypting into new buffers, and more
 
@@ -59,8 +58,7 @@ no game files needed, it makes its own clean metadata, hides it a bunch of ways,
 
 ## doesn't do yet
 
-- **wrapped assets.** some games ship `global-metadata.dat` inside an outer container (e.g. gilla's `GMW1`:
-  an encrypted 16-block pack) and unwrap it at runtime before il2cpp sees it. unmeta detects this and tells
+- **wrapped assets.** some games ship `global-metadata.dat` inside an outer container and unwrap it at runtime before il2cpp sees it. unmeta detects this and tells
   you to grab the runtime-unpacked metadata (frida dump, or the app's data dir) instead of fighting the apk
 - v23 and older, v110 and newer
 - 32-bit games
