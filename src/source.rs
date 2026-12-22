@@ -10,12 +10,21 @@ use std::{env, fs};
 /// where brew and people put things. an app started from the dock on a mac doesn't get the PATH a terminal has
 const PLACES: [&str; 4] = ["/opt/homebrew/bin", "/usr/local/bin", "/home/linuxbrew/.linuxbrew/bin", "/usr/bin"];
 
+/// where the installers put java, jadx and ghidra
+fn ours(what: &str) -> Option<PathBuf> {
+    let d = if cfg!(windows) { PathBuf::from(env::var_os("LOCALAPPDATA")?).join("unmeta/tools") } else { PathBuf::from(env::var_os("HOME")?).join(".unmeta-tools") };
+    Some(d.join(what)).filter(|p| p.is_dir())
+}
+
 /// a program: where the variable says it is, or anywhere a terminal would find it
 fn program(var: &str, name: &str) -> Option<PathBuf> {
     if let Some(p) = env::var_os(if var.is_empty() { "-" } else { var }).filter(|p| !p.is_empty()) {
         return Some(PathBuf::from(p)).filter(|p| p.is_file());
     }
     let name = if cfg!(windows) { format!("{name}.bat") } else { name.into() };
+    if let Some(p) = ours("jadx/bin").map(|d| d.join(&name)).filter(|p| p.is_file()) {
+        return Some(p);
+    }
     let path = env::var_os("PATH").unwrap_or_default();
     env::split_paths(&path).chain(PLACES.map(PathBuf::from)).map(|d| d.join(&name)).find(|p| p.is_file())
 }
@@ -24,11 +33,15 @@ fn program(var: &str, name: &str) -> Option<PathBuf> {
 fn command(p: &Path) -> Command {
     let mut c = Command::new(p);
     let path = env::var_os("PATH").unwrap_or_default();
-    if let Ok(all) = env::join_paths(env::split_paths(&path).chain(PLACES.map(PathBuf::from))) {
+    // macs keep it a bit deeper
+    let java = ours("java").and_then(|j| [j.join("Contents/Home"), j].into_iter().find(|j| j.join("bin").is_dir()));
+    if let Ok(all) = env::join_paths(java.iter().map(|j| j.join("bin")).chain(env::split_paths(&path)).chain(PLACES.map(PathBuf::from))) {
         c.env("PATH", all);
     }
-    // brew's java is there but nobody can see it
-    if env::var_os("JAVA_HOME").is_none() {
+    if let Some(j) = java {
+        c.env("JAVA_HOME", j);
+    } else if env::var_os("JAVA_HOME").is_none() {
+        // brew's java is there but nobody can see it
         let brew = p.ancestors().find(|a| a.join("Cellar").is_dir() || a.join("opt/ghidra").is_dir());
         let mut all: Vec<PathBuf> = brew.and_then(|b| fs::read_dir(b.join("opt")).ok()).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("openjdk"))).collect();
         all.sort();
@@ -79,7 +92,7 @@ pub fn java(dir: &Path, step: usize) -> Result<Option<(usize, String)>, String> 
     if dex.is_empty() {
         return Ok(None);
     }
-    let jadx = program("JADX", "jadx").ok_or("the java code needs jadx, and that isn't installed. on a mac: brew install jadx. anything else: https://github.com/skylot/jadx, and put it in PATH")?;
+    let jadx = program("JADX", "jadx").ok_or("the java code needs jadx, and that isn't installed. unmeta's installer gets it for you, or put it in PATH yourself: https://github.com/skylot/jadx")?;
     let to = dir.join("source/java");
     crate::at(step, 0.0, "jadx is reading the java code");
     let mut c = command(&jadx).args(["--no-res", "--comments-level", "warn"]).arg("--output-dir-src").arg(&to).arg("--output-dir").arg(&to).args(&dex).spawn().map_err(|e| format!("{}: {e}", jadx.display()))?;
@@ -118,7 +131,7 @@ fn ghidra() -> Option<PathBuf> {
         all.sort();
         all.into_iter().rev()
     });
-    brew.into_iter().chain(started).chain(near).map(|d| d.join(name)).find(|p| p.is_file())
+    ours("ghidra").into_iter().chain(brew).chain(started).chain(near).map(|d| d.join(name)).find(|p| p.is_file())
 }
 
 /// what the people who made the game wrote, and not what came with unity or .net
@@ -132,7 +145,7 @@ pub fn csharp(so: &[u8], l: &Linked, to: &mut Folder, step: usize) -> Result<Str
     if !l.knows_types() {
         return Err("no c# without the list of types".into());
     }
-    let g = ghidra().ok_or("the c# code needs ghidra, and that isn't installed. on a mac: brew install ghidra. anything else: https://ghidra-sre.org, then set GHIDRA_INSTALL_DIR to its folder")?;
+    let g = ghidra().ok_or("the c# code needs ghidra, and that isn't installed. unmeta's installer gets it for you, or get it from https://ghidra-sre.org and set GHIDRA_INSTALL_DIR to its folder")?;
     // goes away with everything in it, also when something breaks
     struct Gone(PathBuf);
     impl Drop for Gone {

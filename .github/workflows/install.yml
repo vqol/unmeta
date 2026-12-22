@@ -1,0 +1,93 @@
+# both installers for real, on computers that don't have what unmeta needs. only when something about them changed
+name: install
+on:
+  push:
+    paths: [install.sh, install.ps1, src/source.rs, desktop/mac.sh, .github/workflows/install.yml]
+permissions:
+  contents: read
+concurrency:
+  group: install-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  GITHUB_TOKEN: ${{ github.token }} # everybody on one of these computers shares github's limit without it
+jobs:
+  # a made-up game and app. the computers that install don't have what makes them
+  sample:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          sudo apt-get update && sudo apt-get install -y clang lld
+          mkdir sample a && python3 tests/fake/game.py sample 31
+          echo 'package a; public class Hello { public String to(String who) { return "hello " + who; } }' > a/Hello.java
+          javac --release 8 a/Hello.java
+          "$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)d8" a/Hello.class --output .
+          echo x > AndroidManifest.xml && zip sample/app.apk classes.dex AndroidManifest.xml
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sample
+          path: sample
+
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    needs: sample
+    strategy:
+      fail-fast: false
+      matrix:
+        system: ["ubuntu:24.04", "fedora:latest", "archlinux:latest"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: sample
+          path: sample
+      # nothing in there, not even curl or git
+      - run: |
+          docker run --rm -e GITHUB_TOKEN -v "$PWD:/code:ro" ${{ matrix.system }} bash -ec '
+            cp -r /code /unmeta && cd /unmeta && bash ./install.sh --yes </dev/null
+            bash tests/installed.sh sample'
+
+  mac:
+    needs: sample
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: sample
+          path: sample
+      - run: |
+          # the ones that are there already don't count
+          rm -rf ~/.cargo ~/.rustup; brew uninstall --ignore-dependencies cmake rustup 2>/dev/null || true
+          unset JAVA_HOME
+          /bin/bash ./install.sh --yes </dev/null
+          test -x /Applications/unmeta.app/Contents/MacOS/unmeta-app
+          bash tests/installed.sh sample
+
+  windows:
+    needs: sample
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: sample
+          path: sample
+      - shell: powershell # 5.1, the one everybody has
+        run: |
+          # only counts the small build tools, so it has to go and get those
+          $s = Get-Content -Raw install.ps1
+          $t = $s.Replace('-products *', '-products Microsoft.VisualStudio.Product.BuildTools')
+          if ($s -eq $t) { throw 'nothing to replace' }
+          Set-Content -Encoding ascii install.ps1 $t
+          Remove-Item -Recurse -Force "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup" -ErrorAction SilentlyContinue
+          powershell -ExecutionPolicy Bypass -File install.ps1
+          if ($LASTEXITCODE) { throw 'install failed' }
+          if (-not (Test-Path "$([Environment]::GetFolderPath('Programs'))\unmeta.lnk")) { throw 'no start menu entry' }
+          if ([Environment]::GetEnvironmentVariable('Path', 'User') -notmatch 'unmeta\\bin') { throw 'not in path' }
+      - shell: bash
+        run: bash tests/installed.sh sample

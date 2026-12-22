@@ -1,21 +1,45 @@
 #!/bin/bash
-# builds unmeta and installs it: the app + the command line tool. mac and linux. run it again to update
-# usage: ./install.sh [--yes]     yes = don't ask, just get what's missing
+# builds unmeta and installs it: the app + the command line tool, and everything those need. mac and linux, windows has install.ps1.
+# run it again to update
+# usage: ./install.sh [--yes] [--small]     yes = no questions, small = without java, jadx and ghidra (2 GB, they make the source code)
 # or without having the code: curl -fsSL https://raw.githubusercontent.com/vqol/unmeta/main/install.sh | bash
 # macs still come with bash 3.2, so nothing newer than that in here. it also needs ${name} in front of anything that's not plain ascii
+
+no() { echo "✗ $1" >&2; exit 1; }
+
+# what the system itself has to have. everything else gets its own folder and nobody has to be admin for it
+basics() {
+    if [ "$(uname -s)" = Darwin ]; then
+        # without these, git on a mac is only a popup
+        xcode-select -p >/dev/null 2>&1 && return
+        xcode-select --install >/dev/null 2>&1
+        echo "a window just asked to install apple's command line tools. say yes, this goes on by itself when that's done.."
+        until xcode-select -p >/dev/null 2>&1; do sleep 3; done
+        return
+    fi
+    local c missing= root= get
+    for c in git curl tar make cc c++; do command -v $c >/dev/null || missing="$missing $c"; done
+    [ -n "$missing" ] || return 0
+    if command -v apt-get >/dev/null; then get="apt-get update -q && apt-get install -y -q git curl ca-certificates tar build-essential"
+    elif command -v dnf >/dev/null; then get="dnf install -y git curl tar make gcc gcc-c++"
+    elif command -v pacman >/dev/null; then get="pacman -S --needed --noconfirm git curl tar base-devel"
+    elif command -v zypper >/dev/null; then get="zypper --non-interactive install git curl tar gzip make gcc gcc-c++"
+    else no "needs these, and doesn't know how to get them on this system:$missing"; fi
+    echo "getting what's missing from your system:$missing"
+    if [ "$(id -u)" != 0 ]; then
+        command -v sudo >/dev/null || no "needs these, and there's no sudo to install them with:$missing"
+        root=sudo; echo "that needs your password, sudo asks for it"
+    fi
+    $root sh -c "$get" </dev/null || no "couldn't install those. try it yourself, then run this again:$missing"
+    for c in $missing; do command -v $c >/dev/null || no "still no $c, install that first"; done
+}
 
 # not next to the code? then get the code first, and go on with the install.sh in there
 if [ -z "${BASH_SOURCE[0]}" ] || [ ! -f "$(dirname "${BASH_SOURCE[0]}")/desktop/Cargo.toml" ]; then
     # the rest of this file is still coming in, and curl complains when nobody reads it
     [ -n "${BASH_SOURCE[0]}" ] || cat >/dev/null
     from=https://github.com/vqol/unmeta to="$HOME/.unmeta"
-    no() { echo "✗ $1" >&2; exit 1; }
-    # without these, git on a mac is only a popup
-    if [ "$(uname -s)" = Darwin ] && ! xcode-select -p >/dev/null 2>&1; then
-        xcode-select --install >/dev/null 2>&1
-        no "needs apple's command line tools. a window just asked to install them, say yes and run this again when it's done"
-    fi
-    command -v git >/dev/null || no "needs git, install that first"
+    basics
     export GIT_TERMINAL_PROMPT=0
     if [ -e "$to" ]; then
         [ "$(git -C "$to" config remote.origin.url 2>/dev/null | sed 's/\.git$//')" = "$from" ] || no "$to is there already and it's not unmeta. move it somewhere else and run this again"
@@ -31,9 +55,12 @@ if [ -z "${BASH_SOURCE[0]}" ] || [ ! -f "$(dirname "${BASH_SOURCE[0]}")/desktop/
     if (: </dev/tty) 2>/dev/null; then exec bash "$to/install.sh" "$@" </dev/tty; else exec bash "$to/install.sh" "$@" </dev/null; fi
 fi
 cd "$(dirname "$0")" || exit 1
-os=$(uname -s); yes=; [ "$1" = --yes ] && yes=1
+basics
+os=$(uname -s) yes= small= notes=()
+for a in "$@"; do case "$a" in --yes) yes=1 ;; --small) small=1 ;; *) no "there's no $a, only --yes and --small" ;; esac; done
 path0=$PATH
-export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+have="${HOME:?}/.unmeta-tools"   # what we got ourselves
+export PATH="$HOME/.cargo/bin:$have/cmake/bin:$have/cmake/CMake.app/Contents/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 log=$(mktemp "${TMPDIR:-/tmp}/unmeta-install.XXXXXX")
 
 # ---- the logo. it's assets/logo.svg, one letter for every half a character. . = nothing there
@@ -211,11 +238,11 @@ draw() {
     if ((LH > 0)); then for s in "${drawn[@]}"; do put "$s" $LW; done; else put "${bold}unmeta$off" 6; fi
     page+=('' '')
     s= i=0
-    for name in check build install; do
+    for name in check build install extras; do
         if ((i < step)); then s+="$green$name$off"; elif ((i == step)); then s+="$bold$name$off"; else s+="$low$name$off"; fi
-        ((i < 2)) && s+="    "; i=$((i + 1))
+        ((i < 3)) && s+="    "; i=$((i + 1))
     done
-    put "$s" 25
+    put "$s" 35
     # the part that isn't done yet has a light going through it, so you can tell it's alive
     # it slides to where it should be, jumping looks broken
     ((shown < part)) && shown=$((shown + 1 + (part - shown) / 6))
@@ -276,7 +303,6 @@ die() {
 }
 
 ask() {
-    [ $yes ] && return 0
     [ -t 0 ] || return 1
     local a=; question=$1
     if [ $mouse ]; then
@@ -344,23 +370,19 @@ build() {
 
 tools() {
     say "looking for what it needs"
-    if [ "$os" = Darwin ]; then
-        if ! xcode-select -p >/dev/null 2>&1; then
-            xcode-select --install >/dev/null 2>&1
-            die "needs apple's command line tools" "a window just asked to install them. say yes, and run this again when it's done"
-        fi
-    elif ! command -v cc >/dev/null; then
-        die "needs a c compiler" "debian / ubuntu: sudo apt install build-essential cmake" "fedora: sudo dnf install gcc gcc-c++ cmake" "arch: sudo pacman -S base-devel cmake"
-    fi
     if ! command -v cmake >/dev/null; then
-        if [ "$os" = Darwin ] && command -v brew >/dev/null; then
-            ask "cmake is missing. get it with homebrew?" || die "can't build without cmake"
-            wait_for "getting cmake" brew install cmake || die "homebrew couldn't install cmake" "what it said is in $log"
-        elif [ "$os" = Darwin ]; then die "needs cmake" "get homebrew from https://brew.sh, then run this again"
-        else die "needs cmake" "debian / ubuntu: sudo apt install cmake" "fedora: sudo dnf install cmake" "arch: sudo pacman -S cmake"; fi
+        local v=3.31.10; size=0
+        case "$os-$(uname -m)" in
+            Darwin-*) url=macos-universal sum=be9f3faeeaf7921cc2d77cea711dd5e6f72c63af2810cacd9205b3ce8d1593c9 ;;
+            Linux-x86_64) url=linux-x86_64 sum=3cb3dd247b6a1de2d0f4b20c6fd4326c9024e894cebc9dc8699758887e566ca7 ;;
+            Linux-aarch64) url=linux-aarch64 sum=a343c6294f770742904e6a6792e0956b5ff8212abfb63cac99237de2e210fa0f ;;
+            *) die "needs cmake, and there's none ready for this kind of computer" ;;
+        esac
+        url="https://cmake.org/files/v3.31/cmake-$v-$url.tar.gz"
+        fetch cmake $v 0 0; hash -r
+        command -v cmake >/dev/null || die "couldn't get cmake" "what it said is in $log"
     fi
     if ! command -v cargo >/dev/null; then
-        ask "rust is missing. get it from rustup.rs?" || die "can't build without rust"
         # downloaded first, so half a script never runs
         wait_for "getting rust" curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o "$log.rustup" \
             && wait_for "getting rust" sh "$log.rustup" -y --profile minimal
@@ -397,7 +419,93 @@ place() {
         printf '[Desktop Entry]\nType=Application\nName=unmeta\nComment=Unlock encrypted apps\nExec="%s" %%F\nIcon=unmeta\nCategories=Development;\n' "$app" >"$share/applications/unmeta.desktop"
     fi
     on_path "$bin"
-    step=3; say installed
+    [ $small ] || extras
+    step=4; say installed
+}
+
+# ---- the big ones that turn code back into source code. unmeta works without them, so nothing in here stops the install
+
+# a file out of somebody's release on github: url, sum, size
+asset() { # owner/repo, tag, what the name looks like
+    local l key=(); url= sum= size=
+    [ -n "$GITHUB_TOKEN" ] && key=(-H "Authorization: Bearer $GITHUB_TOKEN")
+    # they come one after the other, with the address last
+    while IFS= read -r l; do
+        case "$l" in
+            '"size"'*) size=${l##*[: ]} ;;
+            '"digest"'*) sum=${l##*sha256:}; sum=${sum%\"} ;;
+            '"browser_download_url"'*) url=${l#*: }; url=${url//\"/}; [[ ${url##*/} =~ ^$3$ ]] && return; url= sum= ;;
+        esac
+    done < <(curl -fsSL --retry 3 "${key[@]+"${key[@]}"}" "https://api.github.com/repos/$1/releases/tags/$2" | grep -oE '"(size|digest|browser_download_url)": *("[^"]*"|[0-9]+)' | sed 's/": */": /')
+    return 1
+}
+
+# java's own people have a list for this
+java_asset() {
+    local l o=linux a=x64; url= sum= size=
+    [ "$os" = Darwin ] && o=mac
+    case "$(uname -m)" in arm64 | aarch64) a=aarch64 ;; esac
+    while IFS= read -r l; do
+        case "$l" in
+            '"checksum"'*) sum=${l#*: \"}; sum=${sum%\"} ;;
+            '"link"'*) url=${l#*: \"}; url=${url%\"} ;;
+            '"size"'*) size=${l##*[: ]}; case "$url" in *.tar.gz) return ;; esac ;;
+        esac
+    done < <(curl -fsSL --retry 3 "https://api.adoptium.net/v3/assets/latest/25/hotspot?os=$o&architecture=$a&image_type=jdk" | grep -oE '"(size|checksum|link)": *("[^"]*"|[0-9]+)' | sed 's/": */": /')
+    return 1
+}
+
+# url, sum and size -> its own folder. the bar goes from $3 to $4 with it
+fetch() { # name, version, from, to
+    local new="${have:?}/.new" at n top f
+    [ "$(cat "$have/$1/.unmeta-version" 2>/dev/null)" = "$2" ] && { part=$4; return 0; }
+    rm -rf "${have:?}/.new"; mkdir -p "$new/in" || return 1
+    f="$new/${url##*/}"
+    say "getting $1"
+    curl -fsSL --retry 3 -o "$f" "$url" >"$log" 2>&1 </dev/null & job=$!
+    while kill -0 $job 2>/dev/null; do
+        if [ ! $fancy ]; then sleep 0.2; continue; fi
+        if ((frame % 6 == 0)); then
+            at=$(wc -c <"$f" 2>/dev/null) || at=0; at=$((at))
+            ((at > 0 && size > 0)) && words="getting $1, $((at / 1000000)) of $((size / 1000000)) MB" part=$(($3 + ($4 - $3) * (at / 1000) / (size / 1000 + 1)))
+        fi
+        tick
+    done
+    wait $job; n=$?; job=
+    [ $n = 0 ] || return 1
+    if command -v sha256sum >/dev/null; then n=$(sha256sum "$f"); else n=$(shasum -a 256 "$f"); fi
+    [ -n "$sum" ] && [ "${n%% *}" = "$sum" ] || { echo "$1 isn't the file it should be: ${n%% *} instead of $sum" >"$log"; return 1; }
+    case "$f" in
+        *.zip)
+            # java can do this too, and that one's always there by now
+            if command -v unzip >/dev/null; then wait_for "unpacking $1" unzip -q "$f" -d "$new/in"
+            else wait_for "unpacking $1" sh -c 'cd "$1" && "$2" xf "$3" && chmod -R u+x .' - "$new/in" "$JAVA_HOME/bin/jar" "$f"; fi ;;
+        *) wait_for "unpacking $1" tar xzf "$f" -C "$new/in" ;;
+    esac || return 1
+    # most have one folder with everything in it
+    top="$new/in"; set -- "$1" "$2" "$3" "$4" "$top"/*; [ $# = 5 ] && [ -d "$5" ] && top=$5
+    echo "$2" >"$top/.unmeta-version" && rm -rf "${have:?}/${1:?}" && mv "$top" "$have/$1"; n=$?
+    rm -rf "${have:?}/.new"
+    part=$4; return $n
+}
+
+extras() {
+    local jadx=v1.5.7 ghidra=Ghidra_12.2_build own_jadx= own_ghidra= b
+    # somebody who has them already doesn't need them twice
+    if [ -n "$JADX" ] || command -v jadx >/dev/null; then own_jadx=1; fi
+    if [ -n "$GHIDRA_INSTALL_DIR" ] || command -v ghidraRun >/dev/null; then own_ghidra=1; fi
+    for b in /opt/homebrew /usr/local; do [ -d $b/opt/ghidra/libexec ] && own_ghidra=1; done
+    [ $own_jadx ] && [ $own_ghidra ] && return
+    step=3 part=0 shown=0; say "getting what makes the source code"
+    if ! java_asset || ! fetch java "${url##*/}" 0 280; then notes+=("couldn't get java, so no source code for now. run this again to try again"); return; fi
+    export JAVA_HOME="$have/java"; [ -d "$JAVA_HOME/Contents/Home" ] && JAVA_HOME="$JAVA_HOME/Contents/Home"
+    if [ ! $own_jadx ] && ! { asset skylot/jadx $jadx 'jadx-[0-9.]+\.zip' && fetch jadx $jadx 280 400; }; then notes+=("couldn't get jadx, so no .java files for now. run this again to try again"); fi
+    if [ ! $own_ghidra ]; then
+        if [ "$os-$(uname -m)" = Linux-aarch64 ]; then notes+=("ghidra has nothing ready for this kind of chip, so no .cs files")
+        elif ! { asset NationalSecurityAgency/ghidra $ghidra 'ghidra_.*_PUBLIC_.*\.zip' && fetch ghidra $ghidra 400 1000; }; then notes+=("couldn't get ghidra, so no .cs files for now. run this again to try again"); fi
+    fi
+    rm -rf "${have:?}/.new"; part=1000
+    [ $fancy ] && while ((shown < 1000)); do tick; done
 }
 
 # so plain `unmeta` works. one line in the shell's own settings, and only when it isn't there yet
@@ -436,6 +544,7 @@ leave
 printf '\n%s✓%s unmeta is installed' "$green" "$off"
 echo; echo "  app       $(echo "$app" | sed "s|^$HOME|~|")"
 echo "  command   unmeta game.apk out"
+for a in "${notes[@]+"${notes[@]}"}"; do printf '%s  %s%s\n' "$dim" "$a" "$off"; done
 [ -n "$hint" ] && printf '%s  %s%s\n' "$dim" "$hint" "$off"
 echo
 [ $open ] && open "$app"

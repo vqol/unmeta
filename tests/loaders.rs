@@ -683,6 +683,12 @@ fn code_through_ghidra() {
     let said = save(&pretend("late", "sed 's/end 80 80/end 60 80/' $from > $1"), "three");
     assert!(said.contains("ran out of time with 20 left"), "{said}");
     assert!(save("/not/there", "four").contains("isn't installed"));
+    // where the installer puts it, with its own java
+    fs::create_dir_all(d.join("home/.unmeta-tools/java/Contents/Home/bin")).unwrap();
+    fs::rename(pretend("own", "echo $JAVA_HOME > ${0%/.unmeta-tools*}/java; cat $from > $1"), d.join("home/.unmeta-tools/ghidra")).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).args([p("game.so"), p("game.dat"), p("five"), "--source".into()]).env_remove("GHIDRA_INSTALL_DIR").env("HOME", d.join("home")).output().unwrap();
+    good("five", String::from_utf8_lossy(&o.stdout).into_owned());
+    assert_eq!(fs::read_to_string(d.join("home/java")).unwrap().trim(), p("home/.unmeta-tools/java/Contents/Home"));
     if let Ok(home) = std::env::var("GHIDRA_INSTALL_DIR") {
         good("real", save(&home, "real"));
     }

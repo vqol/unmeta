@@ -442,7 +442,7 @@ impl App {
         card(ui, "Accent color", "", &mut |ui| l.accents(ui, &mut self.set.accent));
         card(ui, "Give up after", "Stubborn apps need longer.", &mut |ui| l.choice(ui, &["3 min", "10 min", "30 min"], &mut self.set.limit));
         card(ui, "Readable code", "Also saves the code as text: java listings, and for unity games every class with where its code is. Takes longer and more space.", &mut |ui| l.choice(ui, &["Off", "On"], &mut self.set.readable));
-        card(ui, "Source code", "Turns the code back into something you can read: .java files with jadx, and .cs files with ghidra for Unity games. You need to have those two installed. Big games can take half an hour.", &mut |ui| l.choice(ui, &["Off", "On"], &mut self.set.source));
+        card(ui, "Source code", "Turns the code back into something you can read: .java files with jadx, and .cs files with ghidra for Unity games. The installer gets those two for you. Big games can take half an hour.", &mut |ui| l.choice(ui, &["Off", "On"], &mut self.set.source));
         card(ui, "Pictures, models and sounds", "Also saves what the app shows and plays. Unity games have theirs packed, those come out as png and obj. Takes longer and a lot more space.", &mut |ui| l.choice(ui, &["Off", "On"], &mut self.set.assets));
         let was = self.set.updates;
         card(ui, "Updates", "Asks GitHub for the newest version when it opens. That's the only time it goes online.", &mut |ui| l.choice(ui, &["Off", "On"], &mut self.set.updates));

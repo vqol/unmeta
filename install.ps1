@@ -1,0 +1,159 @@
+# builds unmeta and installs it on windows: the app + the command, and everything those need. run it again to update
+#   irm https://raw.githubusercontent.com/vqol/unmeta/main/install.ps1 | iex
+# or with the code next to it: powershell -ExecutionPolicy Bypass -File install.ps1 [-Small]
+# small = without java, jadx and ghidra (2 GB, they make the source code)
+# has to run on powershell 5.1, that's the one windows comes with. only plain ascii in here, it reads anything else wrong
+param([switch]$Small)
+
+# all in one function: half a download never runs, and stopping doesn't close the window it was pasted in
+function Install-Unmeta([bool]$small, [string]$here) {
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue' # its own progress bar makes downloads 10x slower
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $home_ = Join-Path $env:LOCALAPPDATA 'unmeta'
+    $tools = Join-Path $home_ 'tools'
+    $tmp = Join-Path $home_ 'tmp'
+    $tar = Join-Path $env:SystemRoot 'System32\tar.exe' # not git's, that one can't do zips
+    $notes = @()
+
+    function Say($s) { Write-Host "  $s" }
+    function Get-File($url, $to) {
+        # the one built into windows, it tries again by itself
+        & "$env:SystemRoot\System32\curl.exe" -fsSL --retry 3 -o $to $url
+        if ($LASTEXITCODE) { throw "couldn't download $url" }
+    }
+    # a download that has to be exactly the file we expect, into its own folder
+    function Get-Tool($name, $version, $url, $sum) {
+        $to = Join-Path $tools $name; $mark = Join-Path $to '.unmeta-version'
+        if ((Test-Path $mark) -and (Get-Content $mark) -eq $version) { return }
+        Say "getting $name"
+        $new = Join-Path $tmp $name; $zip = Join-Path $tmp "$name.zip"
+        if (Test-Path $new) { Remove-Item -Recurse -Force $new }
+        New-Item -ItemType Directory -Force $new, $tools | Out-Null
+        Get-File $url $zip
+        $got = (Get-FileHash -Algorithm SHA256 $zip).Hash
+        if (-not $sum -or $got -ne $sum) { throw "$name isn't the file it should be: $got instead of $sum" }
+        & $tar -xf $zip -C $new
+        if ($LASTEXITCODE) { throw "couldn't unpack $name" }
+        Remove-Item $zip
+        # most have one folder with everything in it
+        $in = @(Get-ChildItem -Force $new); $top = if ($in.Count -eq 1 -and $in[0].PSIsContainer) { $in[0].FullName } else { $new }
+        Set-Content (Join-Path $top '.unmeta-version') $version
+        if (Test-Path $to) { Remove-Item -Recurse -Force $to }
+        Move-Item $top $to
+    }
+    function Get-Asset($repo, $tag, $like) {
+        $h = @{ 'User-Agent' = 'unmeta-install' }
+        if ($env:GITHUB_TOKEN) { $h.Authorization = "Bearer $env:GITHUB_TOKEN" }
+        $a = (Invoke-RestMethod -Headers $h "https://api.github.com/repos/$repo/releases/tags/$tag").assets | Where-Object { $_.name -match $like } | Select-Object -First 1
+        if (-not $a) { throw "$repo $tag has no file like that" }
+        @{ url = $a.browser_download_url; sum = "$($a.digest)" -replace '^sha256:', '' }
+    }
+    # microsoft's compiler, with the windows parts it needs. rust can't build without it
+    function Find-Compiler {
+        $w = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+        if (Test-Path $w) { & $w -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath }
+    }
+
+    Write-Host ''; Write-Host '  unmeta' -ForegroundColor Cyan; Write-Host ''
+    if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') { throw 'only works on 64-bit intel and amd windows for now' }
+    if (-not (Test-Path $tar)) { throw 'needs windows 10 from 2018 or newer' }
+    if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+    New-Item -ItemType Directory -Force $tmp | Out-Null
+    $old = @{ path = $env:Path; flags = $env:RUSTFLAGS; strip = $env:CARGO_PROFILE_RELEASE_STRIP; target = $env:CARGO_TARGET_DIR; at = Get-Location }
+    try {
+        # what it needs
+        if (-not (Find-Compiler)) {
+            Say "getting microsoft's build tools. windows asks if that's ok, say yes. a few GB, so this takes a while"
+            $vs = Join-Path $tmp 'vs_BuildTools.exe'
+            Get-File 'https://aka.ms/vs/17/release/vs_BuildTools.exe' $vs
+            $sig = Get-AuthenticodeSignature $vs
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { throw "the build tools installer isn't signed by microsoft" }
+            $p = Start-Process $vs -Verb RunAs -Wait -PassThru -ArgumentList '--quiet --wait --norestart --nocache --add Microsoft.VisualStudio.Component.VC.Tools.x86.x64 --add Microsoft.VisualStudio.Component.Windows11SDK.22621'
+            # 3010 = worked, wants a restart some time
+            if ($p.ExitCode -notin 0, 3010 -or -not (Find-Compiler)) { throw "microsoft's build tools didn't install (code $($p.ExitCode)). get them from https://visualstudio.microsoft.com/visual-cpp-build-tools and run this again" }
+        }
+        $env:Path = "$env:USERPROFILE\.cargo\bin;$tools\cmake\bin;$env:Path"
+        if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+            Get-Tool cmake '3.31.10' 'https://cmake.org/files/v3.31/cmake-3.31.10-windows-x86_64.zip' '13d1a463d7130df5339baedd63d8ae990aaf385062b2f42f372796143ae94086'
+        }
+        if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+            Say 'getting rust'
+            $r = Join-Path $tmp 'rustup-init.exe'
+            Get-File 'https://win.rustup.rs/x86_64' $r
+            $p = Start-Process $r -Wait -PassThru -NoNewWindow -ArgumentList '-y -q --profile minimal --default-host x86_64-pc-windows-msvc'
+            if ($p.ExitCode) { throw "couldn't install rust" }
+        }
+
+        # the code. not next to it? then the newest from github
+        if ($here -and (Test-Path (Join-Path $here 'desktop\Cargo.toml'))) { $src = $here }
+        else {
+            Say 'getting the newest unmeta'
+            Get-File 'https://github.com/vqol/unmeta/archive/refs/heads/main.zip' "$tmp\code.zip"
+            & $tar -xf "$tmp\code.zip" -C $tmp
+            if ($LASTEXITCODE) { throw "couldn't unpack the code" }
+            $src = Join-Path $tmp 'unmeta-main'
+            $env:CARGO_TARGET_DIR = Join-Path $home_ 'build' # stays, so an update only builds what changed
+        }
+
+        Say 'building, a few minutes the first time'
+        Set-Location $src
+        $env:RUSTFLAGS = '-C target-feature=+crt-static' # or it wants microsoft's runtime
+        $env:CARGO_PROFILE_RELEASE_STRIP = 'symbols'
+        # cargo talks on stderr, and powershell 5.1 takes that for a crash
+        $ErrorActionPreference = 'Continue'
+        & cargo build --release --locked -p unmeta -p unmeta-desktop
+        $code = $LASTEXITCODE; $ErrorActionPreference = 'Stop'
+        if ($code) { throw "couldn't build it, what went wrong is above this" }
+
+        # putting it where it goes. windows can't replace a program that's open, but it can rename it
+        $from = Join-Path $(if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }) 'release'
+        $bin = Join-Path $home_ 'bin'; New-Item -ItemType Directory -Force $bin | Out-Null
+        foreach ($f in 'unmeta.exe', 'unmeta-app.exe') {
+            $to = Join-Path $bin $f
+            Get-ChildItem $bin -Filter "$f.old*" | Remove-Item -Force -ErrorAction SilentlyContinue
+            if (Test-Path $to) { Move-Item $to "$to.old$PID" }
+            Copy-Item (Join-Path $from $f) $to
+            Remove-Item "$to.old$PID" -Force -ErrorAction SilentlyContinue
+        }
+        $l = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Programs')) 'unmeta.lnk'))
+        $l.TargetPath = Join-Path $bin 'unmeta-app.exe'; $l.Save()
+
+        # so plain `unmeta` works. read raw, or every %this% in there gets filled in for good
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+        $was = "$($key.GetValue('Path', '', 'DoNotExpandEnvironmentNames'))"
+        if (($was -split ';') -notcontains $bin) {
+            $key.SetValue('Path', (@($was.TrimEnd(';'), $bin) -ne '' -join ';'), 'ExpandString')
+            # setting any variable the normal way tells windows to look again
+            [Environment]::SetEnvironmentVariable('unmeta_tmp', '1', 'User'); [Environment]::SetEnvironmentVariable('unmeta_tmp', $null, 'User')
+            $notes += "the command works in new terminals, this one doesn't know it yet"
+        }
+        $key.Close()
+
+        # the big ones that turn code back into source code. unmeta works without them, so these don't stop anything
+        if (-not $small) {
+            Say 'getting what makes the source code, that one is big'
+            try {
+                $j = @(Invoke-RestMethod 'https://api.adoptium.net/v3/assets/latest/25/hotspot?os=windows&architecture=x64&image_type=jdk')[0].binary.package
+                Get-Tool java $j.name $j.link $j.checksum
+                if (-not $env:JADX) { $a = Get-Asset 'skylot/jadx' 'v1.5.7' '^jadx-[0-9.]+\.zip$'; Get-Tool jadx 'v1.5.7' $a.url $a.sum }
+                if (-not $env:GHIDRA_INSTALL_DIR) { $a = Get-Asset 'NationalSecurityAgency/ghidra' 'Ghidra_12.2_build' '^ghidra_.*_PUBLIC_.*\.zip$'; Get-Tool ghidra 'Ghidra_12.2_build' $a.url $a.sum }
+            } catch { $notes += "no source code for now: $_. run this again to try again" }
+        }
+    } finally {
+        Set-Location $old.at
+        $env:Path = $old.path; $env:RUSTFLAGS = $old.flags; $env:CARGO_PROFILE_RELEASE_STRIP = $old.strip; $env:CARGO_TARGET_DIR = $old.target
+        Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+    }
+    Write-Host ''; Write-Host '  unmeta is installed' -ForegroundColor Cyan; Write-Host ''
+    Write-Host '  app       unmeta, in the start menu'
+    Write-Host '  command   unmeta game.apk out'
+    foreach ($n in $notes) { Write-Host "  $n" -ForegroundColor DarkGray }
+    Write-Host ''
+}
+
+try { Install-Unmeta $Small.IsPresent $PSScriptRoot }
+catch {
+    Write-Host ''; Write-Host "  x $_" -ForegroundColor Red; Write-Host ''
+    if ($PSCommandPath) { exit 1 }
+}
