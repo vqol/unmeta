@@ -7,3 +7,4 @@ target/
 *.so
 *.dat
 /samples/
+CLAUDE.md
