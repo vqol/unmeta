@@ -32,7 +32,11 @@ elif kind=='fake_method':   # says it's packed with something that doesn't exist
 elif kind=='comment': b=pack(both); b[-2:]=struct.pack('<H',300); b+=b'PK\5\6'+b'x'*296   # looks like a second zip end
 elif kind=='only_32bit': b=pack(junk+[('lib/armeabi-v7a/libil2cpp.so',so),(META,meta)])
 elif kind=='no_metadata': b=pack(junk+[(SO,so)])
-elif kind=='not_unity': b=pack(junk)
+elif kind=='not_unity': b=pack(junk[:2])
+elif kind=='flutter': b=pack(junk[:2]+[('lib/arm64-v8a/libflutter.so',b'\x7fELF'),('assets/a.json',b'{}'),('res/pic.png',b'RIFF1234WEBP')])   # webp called .png is normal
+elif kind=='locked':   # not unity, and half of it is encrypted
+    x=lambda b: bytes(c^0xa7 for c in b)
+    b=pack([('classes.dex',b'dex\n035\0'*99),('classes2.dex',x(b'dex\n035\0'*99)),('lib/arm64-v8a/libcocos2dcpp.so',b'\x7fELF'),('assets/ok.lua',b'print(1)'),('assets/a.lua',x(b'print(1)')),('assets/b.lua',x(b'print(2)'*9999))])
 elif kind=='two_libs': b=pack([('a.apk',pack(both)),('b.apk',pack([(SO,so+b'x')]))])
 elif kind=='bomb':   # one 60 MB apk full of nothing, listed 2000 times
     b=pack([('x.apk',pack([('zeros',bytes(60<<20))],zipfile.ZIP_STORED))]); at=struct.unpack_from('<I',b,len(b)-6)[0]; row=b[at:-22]
