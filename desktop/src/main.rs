@@ -37,6 +37,8 @@ struct Settings {
     limit: usize,
     /// 1 = also save the code as text
     readable: usize,
+    /// 1 = also pictures, models and sounds
+    assets: usize,
     /// 1 = ask github for a newer version when it opens
     updates: usize,
     recent: Vec<Vec<PathBuf>>,
@@ -54,6 +56,7 @@ impl Settings {
             accent: num("accent").min(ACCENTS.len() - 1),
             limit: num("limit").min(2),
             readable: num("readable").min(1),
+            assets: num("assets").min(1),
             updates: s.and_then(|s| s.get_string("updates")).is_none_or(|v| v != "0") as usize,
             recent: recent.lines().map(|l| l.split('\t').map(PathBuf::from).collect()).take(RECENT).collect(),
         }
@@ -64,6 +67,7 @@ impl Settings {
         s.set_string("accent", self.accent.to_string());
         s.set_string("limit", self.limit.to_string());
         s.set_string("readable", self.readable.to_string());
+        s.set_string("assets", self.assets.to_string());
         s.set_string("updates", self.updates.to_string());
         s.set_string("recent", self.recent.iter().map(|f| f.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>().join("\n"));
     }
@@ -180,6 +184,9 @@ impl App {
         args.extend([self.out.display().to_string(), "-v".into(), "-t".into(), MINUTES[self.set.limit].to_string()]);
         if self.set.readable == 1 {
             args.push("--readable".into());
+        }
+        if self.set.assets == 1 {
+            args.push("--assets".into());
         }
         args.extend(more.iter().map(|s| s.to_string()));
         self.start(args, true, ctx);
@@ -428,6 +435,7 @@ impl App {
         card(ui, "Accent color", "", &mut |ui| l.accents(ui, &mut self.set.accent));
         card(ui, "Give up after", "Stubborn apps need longer.", &mut |ui| l.choice(ui, &["3 min", "10 min", "30 min"], &mut self.set.limit));
         card(ui, "Readable code", "Also saves the code as text: java listings, and for unity games every class with where its code is. Takes longer and more space.", &mut |ui| l.choice(ui, &["Off", "On"], &mut self.set.readable));
+        card(ui, "Pictures, models and sounds", "Also saves what the app shows and plays. Unity games have theirs packed, those come out as png and obj. Takes longer and a lot more space.", &mut |ui| l.choice(ui, &["Off", "On"], &mut self.set.assets));
         let was = self.set.updates;
         card(ui, "Updates", "Asks GitHub for the newest version when it opens. That's the only time it goes online.", &mut |ui| l.choice(ui, &["Off", "On"], &mut self.set.updates));
         if self.set.updates != was && self.set.updates == 1 {
