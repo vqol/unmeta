@@ -419,13 +419,30 @@ fn several_apks() {
     assert!(unmeta_apks(&[&assets, &assets], &out).unwrap_err().contains("no libil2cpp.so"));
 }
 
+/// not a file at the end = a folder with the game's code, metadata unlocked
+#[test]
+fn folder_with_the_games_code() {
+    let (d, apk, want) = fake_apk("folder", "31");
+    let read = |p: &str| fs::read(d.join(p)).unwrap();
+    let run = |files: &[String], to: &str| {
+        let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).args(files).arg(d.join(to)).output().unwrap();
+        assert!(o.status.success(), "{o:?}");
+    };
+    run(&[apk("only_code"), apk("only_assets")], "split");
+    assert!(read("split/assets/bin/Data/Managed/Metadata/global-metadata.dat") == want);
+    assert!(read("split/lib/arm64-v8a/libil2cpp.so") == read("libO2.so"));
+    let p = |n: &str| d.join(n).display().to_string();
+    run(&[p("libO2.so"), p("global-metadata.dat")], "loose");
+    assert!(read("loose/global-metadata.dat") == want && read("loose/libil2cpp.so") == read("libO2.so"));
+}
+
 /// what the progress squares are made of
 #[test]
 fn says_which_step_its_on() {
     let (d, apk, _) = fake_apk("steps", "31");
     let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).args([&apk("normal"), &d.join("out.dat").display().to_string(), "--ui"]).output().unwrap();
     let said = String::from_utf8_lossy(&o.stdout).into_owned();
-    assert!(said.contains("@stages Read|Find loader|Decrypt|Rebuild\n"), "{said}");
+    assert!(said.contains("@stages Read|Find|Decrypt|Rebuild\n"), "{said}");
     let mut steps: Vec<&str> = said.lines().filter_map(|l| l.strip_prefix("@at ")?.split(' ').next()).collect();
     steps.dedup();
     assert_eq!(steps, ["1", "2", "3", "4"], "{said}");
@@ -466,7 +483,7 @@ fn looks_at_any_apk() {
 fn bad_apks_say_why() {
     let (d, apk, _) = fake_apk("bad_apk", "31");
     let out = d.join("out.dat").display().to_string();
-    for (kind, why) in [("only_32bit", "32-bit"), ("no_metadata", "no global-metadata.dat"), ("not_unity", "looks locked"), ("locked", "3 files are locked"), ("two_libs", "more than one"), ("damaged", "damaged"), ("bomb", "too much")] {
+    for (kind, why) in [("only_32bit", "32-bit"), ("no_metadata", "no global-metadata.dat"), ("not_unity", "isn't a unity game"), ("locked", "3 files are locked"), ("two_libs", "more than one"), ("damaged", "damaged"), ("bomb", "too much")] {
         let said = unmeta_apk(&apk(kind), &out).unwrap_err();
         assert!(said.contains(why), "{kind}: {said}");
     }

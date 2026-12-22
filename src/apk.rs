@@ -202,6 +202,18 @@ pub fn each(apks: &[impl std::ops::Deref<Target = [u8]>], want: &mut dyn FnMut(&
     Ok(())
 }
 
+/// where the game keeps it, so it can go back in the same place
+pub fn metadata_name(apks: &[impl std::ops::Deref<Target = [u8]>]) -> String {
+    let mut name = "global-metadata.dat".to_string();
+    let _ = each(apks, &mut |n, _, _| {
+        if n.ends_with(META) {
+            name = n.into();
+        }
+        false
+    }, &mut |_, _| Ok(()));
+    name
+}
+
 pub fn is_il2cpp(apks: &[impl std::ops::Deref<Target = [u8]>]) -> Result<bool, String> {
     let mut hit = false;
     each(apks, &mut |n, _, _| { hit |= n.ends_with("/libil2cpp.so") || n.ends_with(META); false }, &mut |_, _| Ok(()))?;

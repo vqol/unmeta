@@ -1,4 +1,5 @@
 mod apk;
+mod code;
 mod elf;
 mod emu;
 mod find;
@@ -44,9 +45,24 @@ fn die(m: impl std::fmt::Display) -> ! {
     exit(1)
 }
 
-fn save(out: &str, version: &str, b: &[u8]) {
-    fs::write(out, b).unwrap_or_else(|e| die(format!("{out}: {e}")));
+/// a unity game that got unlocked: just the metadata, or a folder with all of its code
+fn save(out: &str, version: &str, b: &[u8], so: &[u8], apks: &[memmap2::Mmap]) {
     tell(format_args!("got {} global-metadata.dat v{version}", b.len()));
+    let path = std::path::Path::new(out);
+    if !code::is_folder(path) {
+        return fs::write(out, b).unwrap_or_else(|e| die(format!("{out}: {e}")));
+    }
+    at(5, 0.0, "saving the game's code");
+    let r = code::Folder::new(path).and_then(|mut to| {
+        let mut add = |n: &str, b: &[u8]| to.add(n, b).map_err(|e| format!("{n}: {e}"));
+        if apks.is_empty() {
+            add("libil2cpp.so", so)?;
+        }
+        add(&apk::metadata_name(apks), b)?;
+        code::copy(apks, &mut to, 5)?;
+        to.finish()
+    });
+    r.unwrap_or_else(|e| die(e))
 }
 
 /// a normal file has favorite bytes, a properly encrypted one doesn't. needs 100 bytes or so to be sure
@@ -77,9 +93,9 @@ pub fn run(mut args: Vec<String>) {
         args.drain(i..i + 2);
     }
     UI.store(args.iter().any(|a| a == "--ui"), Relaxed);
-    let a: Vec<&String> = args.iter().filter(|a| !matches!(a.as_str(), "-v" | "--ui" | "--look")).collect();
+    let a: Vec<&String> = args.iter().filter(|a| !matches!(a.as_str(), "-v" | "--ui" | "--look" | "--skip-locked")).collect();
     if a.is_empty() {
-        eprintln!("usage: unmeta <any.apk>    (just says what's in there. several split ones: add --look)\n       unmeta <unity game.apk>... <out.dat> [-v] [-t minutes] [-m version]\n       unmeta <any other app.apk>... <out.zip> [-v] [-t minutes]\n       unmeta <libil2cpp.so> <global-metadata.dat> <out.dat> [-v] [-m version]");
+        eprintln!("usage: unmeta <any.apk>    (just says what's in there. several split ones: add --look)\n       unmeta <any.apk>... <folder> [-v] [-t minutes] [-m version] [--skip-locked]    (everything it runs, unlocked)\n       unmeta <unity game.apk>... <out.dat> [-v] [-t minutes] [-m version]\n       unmeta <any other app.apk>... <out.zip> [-v] [-t minutes]\n       unmeta <libil2cpp.so> <global-metadata.dat> <out.dat> [-v] [-m version]");
         exit(2)
     }
     let read = |p: &str| fs::read(p).unwrap_or_else(|e| die(format!("{p}: {e}")));
@@ -97,30 +113,42 @@ pub fn run(mut args: Vec<String>) {
     if fs::metadata(out).is_ok() && matches!(apk::ext(&out.to_lowercase()), "apk" | "xapk" | "apks" | "apkm" | "obb" | "pck" | "so") {
         die(format!("{out} is where it would save, and it's not writing over an app. put the output name last"));
     }
-    let apks: Vec<_> = files.iter().map(|p| map(p)).collect();
+    let path = std::path::Path::new(out);
+    let folder = code::is_folder(path);
+    if folder {
+        code::Folder::free(path).unwrap_or_else(|e| die(e));
+    }
+    let mut apks: Vec<_> = files.iter().map(|p| map(p)).collect();
     let unity = !apks.iter().all(|b| apk::is_app(b)) || apk::is_il2cpp(&apks).unwrap_or_else(|e| die(e));
-    tell(if unity { "stages Read|Find loader|Decrypt|Rebuild" } else { "stages Read|Find key|Unlock" });
+    if !folder && unity != (apk::ext(&out.to_lowercase()) == "dat") {
+        die(if unity { "for a unity game the output has to end in .dat, or be a folder" } else { "this one isn't a unity game, so the output has to end in .zip, or be a folder" });
+    }
+    let skip = args.iter().any(|a| a == "--skip-locked");
+    tell(format_args!("stages {}{}", if unity { "Read|Find|Decrypt|Rebuild" } else { "Read|Find key|Unlock" }, if folder { "|Save" } else { "" }));
     at(1, 0.0, "reading the app");
     let (so, meta) = match apks.iter().position(|b| !apk::is_app(b)) {
         None => {
             println!("{}", apk::look(&apks).unwrap_or_else(|e| die(e)).join("\n"));
-            if !unity {
-                let (n, left) = unlock::run(&apks, std::path::Path::new(out), verbose).unwrap_or_else(|e| die(e));
-                return println!("ok, unlocked {n} file{}{} in {:.2}s -> {out}", if n == 1 { "" } else { "s" }, if left > 0 { format!(", {left} still locked") } else { String::new() }, t0.elapsed().as_secs_f32());
+            if !unity || skip {
+                let (n, left) = unlock::run(&apks, path, skip, verbose).unwrap_or_else(|e| die(e));
+                let what = if n == 0 { "nothing to unlock, saved its code".into() } else { format!("unlocked {n} file{}", if n == 1 { "" } else { "s" }) };
+                return println!("ok, {what}{} in {:.2}s -> {out}", if left > 0 { format!(", {left} still locked") } else { String::new() }, t0.elapsed().as_secs_f32());
             }
             apk::open(&apks).unwrap_or_else(|e| die(e))
         }
-        Some(_) if files.len() == 2 => (read(files[0]), read(files[1])),
+        Some(_) if files.len() == 2 => {
+            apks.clear();
+            (read(files[0]), read(files[1]))
+        }
         Some(i) => die(format!("{} isn't an apk. for loose files give it both: libil2cpp.so global-metadata.dat out.dat", files[i])),
     };
-    drop(apks);
 
     // already readable? still run every check, the magic alone proves nothing
     if let (layout::MAGIC, Ok(s)) = (elf::u32at(&meta, 0), layout::solve(&meta, Some(&[]), &[], None)) {
         if s.failed.is_empty() {
             tell("plain");
             println!("metadata isn't encrypted (v{}, {} checks passed)", s.version, s.checks);
-            save(out, &s.version, &s.bytes);
+            save(out, &s.version, &s.bytes, &so, &apks);
             return;
         }
     }
@@ -206,7 +234,7 @@ pub fn run(mut args: Vec<String>) {
             // the buffer can be longer than the file
             let end = s.sections.iter().map(|x| x.1 + x.2).max().unwrap_or(0).next_multiple_of(4).min(b.len());
             println!("v{}, {}, whole file was in memory", s.version, s.how);
-            save(out, &s.version, &s.bytes[..end]);
+            save(out, &s.version, &s.bytes[..end], &so, &apks);
             println!("ok, {} checks passed in {:.2}s -> {}", s.checks, t0.elapsed().as_secs_f32(), out);
             return;
         }
@@ -280,7 +308,7 @@ pub fn run(mut args: Vec<String>) {
                     note(3, format!("decrypted fine, but {} layouts fit equally well so I won't guess", s.ties + 1));
                     continue;
                 }
-                save(out, &s.version, &s.bytes);
+                save(out, &s.version, &s.bytes, &so, &apks);
                 println!("ok, {} checks passed in {:.2}s -> {}", s.checks, t0.elapsed().as_secs_f32(), out);
                 return;
             }
