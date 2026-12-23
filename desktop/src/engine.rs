@@ -238,6 +238,18 @@ impl Run {
     }
 }
 
+/// it works for minutes, so whatever else somebody does on their computer goes first. what it starts itself (java, ghidra) gets the same
+fn gently(exe: std::path::PathBuf) -> Command {
+    let nice = std::path::Path::new("/usr/bin/nice");
+    if !cfg!(unix) || !nice.exists() {
+        return Command::new(exe);
+    }
+    // it turns into the program, so stopping it still works
+    let mut c = Command::new(nice);
+    c.args(["-n", "10"]).arg(exe);
+    c
+}
+
 /// dropping it stops it
 pub struct Engine {
     run: Arc<Mutex<Run>>,
@@ -247,10 +259,10 @@ pub struct Engine {
 impl Engine {
     pub fn start(args: Vec<String>, hide: String, ctx: egui::Context) -> Engine {
         let run = Arc::new(Mutex::new(Run::default()));
-        let mut c = Command::new(std::env::current_exe().unwrap_or("unmeta-app".into()));
+        let mut c = gently(std::env::current_exe().unwrap_or("unmeta-app".into()));
         c.arg(FLAG).args(args).arg("--ui").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // no black console window
+        std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000 | 0x4000); // no black console window, and everything else goes first
         let child = match c.spawn() {
             Ok(mut p) => {
                 let (out, err) = (p.stdout.take(), p.stderr.take());
@@ -338,6 +350,21 @@ mod tests {
         assert!(r.steps[1].part == 0.3 && r.steps[2].part == 0.4 && near(r.steps[2].total(), 6.0));
         r.moved(2, 0.0, 1.0);
         assert!(r.steps[1].part == 0.3 && r.steps[2].part == 0.0 && near(r.steps[2].total(), 6.0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn others_go_first() {
+        let nice = |stat: &str| stat.rsplit(')').next().unwrap().split_whitespace().nth(16).unwrap().parse::<i32>().unwrap();
+        let mine = nice(&std::fs::read_to_string("/proc/self/stat").unwrap());
+        let mut p = gently("/bin/cat".into()).arg("/proc/self/stat").arg("-").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut said = String::new();
+        BufReader::new(p.stdout.take().unwrap()).read_line(&mut said).unwrap();
+        // same process, not one behind it that keeps going when this one gets stopped
+        assert_eq!(said.split(' ').next().unwrap(), p.id().to_string());
+        assert_eq!(nice(&said), (mine + 10).min(19));
+        p.kill().unwrap();
+        p.wait().unwrap();
     }
 
     #[test]
