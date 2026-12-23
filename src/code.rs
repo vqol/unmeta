@@ -87,6 +87,56 @@ impl Folder {
         Ok(free)
     }
 
+    /// every .dex in there becomes a folder of smali. one that can't be written down exactly stays a .dex
+    fn smali(&mut self) -> Result<(), String> {
+        let (mut dexes, mut dirs, mut classes) = (vec![], vec![String::new()], 0);
+        while let Some(d) = dirs.pop() {
+            for e in fs::read_dir(self.part.join(&d)).map_err(|e| format!("{d}: {e}"))? {
+                let e = e.map_err(|e| e.to_string())?;
+                let n = d.clone() + &e.file_name().to_string_lossy();
+                if e.path().is_dir() {
+                    dirs.push(n + "/");
+                } else if ext(&n) == "dex" {
+                    dexes.push(n);
+                }
+            }
+        }
+        dexes.sort();
+        for n in &dexes {
+            crate::also(format_args!("writing the smali of {n}"));
+            let from = self.part.join(n);
+            let b = fs::read(&from).map_err(|e| format!("{n}: {e}"))?;
+            let dir = smali_dir(n);
+            let all = match crate::smali::write(&b) {
+                Ok(all) if !self.part.join(&dir).exists() => all,
+                Ok(_) => {
+                    println!("--smali: {n} stays a .dex, there's already something called {dir}");
+                    continue;
+                }
+                Err(e) => {
+                    println!("--smali: {n} stays a .dex, {e}");
+                    continue;
+                }
+            };
+            // the listing is made from the .dex files at the end, and this one won't be there anymore
+            if crate::READABLE.load(std::sync::atomic::Ordering::Relaxed) {
+                let text = crate::dex::Dex::read(&b).map(|d| d.listing()).unwrap_or_default();
+                self.add(&format!("{n}.txt"), text.as_bytes()).map_err(|e| format!("{n}.txt: {e}"))?;
+            }
+            for (class, text) in &all {
+                // a.smali and A.smali are the same file on some disks. what it's called doesn't matter, the class is in there too
+                let name = (1..).map(|k| safe_name(&if k == 1 { format!("{dir}/{class}.smali") } else { format!("{dir}/{class}.{k}.smali") })).find(|n| !self.names.contains(&n.to_lowercase())).unwrap();
+                self.add(&name, text.as_bytes()).map_err(|e| format!("{name}: {e}"))?;
+            }
+            fs::remove_file(&from).map_err(|e| format!("{n}: {e}"))?;
+            self.names.remove(&n.to_lowercase());
+            self.files -= 1;
+            classes += all.len();
+        }
+        println!("--smali: {classes} classes out of {} .dex file{}", dexes.len(), if dexes.len() == 1 { "" } else { "s" });
+        Ok(())
+    }
+
     pub fn finish(self) -> Result<(), String> {
         // an empty one can be there already, windows won't rename over that
         let _ = fs::remove_dir(&self.to);
@@ -154,7 +204,18 @@ pub fn copy(apks: &[impl Deref<Target = [u8]>], to: &mut Folder, step: usize) ->
             }
         }
     }
+    if crate::SMALI.load(std::sync::atomic::Ordering::Relaxed) {
+        to.smali()?;
+    }
     Ok(())
+}
+
+/// where the smali of a .dex goes: smali, smali_classes2, smali_assets_extra
+pub fn smali_dir(dex: &str) -> String {
+    match dex.strip_suffix(".dex").unwrap_or(dex) {
+        "classes" => "smali".into(),
+        n => format!("smali_{}", n.replace('/', "_")),
+    }
 }
 
 /// the manifest, layouts, texts and so on, as normal xml

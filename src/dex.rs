@@ -9,16 +9,16 @@ fn u16at(b: &[u8], o: usize) -> usize {
 
 /// reads a .dex once, then hands back a string per class
 pub struct Dex<'a> {
-    b: &'a [u8],
-    strings: Vec<&'a [u8]>,
+    pub b: &'a [u8],
+    pub strings: Vec<&'a [u8]>,
     /// descriptor per type id
-    types: Vec<usize>,
+    pub types: Vec<usize>,
     /// (shorty, return type, params offset) per proto
-    protos: Vec<(usize, usize, usize)>,
+    pub protos: Vec<(usize, usize, usize)>,
     /// (class type, type, name) per field
-    fields: Vec<(usize, usize, usize)>,
+    pub fields: Vec<(usize, usize, usize)>,
     /// (class type, proto, name) per method
-    methods: Vec<(usize, usize, usize)>,
+    pub methods: Vec<(usize, usize, usize)>,
 }
 
 /// uleb128, moves the cursor
@@ -111,7 +111,7 @@ impl<'a> Dex<'a> {
         out
     }
 
-    fn class_defs(&self) -> Vec<usize> {
+    pub fn class_defs(&self) -> Vec<usize> {
         let (count, off) = (u32at(self.b, 0x60) as usize, u32at(self.b, 0x64) as usize);
         (0..count.min(self.b.len() / 32)).map(|i| off + i * 32).filter(|o| o + 32 <= self.b.len()).collect()
     }
@@ -362,7 +362,7 @@ impl<'a> Dex<'a> {
 
 /// which pool a c-format instruction points into
 #[derive(Clone, Copy)]
-enum Ref {
+pub enum Ref {
     Str,
     Type,
     Field,
@@ -372,7 +372,7 @@ enum Ref {
 
 /// dalvik instruction formats, enough of them for every real opcode
 #[derive(Clone, Copy)]
-enum F {
+pub enum F {
     F10x,
     F12x,
     F11n,
@@ -425,7 +425,7 @@ use Ref::{Field as RF, Method as RM, Str as RS, Type as RT};
 
 /// op -> (mnemonic, format). every real opcode; the gaps are "unknown". the big const payloads (switch, array data)
 /// are left as a branch target, enough to read the flow without reprinting the table
-const OPS: [(&str, F); 256] = {
+pub const OPS: [(&str, F); 256] = {
     let mut t = [("unknown", Unknown); 256];
     macro_rules! set {
         ($($op:literal $name:literal $fmt:expr,)*) => { $(t[$op] = ($name, $fmt);)* };

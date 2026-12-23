@@ -18,6 +18,7 @@ mod proof;
 mod res;
 mod schema;
 mod scouts;
+mod smali;
 mod source;
 mod threads;
 mod unlock;
@@ -32,6 +33,8 @@ static MAX_TIME: AtomicU64 = AtomicU64::new(180);
 static UI: AtomicBool = AtomicBool::new(false);
 /// --readable: also write a readable listing next to every .dex
 static READABLE: AtomicBool = AtomicBool::new(false);
+/// --smali: every .dex as text that can be changed and packed again
+static SMALI: AtomicBool = AtomicBool::new(false);
 /// --assets: pictures, models and sounds too
 static ASSETS: AtomicBool = AtomicBool::new(false);
 /// --source: real code, with jadx's help
@@ -326,11 +329,12 @@ pub fn run(mut args: Vec<String>) {
     }
     UI.store(args.iter().any(|a| a == "--ui"), Relaxed);
     READABLE.store(args.iter().any(|a| a == "--readable"), Relaxed);
+    SMALI.store(args.iter().any(|a| a == "--smali"), Relaxed);
     ASSETS.store(args.iter().any(|a| a == "--assets"), Relaxed);
     SOURCE.store(args.iter().any(|a| a == "--source"), Relaxed);
-    let a: Vec<&String> = args.iter().filter(|a| !matches!(a.as_str(), "-v" | "--ui" | "--look" | "--skip-locked" | "--readable" | "--assets" | "--source")).collect();
+    let a: Vec<&String> = args.iter().filter(|a| !matches!(a.as_str(), "-v" | "--ui" | "--look" | "--skip-locked" | "--readable" | "--smali" | "--assets" | "--source")).collect();
     if a.is_empty() {
-        eprintln!("usage: unmeta <any.apk>    (just says what's in there. several split ones: add --look)\n       unmeta <any.apk>... <folder> [-v] [-t minutes] [-m version] [--skip-locked]    (everything it runs, unlocked)\n           that folder can have more in it: --readable (listings), --source (.java and .cs, needs jadx and ghidra), --assets (pictures, models, sounds)\n       unmeta <unity game.apk>... <out.dat> [-v] [-t minutes] [-m version]\n       unmeta <any other app.apk>... <out.zip> [-v] [-t minutes]\n       unmeta <libil2cpp.so> <global-metadata.dat> <out.dat> [-v] [-m version]\n       unmeta adb    (straight from a phone)\n       unmeta --update    (is there a newer one?)");
+        eprintln!("usage: unmeta <any.apk>    (just says what's in there. several split ones: add --look)\n       unmeta <any.apk>... <folder> [-v] [-t minutes] [-m version] [--skip-locked]    (everything it runs, unlocked)\n           that folder can have more in it: --readable (listings), --smali (java code you can change), --source (.java and .cs, needs jadx and ghidra), --assets (pictures, models, sounds)\n       unmeta <unity game.apk>... <out.dat> [-v] [-t minutes] [-m version]\n       unmeta <any other app.apk>... <out.zip> [-v] [-t minutes]\n       unmeta <libil2cpp.so> <global-metadata.dat> <out.dat> [-v] [-m version]\n       unmeta adb    (straight from a phone)\n       unmeta --update    (is there a newer one?)");
         exit(2)
     }
     let read = |p: &str| fs::read(p).unwrap_or_else(|e| die(format!("{p}: {e}")));
@@ -353,6 +357,9 @@ pub fn run(mut args: Vec<String>) {
     let folder = code::is_folder(path);
     if READABLE.load(Relaxed) && !folder {
         die("--readable writes listings into a folder, so the output name can't end in .dat or .zip");
+    }
+    if SMALI.load(Relaxed) && !folder {
+        die("--smali needs a folder to put the code in, so the output name can't end in .dat or .zip");
     }
     if ASSETS.load(Relaxed) && !folder {
         die("--assets needs a folder to put them in, so the output name can't end in .dat or .zip");
