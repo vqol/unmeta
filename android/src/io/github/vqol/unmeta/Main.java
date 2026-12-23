@@ -355,6 +355,8 @@ public class Main extends Look {
             choice(new String[]{"3 min", "10 min", "30 min"}, limit == 3 ? 0 : limit == 10 ? 1 : 2, k -> set("minutes", minutes[k])), gap);
         add(cardIn(v, "Readable code", "Also saves the code as text: java listings, and for unity games every class with where its code is. Takes longer and more space."),
             choice(new String[]{"Off", "On"}, prefs().getInt("readable", 0), k -> set("readable", k)), gap);
+        add(cardIn(v, "Pictures, models and sounds", "What the app shows and plays. Unity games have theirs packed, those come out as png and obj. Takes longer and a lot more space."),
+            choice(new String[]{"Off", "On"}, prefs().getInt("assets", 0), k -> set("assets", k)), gap);
         add(cardIn(v, "Updates", "Asks GitHub for the newest version when it opens. That's the only time it goes online."),
             choice(new String[]{"Off", "On"}, prefs().getInt("updates", 1), k -> { prefs().edit().putInt("updates", k).apply(); checkUpdate(); again(); }), gap);
         LinearLayout about = cardIn(v, "unmeta " + version(), updates + "Only use it on apps you're allowed to look inside. Your files stay on this phone.");
@@ -487,6 +489,7 @@ public class Main extends Look {
         List<String> args = new ArrayList<>(app.apks);
         args.addAll(List.of(out().getPath(), "-v", "-t", minutes()));
         if (prefs().getInt("readable", 0) == 1) args.add("--readable");
+        if (prefs().getInt("assets", 0) == 1) args.add("--assets");
         args.addAll(List.of(more));
         run(args, true);
     }

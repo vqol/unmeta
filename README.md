@@ -67,7 +67,7 @@ is missing, nothing else needs that. run the same line again to update, the app 
 there's a **phone app** too. `android/build.sh` makes an app that lists what you've got installed. tap one, it unlocks it right there and you can look through the files. no root. tried on a virtual phone with fake apps so far.
 
 > [!NOTE]
-> **the phone app is limited.** it unlocks and shows files, but phones are slower, so stubborn apps can run out of time there. real source code (`--source`) and pictures, models and sounds (`--assets`) are only in the desktop one. big or tricky app? use the desktop one.
+> **the phone app is limited.** it unlocks and shows files, but phones are slower, so stubborn apps can run out of time there. real source code (`--source`) is only in the desktop one. pictures, models and sounds are off til you turn them on in settings. big or tricky app? use the desktop one.
 
 ## one promise
 
