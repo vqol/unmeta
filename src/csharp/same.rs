@@ -349,7 +349,9 @@ impl Run<'_> {
     }
     fn one(&mut self, s: &S) -> Result<Go, No> {
         match s {
-            S::Do(x) => drop(self.x(x)?),
+            S::Do(x) => {
+                self.x(x)?;
+            }
             S::If(c, a, b) => return if self.yes(c)? { self.body(a) } else { self.body(b) },
             S::While(c, b) => while self.yes(c)? {
                 match self.body(b)? {
