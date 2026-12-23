@@ -56,6 +56,7 @@ pub mod icon {
     pub const ANDROID: char = '\u{e008}';
     pub const RIGHT: char = '\u{e13a}';
     pub const DOWN: char = '\u{e136}';
+    pub const WARN: char = '\u{e4e2}';
     pub const UP: char = '\u{e13c}';
     pub const NEWER: char = '\u{e4c0}';
     pub const GONE: char = '\u{e704}';
@@ -231,6 +232,12 @@ impl Look {
         resp.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
+    /// the color of one of `inside::KINDS`, in the order they are there. from the logo, so not from the accent
+    pub fn part(&self, k: usize) -> Color32 {
+        let [r, g, b] = [[0x36, 0x8c, 0xff], [0x7a, 0x6c, 0xf5], [0x2f, 0xc4, 0xdb], [0xe0, 0x7f, 0xb8], [0xe3, 0xa4, 0x4f], [0x4f, 0xb9, 0x84], [0x86, 0x90, 0xa3]][k % 7];
+        Color32::from_rgb(r, g, b)
+    }
+
     /// one place to go in the strip on the left
     pub fn place(&self, ui: &mut Ui, i: char, s: &str, on: bool) -> Response {
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
@@ -289,6 +296,47 @@ impl Look {
                 *now = i;
             }
         }
+    }
+
+    /// on or off
+    pub fn switch(&self, ui: &mut Ui, name: &str, now: &mut usize) {
+        let (r, mut resp) = ui.allocate_exact_size(vec2(40.0, 24.0), Sense::click());
+        if resp.clicked() {
+            *now = 1 - (*now).min(1);
+            resp.mark_changed();
+        }
+        let t = ui.ctx().animate_bool(resp.id.with("on"), *now == 1);
+        ui.painter().rect_filled(r, self.round(12), self.press(ui, &resp, mix(mix(self.high, self.ink, 0.14), self.accent, t)));
+        ui.painter().circle_filled(pos2(egui::lerp(r.left() + 12.0..=r.right() - 12.0, t), r.center().y), 8.0, Color32::WHITE);
+        self.ring(ui, r, &resp, self.round(12));
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *now == 1, name));
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+
+    /// what it is on the left, what to press on the right
+    pub fn option(&self, ui: &mut Ui, title: &str, about: &str, wide: f32, body: impl FnOnce(&mut Ui)) {
+        ui.horizontal_top(|ui| {
+            let w = (ui.available_width() - wide - 20.0).max(80.0);
+            ui.vertical(|ui| {
+                ui.set_width(w);
+                if about.is_empty() && wide > 60.0 {
+                    ui.add_space(8.0); // in the middle of something taller than the words
+                }
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(self.bold(title, 14.0));
+                if !about.is_empty() {
+                    ui.add(egui::Label::new(self.text(about, 13.0).color(self.dim)).wrap());
+                }
+            });
+            ui.add_space((ui.available_width() - wide).max(0.0));
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Min), body);
+        });
+    }
+
+    /// a thin line between two of those
+    pub fn between(&self, ui: &mut Ui) {
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 21.0), Sense::hover());
+        ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0_f32, self.line));
     }
 
     pub fn accents(&self, ui: &mut Ui, now: &mut usize) {

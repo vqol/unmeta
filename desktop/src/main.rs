@@ -4,6 +4,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod engine;
+mod inside;
 mod look;
 mod model;
 mod phone;
@@ -11,6 +12,7 @@ mod viewer;
 
 use eframe::egui::{self, pos2, vec2, Align, Color32, Layout, Rect, RichText, Sense, Ui};
 use engine::Engine;
+use inside::Inside;
 use look::{icon, Look, ACCENTS};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -153,9 +155,12 @@ struct App {
     any_locked: bool,
     /// what github said about a newer version. None = didn't ask, or no answer yet
     newest: Newest,
+    /// what the app that's open is made of, and how big its files are. gets looked up on a thread, a disk can be slow
+    parts: Parts,
     phone: phone::Page,
 }
 
+type Parts = Arc<Mutex<Option<(u64, Option<Inside>)>>>;
 type Newest = Arc<Mutex<Option<Result<Option<String>, String>>>>;
 
 impl App {
@@ -180,6 +185,7 @@ impl App {
             viewer: None,
             any_locked: true,
             newest: Newest::default(),
+            parts: Arc::default(),
             phone: phone::Page::default(),
         };
         if a.set.updates == 1 {
@@ -212,6 +218,14 @@ impl App {
         }
         self.files = files;
         self.page = Page::App;
+        self.parts = Arc::default(); // an older one that's still reading goes nowhere
+        let (to, files, repaint) = (self.parts.clone(), self.files.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let size = files.iter().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum();
+            let said = (size, inside::read(&files));
+            *to.lock().unwrap() = Some(said);
+            repaint.request_repaint();
+        });
         self.look_inside(ctx);
     }
 
@@ -490,22 +504,40 @@ impl App {
         let l = self.look;
         let Some(run) = self.engine.as_ref().map(|e| e.now()) else { return };
         let ctx = ui.ctx().clone();
-        ui.add_space(4.0);
+        let parts = self.parts.lock().unwrap().clone();
         ui.label(l.bold(&self.name(), 22.0));
         let more = if self.files.len() > 1 { format!("{} files", self.files.len()) } else { String::new() };
-        ui.label(l.text(&[run.made(), more].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(", "), 14.0).color(l.dim));
-        ui.add_space(16.0);
+        let big = parts.as_ref().filter(|p| p.0 > 0).map_or(String::new(), |p| engine::size(p.0));
+        // a copy from a phone sits in a folder nobody needs to know about
+        let folder = self.files.first().filter(|f| !phone::is_ours(f)).and_then(|f| f.parent()).map_or(String::new(), short);
+        ui.label(l.text(&[run.made(), more, big, folder].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join("  ·  "), 14.0).color(l.dim));
+        ui.add_space(12.0);
 
         let state = run.state(self.unlocking);
         if state == engine::State::Looked {
             self.any_locked = !run.locked.is_empty();
         }
         self.remember(&run, state);
-        let (head, sub) = run.words(state, self.any_locked, self.inside.iter().map(|x| x.1).sum());
+        let (head, mut sub) = run.words(state, self.any_locked, self.inside.iter().map(|x| x.1).sum());
+        // the whole path is right above, the name says enough
+        for f in &self.files {
+            sub = sub.replace(&f.display().to_string(), &f.file_name().map_or("it".into(), |n| n.to_string_lossy()));
+        }
         l.card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(l.bold(&head, 20.0));
-            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let (i, c) = match state {
+                    engine::State::Broken | engine::State::Failed => (icon::WARN, l.bad),
+                    engine::State::Looked if self.any_locked => (icon::LOCKED, l.accent_text()),
+                    engine::State::Looked | engine::State::Done => (icon::CHECK, l.good),
+                    engine::State::Which => (icon::UNLOCKED, l.accent_text()),
+                    _ => (icon::FIND, l.accent_text()),
+                };
+                let (r, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+                l.icon(ui, r.center(), i, 24.0, c);
+                ui.label(l.bold(&head, 20.0));
+            });
+            ui.add_space(2.0);
             ui.label(l.text(&sub, 14.0).color(l.dim));
             // only looking has no steps, and one that broke shows the furthest it got
             if self.unlocking && !run.steps.is_empty() && !run.plain {
@@ -514,50 +546,93 @@ impl App {
                     engine::State::Failed => run.furthest,
                     _ => run.step,
                 };
-                ui.add_space(20.0);
+                ui.add_space(16.0);
                 self.steps.show(ui, l, &run.steps, step, state == engine::State::Working, state == engine::State::Failed);
             }
-        });
-        ui.add_space(14.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            let b = |ui: &mut Ui, s: &str, main: bool| l.button(ui, s, main, 0.0).clicked();
-            match state {
-                engine::State::Looked => {
-                    if b(ui, if self.any_locked { "Unlock" } else { "Get the code" }, true) {
-                        self.unlock(&[], &ctx);
-                    }
-                }
-                engine::State::Working => {
-                    if b(ui, "Stop", false) {
-                        if self.loose() { self.page = Page::Home; self.engine = None; } else { self.look_inside(&ctx); }
-                    }
-                }
-                engine::State::Which => {
-                    for v in &run.which {
-                        if b(ui, &format!("v{v}"), false) {
-                            self.unlock(&["-m", v], &ctx);
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let b = |ui: &mut Ui, s: &str, main: bool| l.button(ui, s, main, 0.0).clicked();
+                match state {
+                    engine::State::Looked => {
+                        if b(ui, if self.any_locked { "Unlock" } else { "Get the code" }, true) {
+                            self.unlock(&[], &ctx);
                         }
                     }
+                    engine::State::Working => {
+                        if b(ui, "Stop", false) {
+                            if self.loose() { self.page = Page::Home; self.engine = None; } else { self.look_inside(&ctx); }
+                        }
+                    }
+                    engine::State::Which => {
+                        for v in &run.which {
+                            if b(ui, &format!("v{v}"), false) {
+                                self.unlock(&["-m", v], &ctx);
+                            }
+                        }
+                    }
+                    engine::State::Failed => {
+                        if !self.loose() && b(ui, "Get the rest of its code", true) {
+                            self.unlock(&["--skip-locked"], &ctx);
+                        }
+                        if b(ui, "Try again", false) {
+                            self.unlock(&[], &ctx);
+                        }
+                        if b(ui, "Copy log", false) {
+                            ctx.copy_text(format!("unmeta log for {}\n{}", self.name(), run.log));
+                            self.note = "Copied".into();
+                        }
+                    }
+                    engine::State::Broken => {
+                        if b(ui, "Choose another file", true) {
+                            self.pick(&ctx);
+                        }
+                    }
+                    _ => {}
                 }
-                engine::State::Failed => {
-                    if b(ui, "Copy log", true) {
-                        ctx.copy_text(format!("unmeta log for {}\n{}", self.name(), run.log));
-                        self.note = "Copied".into();
-                    }
-                    if b(ui, "Get the rest of its code", false) {
-                        self.unlock(&["--skip-locked"], &ctx);
-                    }
-                    if b(ui, "Try again", false) {
-                        self.unlock(&[], &ctx);
-                    }
+                if !self.note.is_empty() {
+                    ui.label(l.text(&self.note, 14.0).color(l.accent_text()));
                 }
-                _ => {}
-            }
+            });
         });
-        if !self.note.is_empty() {
-            ui.add_space(6.0);
-            ui.label(l.text(&self.note, 15.0).color(l.accent_text()));
+        ui.add_space(12.0);
+        let parts = parts.and_then(|p| p.1);
+        // with these it can come out different next time, so only while nothing's running
+        let ask = matches!(state, engine::State::Looked | engine::State::Failed) && !self.loose();
+        let what = |ui: &mut Ui, p: &Inside| l.card().show(ui, |ui| made_of(ui, l, p));
+        let get = |ui: &mut Ui, set: &mut Settings| l.card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(l.bold("What you want from it", 14.0));
+            ui.add_space(10.0);
+            for (i, (title, about, now)) in [("Readable code", "A listing of the code as text", &mut set.readable), ("Source code", "Java and C#, takes longer", &mut set.source), ("Pictures, models and sounds", "Needs a lot more space", &mut set.assets)].into_iter().enumerate() {
+                if i > 0 {
+                    l.between(ui);
+                }
+                l.option(ui, title, about, 40.0, |ui| l.switch(ui, title, now));
+            }
+            l.between(ui);
+            l.option(ui, "Give up after", "", 186.0, |ui| {
+                ui.set_max_width(186.0);
+                l.choice(ui, &["3 min", "10 min", "30 min"], &mut set.limit);
+            });
+        });
+        match (&parts, ask) {
+            (Some(p), true) if ui.available_width() > 640.0 => {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.columns(2, |ui| {
+                    what(&mut ui[0], p);
+                    get(&mut ui[1], &mut self.set);
+                });
+            }
+            (p, ask) => {
+                if ask {
+                    get(ui, &mut self.set);
+                    ui.add_space(12.0);
+                }
+                if let Some(p) = p {
+                    what(ui, p);
+                }
+            }
         }
         ui.add_space(12.0);
         if l.quiet(ui, if self.log { "Hide log" } else { "Show log" }).clicked() {
@@ -608,6 +683,43 @@ impl App {
             None => String::new(),
         };
         card(ui, concat!("unmeta ", env!("CARGO_PKG_VERSION")), &(about + "Only use it on apps you're allowed to look inside. Your files stay on this computer. unmeta is MIT, the emulator inside it (unicorn) is GPL 2, the fonts are Google Sans Flex and Code (OFL) and Hack (MIT), the icons are Phosphor (MIT)."), &mut |_| {});
+    }
+}
+
+/// one bar for the whole app, and what every color in it is
+fn made_of(ui: &mut Ui, l: Look, p: &Inside) {
+    ui.set_width(ui.available_width());
+    ui.label(l.bold("What's in it", 14.0));
+    ui.add_space(10.0);
+    let all = p.kinds.iter().map(|k| k.1).sum::<u64>().max(1);
+    let mut kinds: Vec<(usize, (usize, u64))> = p.kinds.iter().copied().enumerate().filter(|k| k.1.0 > 0).collect();
+    kinds.sort_by_key(|k| std::cmp::Reverse(k.1.1));
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 10.0), Sense::hover());
+    let room = r.width() - 2.0 * (kinds.len() - 1) as f32;
+    let mut x = r.left();
+    for (k, (_, n)) in &kinds {
+        // even a tiny one can be seen
+        let w = (room * *n as f32 / all as f32).max(3.0).min(r.right() - x);
+        if w > 0.0 {
+            ui.painter().rect_filled(Rect::from_min_size(pos2(x, r.top()), vec2(w, 10.0)), 3.0, l.part(*k));
+        }
+        x += w + 2.0;
+    }
+    ui.add_space(8.0);
+    ui.spacing_mut().item_spacing.y = 0.0;
+    for (k, (n, bytes)) in &kinds {
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+        let y = r.center().y;
+        ui.painter().rect_filled(Rect::from_center_size(pos2(r.left() + 5.0, y), vec2(10.0, 10.0)), 3.0, l.part(*k));
+        ui.painter().text(pos2(r.left() + 20.0, y), egui::Align2::LEFT_CENTER, inside::KINDS[*k], l.font(13.5), l.ink);
+        let size = ui.painter().text(pos2(r.right(), y), egui::Align2::RIGHT_CENTER, engine::size(*bytes), l.font(13.0), l.ink);
+        let count = format!("{n} file{}", if *n == 1 { "" } else { "s" });
+        ui.painter().text(pos2(size.left().min(r.right() - 64.0) - 8.0, y), egui::Align2::RIGHT_CENTER, &count, l.font(13.0), l.dim);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{}, {count}, {}", inside::KINDS[*k], engine::size(*bytes))));
+    }
+    if !p.chips.is_empty() {
+        ui.add_space(8.0);
+        ui.add(egui::Label::new(l.text(&format!("Libraries for {}", p.chips.join(", ")), 13.0).color(l.dim)).wrap());
     }
 }
 
