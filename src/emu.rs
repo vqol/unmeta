@@ -3,7 +3,7 @@
 //! the only file that exists in here is the metadata
 use crate::{elf::{Elf, IMPORT_BASE, LOAD_BASE}, threads};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{atomic::{AtomicUsize, Ordering::Relaxed}, Arc, Mutex};
 use std::time::Instant;
 use miniz_oxide::inflate::stream::{inflate, InflateState};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
@@ -945,16 +945,30 @@ impl<'a> Emu<'a> {
     /// runs every func for a moment and notes the strings they pass on. keys often only exist in code, never as a
     /// string in the file
     pub fn strings(&mut self, stop: Instant) -> Result<HashSet<Vec<u8>>, String> {
-        self.scout.get_data_mut().passed = Some(HashSet::new());
-        for (i, &(f, _)) in self.start.e.funcs.iter().enumerate() {
-            if Instant::now() > stop {
-                break;
+        let (start, next, out) = (self.start(), AtomicUsize::new(0), Mutex::new(HashSet::new()));
+        let funcs = &start.e.funcs;
+        let work = |m: &mut Emu| -> Result<(), String> {
+            m.scout.get_data_mut().passed = Some(HashSet::new());
+            while let Some((i, &(f, _))) = Some(next.fetch_add(1, Relaxed)).and_then(|i| Some((i, funcs.get(i)?))).filter(|_| Instant::now() <= stop) {
+                crate::also(format_args!("looking for strings in function {} of {}", i + 1, funcs.len()));
+                m.rewind()?;
+                let _ = m.scout.emu_start(LOAD_BASE + f, DONE, 200_000, 0);
             }
-            crate::also(format_args!("looking for strings in function {} of {}", i + 1, self.start.e.funcs.len()));
-            self.rewind()?;
-            let _ = self.scout.emu_start(LOAD_BASE + f, DONE, 200_000, 0);
-        }
-        Ok(self.scout.get_data_mut().passed.take().unwrap_or_default())
+            out.lock().unwrap().extend(m.scout.get_data_mut().passed.take().unwrap_or_default());
+            Ok(())
+        };
+        // small ones are done before another emulator is even ready
+        let more = (threads::workers() - 1).min(start.fitting() - 1).min(funcs.len() / 500);
+        std::thread::scope(|s| {
+            let others: Vec<_> = (0..more).map(|_| s.spawn(|| match Emu::again(start.clone()) {
+                Ok(mut m) => work(&mut m),
+                // no memory for another one = the rest can do it
+                Err(_) => Ok(()),
+            })).collect();
+            work(self)?;
+            others.into_iter().try_for_each(|t| t.join().unwrap())
+        })?;
+        Ok(out.into_inner().unwrap())
     }
 
     /// runs the loader and stays there, so its getters can be called. gives back what it already opened, as (where in the file, bytes)
