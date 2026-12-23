@@ -14,3 +14,7 @@ eframe = { version = "0.32", default-features = false, features = ["default_font
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "tga", "webp"] }
 rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "wav", "mp3", "flac", "mp4"] }
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+
+# the one eframe brings along, only to turn its mac menu off
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = { version = "0.30", default-features = false }

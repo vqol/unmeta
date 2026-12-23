@@ -74,7 +74,7 @@ pub struct Run {
     ok: Option<bool>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum State {
     Looking,
     Broken,
@@ -295,6 +295,10 @@ impl Engine {
             }
         };
         Engine { run, child }
+    }
+
+    pub fn state(&self, unlocking: bool) -> State {
+        self.run.lock().unwrap().state(unlocking)
     }
 
     pub fn now(&self) -> Run {

@@ -32,7 +32,16 @@ fn main() -> eframe::Result {
     }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../android/res/drawable-nodpi/mark.png")).unwrap_or_default();
     let view = egui::ViewportBuilder::default().with_title("unmeta").with_app_id("unmeta").with_inner_size([1120.0, 740.0]).with_min_inner_size([620.0, 480.0]).with_drag_and_drop(true).with_icon(icon);
-    eframe::run_native("unmeta", eframe::NativeOptions { viewport: view, ..Default::default() }, Box::new(|cc| Ok(Box::new(App::new(cc, args.iter().map(PathBuf::from).collect())))))
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions { viewport: view, ..Default::default() };
+    // quit in the menu macs get from winit ends the program without asking anybody. without that menu cmd + q comes to us
+    #[cfg(target_os = "macos")]
+    {
+        options.event_loop_builder = Some(Box::new(|b| {
+            winit::platform::macos::EventLoopBuilderExtMacOS::with_default_menu(b, false);
+        }));
+    }
+    eframe::run_native("unmeta", options, Box::new(|cc| Ok(Box::new(App::new(cc, args.iter().map(PathBuf::from).collect())))))
 }
 
 /// what's remembered for next time
@@ -149,6 +158,12 @@ struct App {
     /// where it got saved
     saved: Option<PathBuf>,
     saving: Option<save::Saving>,
+    /// waiting for an answer: save it first or throw it away?
+    asking: Option<Then>,
+    /// comes right after the saving. true = also when nothing got saved
+    after: Option<(Then, bool)>,
+    /// said yes to closing
+    sure: bool,
     log: bool,
     steps: look::Steps,
     mark: egui::TextureHandle,
@@ -163,6 +178,31 @@ struct App {
     /// what the app that's open is made of, and how big its files are. gets looked up on a thread, a disk can be slow
     parts: Parts,
     phone: phone::Page,
+}
+
+/// what somebody wants to do that ends what's open
+#[derive(Clone)]
+enum Then {
+    Close,
+    Open(Vec<PathBuf>),
+}
+
+/// what'd be gone after that
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Lose {
+    Run,
+    Saving,
+    Results,
+}
+
+/// state = of the run that's open
+fn loses(state: Option<engine::State>, saving: bool, saved: bool) -> Option<Lose> {
+    match state? {
+        _ if saving => Some(Lose::Saving),
+        engine::State::Working => Some(Lose::Run),
+        engine::State::Done if !saved => Some(Lose::Results),
+        _ => None, // looking takes a second, and the rest has nothing to save
+    }
 }
 
 type Parts = Arc<Mutex<Option<(u64, Option<Inside>)>>>;
@@ -184,6 +224,9 @@ impl App {
             note: String::new(),
             saved: None,
             saving: None,
+            asking: None,
+            after: None,
+            sure: false,
             log: false,
             steps: look::Steps::default(),
             mark: cc.egui_ctx.load_texture("mark", pixels, egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear))),
@@ -288,12 +331,13 @@ impl App {
 
     fn pick(&mut self, ctx: &egui::Context) {
         if let Some(f) = rfd::FileDialog::new().add_filter("Apps", &["apk", "xapk", "apks", "apkm", "pck", "obb", "so", "dat"]).add_filter("Everything", &["*"]).pick_files() {
-            self.open(f, ctx);
+            self.leave(Then::Open(f), ctx);
         }
     }
 
     fn save(&mut self, ctx: &egui::Context) {
         let base = Path::new(&self.name()).file_stem().map_or("app".into(), |n| n.to_string_lossy().into_owned());
+        self.note.clear();
         let mut d = rfd::FileDialog::new().set_title("Where should the folder go?");
         if let Some(p) = self.files.first().filter(|f| !phone::is_ours(f)).and_then(|f| f.parent()) {
             d = d.set_directory(p);
@@ -304,13 +348,121 @@ impl App {
             self.note = "Not in there, that folder gets deleted when this closes".into();
             return;
         }
-        self.note.clear();
         self.saved = None;
         self.saving = Some(save::Saving::start(self.out.clone(), at, format!("{base} code"), ctx.clone()));
     }
 
+    fn lose(&self) -> Option<Lose> {
+        loses(self.engine.as_ref().map(|e| e.state(self.unlocking)), self.saving.is_some(), self.saved.is_some())
+    }
+
+    /// does it, or asks first when something would be gone
+    fn leave(&mut self, then: Then, ctx: &egui::Context) {
+        if self.after.is_some() {
+            return; // it's already going to do something, and says so
+        }
+        if self.lose().is_some() {
+            self.asking = Some(then);
+        } else {
+            self.go(then, ctx);
+        }
+    }
+
+    fn go(&mut self, then: Then, ctx: &egui::Context) {
+        (self.asking, self.after) = (None, None);
+        match then {
+            Then::Close => {
+                self.sure = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Then::Open(files) => {
+                self.clean(); // a copy from a phone can still be in use
+                let copy = files.iter().any(|f| phone::is_ours(f));
+                self.open(files, ctx);
+                if copy {
+                    self.phone.clean(false);
+                }
+            }
+        }
+    }
+
+    /// the question, over everything else
+    fn ask(&mut self, ctx: &egui::Context) {
+        let Some(then) = self.asking.clone().or(self.after.as_ref().map(|a| a.0.clone())) else { return };
+        let (l, name, lose) = (self.look, self.name(), self.lose());
+        if self.after.is_none() && lose.is_none() {
+            return self.go(then, ctx); // it stopped on its own while we asked
+        }
+        let next = if matches!(then, Then::Close) { "close" } else { "open the other one" };
+        let now = self.saving.as_ref().map(|s| s.now());
+        let far = |ui: &mut Ui| if let Some(n) = &now {
+            ui.add_space(10.0);
+            l.bar(ui, n.done as f32 / n.all.max(1) as f32, ui.available_width());
+            ui.add_space(4.0);
+            ui.label(l.text(&format!("{} of {}", engine::size(n.done), engine::size(n.all)), 13.0).color(l.dim));
+        };
+        let (mut main, mut away, mut no) = (false, false, false);
+        let asked = egui::Modal::new("leave".into()).backdrop_color(Color32::from_black_alpha(if l.dark { 140 } else { 90 })).frame(l.card()).show(ctx, |ui| {
+            ui.set_width(400.0f32.min(ctx.screen_rect().width() - 80.0));
+            let (head, say, yes, other) = match (&self.after, lose) {
+                (Some((_, true)), _) => ("Stopping", String::new(), "", ""),
+                (Some(_), _) => ("Saving", format!("It'll {next} when that's done."), "", "Stop saving"),
+                (_, Some(Lose::Run)) => ("It's still working", format!("{name} isn't done yet, and nothing from it is saved."), "Keep going", if next == "close" { "Stop and close" } else { "Stop and open the other one" }),
+                (_, Some(Lose::Saving)) => ("It's still saving", format!("Not all of {name} is there yet."), "Wait for it", "Throw it away"),
+                _ => ("Save it first?", format!("What came out of {name} isn't saved anywhere yet. After this it's gone."), "Save folder…", "Throw it away"),
+            };
+            ui.label(l.bold(head, 18.0));
+            if !say.is_empty() {
+                ui.add(egui::Label::new(l.text(&say, 14.0).color(l.dim)).wrap());
+            }
+            far(ui);
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if !yes.is_empty() {
+                    let b = l.button(ui, yes, true, 0.0);
+                    if ui.memory(|m| m.focused().is_none()) {
+                        b.request_focus(); // enter = nothing gets lost
+                    }
+                    main = b.clicked();
+                }
+                if !other.is_empty() {
+                    away = l.button(ui, other, false, 0.0).clicked();
+                }
+                if self.after.is_none() && lose != Some(Lose::Run) {
+                    no = l.quiet(ui, "Cancel").clicked();
+                }
+            });
+        });
+        no |= self.after.is_none() && asked.should_close();
+        match (self.after.is_some(), lose) {
+            (true, _) if away => {
+                self.after = None;
+                self.saving.iter().for_each(|s| s.stop());
+            }
+            (true, _) => {}
+            _ if no => self.asking = None,
+            (_, Some(Lose::Run)) if main => self.asking = None,
+            (_, Some(Lose::Results)) if main => {
+                self.save(ctx);
+                self.after = self.saving.is_some().then_some((then, false));
+                if self.after.is_some() || !self.note.is_empty() {
+                    self.asking = None;
+                }
+            }
+            (_, Some(Lose::Saving)) if main || away => {
+                if away {
+                    self.saving.iter().for_each(|s| s.stop());
+                }
+                (self.asking, self.after) = (None, Some((then, away)));
+            }
+            _ if away => self.go(then, ctx),
+            _ => {}
+        }
+    }
+
     /// is it there yet?
-    fn saved(&mut self) {
+    fn saved(&mut self, ctx: &egui::Context) {
         let Some(end) = self.saving.as_ref().and_then(|s| s.now().end) else { return };
         self.saving = None;
         self.note = match end {
@@ -322,6 +474,13 @@ impl App {
             Ok(None) => "Stopped, nothing got saved".into(),
             Err(e) => format!("Couldn't save it: {e}"),
         };
+        if let Some((then, anyway)) = self.after.take() {
+            if anyway || self.saved.is_some() {
+                self.go(then, ctx);
+            } else {
+                self.page = Page::App; // it says why there
+            }
+        }
     }
 
     // ---- pages
@@ -447,7 +606,7 @@ impl App {
         if let Some(i) = forget {
             self.set.recent.remove(i);
         } else if let Some(f) = open {
-            self.open(f, &ctx);
+            self.leave(Then::Open(f), &ctx);
         }
         ui.add_space(24.0);
     }
@@ -811,6 +970,16 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        // only when the system didn't let us ask. it's named .part, so it doesn't look done either way
+        if let Some(s) = &self.saving {
+            s.stop();
+            for _ in 0..40 {
+                if s.now().end.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
         self.clean();
         self.phone.clean(true);
         temp::done();
@@ -827,18 +996,28 @@ impl eframe::App for App {
         };
         self.look = Look::new(dark, self.set.accent);
         self.look.apply(ctx);
-        self.saved();
+        self.saved(ctx);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.sure && (self.after.is_some() || self.lose().is_some()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            // it can be closed from the taskbar too, nobody would see the question then
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.leave(Then::Close, ctx);
+        }
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if !dropped.is_empty() {
-            self.open(dropped, ctx);
+            self.leave(Then::Open(dropped), ctx);
         }
-        if let Some(files) = self.phone.got() {
-            self.clean(); // the old copy can still be in use
-            self.open(files, ctx);
-            self.phone.clean(false);
+        if self.after.is_none() {
+            if let Some(files) = self.phone.got() {
+                self.leave(Then::Open(files), ctx);
+            }
         }
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
+        if self.asking.is_none() && self.after.is_none() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
             self.pick(ctx);
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Q)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         let l = self.look;
         let fill = |x: i8, y: i8| egui::Frame::new().fill(l.bg).inner_margin(egui::Margin::symmetric(x, y));
@@ -866,6 +1045,27 @@ impl eframe::App for App {
                 });
             });
         });
+        self.ask(ctx);
         self.drop_here(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine::State::*;
+
+    #[test]
+    fn asks_only_when_something_would_be_gone() {
+        assert_eq!(loses(None, false, false), None);
+        for s in [Looking, Broken, Looked, Which, Failed] {
+            assert_eq!(loses(Some(s), false, false), None);
+        }
+        assert_eq!(loses(Some(Working), false, false), Some(Lose::Run));
+        assert_eq!(loses(Some(Done), false, false), Some(Lose::Results));
+        assert_eq!(loses(Some(Done), false, true), None);
+        // saving it a second time, somewhere else
+        assert_eq!(loses(Some(Done), true, false), Some(Lose::Saving));
+        assert_eq!(loses(Some(Done), true, true), Some(Lose::Saving));
     }
 }
