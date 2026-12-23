@@ -27,6 +27,7 @@ mod source;
 mod threads;
 mod unlock;
 pub mod update;
+mod xml;
 mod zip;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};

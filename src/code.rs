@@ -241,7 +241,7 @@ fn resources(apks: &[impl Deref<Target = [u8]>], to: &mut Folder) -> Result<(), 
     if !bad.is_empty() {
         println!("couldn't unpack {}{}", bad[..bad.len().min(3)].join(", "), if bad.len() > 3 { format!(" and {} more", bad.len() - 3) } else { String::new() });
     }
-    for (n, x) in done {
+    for (n, x, _) in done {
         to.add(&n, x.as_bytes()).map_err(|e| format!("{n:?}: {e}"))?;
     }
     Ok(())

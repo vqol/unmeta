@@ -1,6 +1,8 @@
 //! android packs the manifest, layouts, texts, colors and styles into its own binary formats. this turns them back into the
 //! xml people wrote. two formats: `resources.arsc` is one big table of names and values, and every .xml is packed by itself.
 //! input is hostile, so nothing in here trusts a size, a count or an offset
+pub mod pack;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
@@ -16,6 +18,7 @@ fn u32at(b: &[u8], at: usize) -> Option<u32> {
 }
 
 const NONE: u32 = u32::MAX;
+pub const TABLE: &str = "resources.arsc";
 
 /// both formats are boxes in boxes: what it is, how long its header is, how long all of it is
 #[derive(Clone, Copy)]
@@ -144,6 +147,9 @@ struct Attr {
     /// (name, number). flags get added up, enums don't
     names: Vec<(String, u32)>,
 }
+
+/// everything but names
+static ANY: Attr = Attr { formats: 0xffff, names: vec![] };
 
 const ENUM: u32 = 1 << 16;
 const FLAGS: u32 = 1 << 17;
@@ -370,16 +376,16 @@ impl<'a> Table<'a> {
         out
     }
 
-    /// a value the way it goes into res/values. None = its text isn't there
-    fn value(&self, v: Val, pool: usize, attr: Option<&Attr>) -> Option<String> {
+    /// a value the way it goes into res/values. can_be = what else it could be if it wasn't a text. None = its text isn't there
+    fn value(&self, v: Val, pool: usize, can_be: Option<&Attr>) -> Option<String> {
         if v.kind != TEXT {
-            return Some(self.text(v, attr));
+            return Some(self.text(v, can_be));
         }
         let p = &self.pools[pool];
         let s = p.get(v.data)?;
         let mut spans = p.spans(v.data);
         if spans.is_empty() {
-            return Some(quote(&s));
+            return Some(if like_a_number(&s, can_be) { hide_first(&s, false) } else { quote(&s) });
         }
         // the ones on the outside first
         spans.sort_by_key(|x| (x.1, std::cmp::Reverse(x.2)));
@@ -388,15 +394,24 @@ impl<'a> Table<'a> {
         let words = |out: &mut String, from: usize, to: usize| {
             let to = to.min(units.len());
             if from < to {
-                out.push_str(&plain(&String::from_utf16_lossy(&units[from..to]), false));
+                let mut t = String::new();
+                // spaces at the ends or two in a row would be gone. quotes can't go around a tag, so they're written as numbers
+                for (i, c) in units[from..to].split_inclusive(|u| *u == 32).scan(from, |at, c| { *at += c.len(); Some((*at - 1, c)) }) {
+                    let lost = units[i] == 32 && (i == 0 || i + 1 == units.len() || units[i - 1] == 32);
+                    t.push_str(&plain(&String::from_utf16_lossy(&c[..c.len() - lost as usize]), i == 0 || from == 0 && t.is_empty()));
+                    t.push_str(if lost { "\\u0020" } else { "" });
+                }
+                out.push_str(&t);
             }
             to.max(from)
         };
         for (tag, first, last) in spans {
             let tag = p.get(tag)?;
-            while open.last().is_some_and(|o| o.0 < first) {
+            // one with nothing in it ends before it starts
+            let end = last.wrapping_add(1).max(first);
+            while open.last().is_some_and(|o| o.0 <= first) {
                 let (end, tag) = open.pop().unwrap();
-                done = words(&mut out, done, end as usize + 1);
+                done = words(&mut out, done, end as usize);
                 let _ = write!(out, "</{tag}>");
             }
             done = words(&mut out, done, first as usize);
@@ -409,10 +424,10 @@ impl<'a> Table<'a> {
             }
             out.push('>');
             // one that ends after the one it's in would break the xml
-            open.push((open.last().map_or(last, |o| last.min(o.0)), name));
+            open.push((open.last().map_or(end, |o| end.min(o.0)), name));
         }
         while let Some((end, tag)) = open.pop() {
-            done = words(&mut out, done, end as usize + 1);
+            done = words(&mut out, done, end as usize);
             let _ = write!(out, "</{tag}>");
         }
         words(&mut out, done, units.len());
@@ -482,7 +497,7 @@ impl<'a> Table<'a> {
         let mut out = String::new();
         let (parent, items) = match &e.value {
             Value::One(v) => {
-                let v = self.value(*v, e.pool, None)?;
+                let v = self.value(*v, e.pool, if kind == "string" { None } else { Some(&ANY) })?;
                 let _ = match kind {
                     "id" => writeln!(out, "    <item type=\"id\" name=\"{name}\" />"),
                     "string" => {
@@ -537,7 +552,7 @@ impl<'a> Table<'a> {
                 out.push_str(">\n");
                 for (k, v) in items {
                     let n = self.name(*k).map_or_else(|| format!("0x{k:08x}"), |(theirs, n)| format!("{}{}", if theirs { "android:" } else { "" }, short(&n)));
-                    let _ = writeln!(out, "        <item name=\"{n}\">{}</item>", self.value(*v, e.pool, self.attr(*k))?);
+                    let _ = writeln!(out, "        <item name=\"{n}\">{}</item>", self.value(*v, e.pool, self.attr(*k).or(Some(&ANY)))?);
                 }
                 out.push_str("    </style>\n");
             }
@@ -547,7 +562,7 @@ impl<'a> Table<'a> {
                 let tag = if all(&[TEXT], "string") { "string-array" } else if all(&[0x10, 0x11], "integer") { "integer-array" } else { "array" };
                 let _ = writeln!(out, "    <{tag} name=\"{name}\">");
                 for (_, v) in items {
-                    let _ = writeln!(out, "        <item>{}</item>", self.value(*v, e.pool, None)?);
+                    let _ = writeln!(out, "        <item>{}</item>", self.value(*v, e.pool, if tag == "string-array" { None } else { Some(&ANY) })?);
                 }
                 let _ = writeln!(out, "    </{tag}>");
             }
@@ -642,7 +657,10 @@ impl<'a> Table<'a> {
                         let space = if theirs { short_for(ANDROID) } else { s(a.space).as_deref().and_then(short_for) };
                         let name = space.map_or(name.clone(), |p| format!("{p}:{name}"));
                         let v = match a.value.kind {
-                            TEXT => attribute(&s(a.value.data).or_else(|| s(a.raw)).ok_or("a text in it is missing")?),
+                            TEXT => {
+                                let t = s(a.value.data).or_else(|| s(a.raw)).ok_or("a text in it is missing")?;
+                                if like_a_number(&t, id.and_then(|i| self.attr(i)).or(Some(&ANY))) { hide_first(&t, true) } else { attribute(&t) }
+                            }
                             _ => escape(&self.text(a.value, id.and_then(|i| self.attr(i))), true),
                         };
                         // twice the same would break the xml, and phones only look at the first
@@ -674,6 +692,9 @@ impl<'a> Table<'a> {
                     }
                     if fresh {
                         out.push('>');
+                    } else if !inline {
+                        // the line break behind the last tag would be a part of it
+                        out.pop();
                     }
                     out.push_str(&escape(&t, false));
                     (fresh, inline) = (false, true);
@@ -813,6 +834,77 @@ fn percent(d: u32) -> String {
     shortest(d, 100.0)
 }
 
+/// the number, color or whatever somebody wrote there. None = it's only a text. what starts with @ or ? isn't for this
+fn guess(t: &str, a: &Attr) -> Option<Val> {
+    let can = |f: u32| a.formats & f != 0;
+    let val = |kind, data| Some(Val { kind, data });
+    if t.is_empty() {
+        return None;
+    }
+    if can(ENUM) {
+        if let Some(n) = a.names.iter().find(|n| n.0 == t) {
+            return val(0x10, n.1);
+        }
+    }
+    if can(FLAGS) {
+        if let Some(all) = t.split('|').map(|t| a.names.iter().find(|n| n.0 == t).map(|n| n.1)).try_fold(0, |x, n| Some(x | n?)) {
+            return val(0x11, all);
+        }
+    }
+    if let Some(hex) = t.strip_prefix('#').filter(|h| can(16) && h.bytes().all(|c| c.is_ascii_hexdigit())) {
+        let n = u32::from_str_radix(hex, 16).ok()?;
+        // every digit twice
+        let wide = (0..4).map(|i| (n >> (i * 4) & 15) * 0x11 << (i * 8)).sum::<u32>();
+        return match hex.len() {
+            3 => val(0x1f, wide | 0xff00_0000),
+            4 => val(0x1e, wide),
+            6 => val(0x1d, n | 0xff00_0000),
+            8 => val(0x1c, n),
+            _ => None,
+        };
+    }
+    if can(8) && matches!(t, "true" | "false") {
+        return val(0x12, if t == "true" { NONE } else { 0 });
+    }
+    // how something looks that nothing has a name for
+    if let Some((k, d)) = t.strip_prefix("(0x").and_then(|t| t.split_once(") 0x")) {
+        return val(u8::from_str_radix(k, 16).ok()?, u32::from_str_radix(d, 16).ok()?);
+    }
+    if !t.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '.')) {
+        return None;
+    }
+    if can(4 | ENUM | FLAGS) {
+        if let Some(d) = t.strip_prefix("0x").and_then(|h| u32::from_str_radix(h, 16).ok()) {
+            return val(0x11, d);
+        }
+        if let Ok(d) = t.parse::<i32>() {
+            return val(0x10, d as u32);
+        }
+    }
+    let split = t.find(|c: char| c.is_ascii_lowercase() && c != 'e' || c == '%').unwrap_or(t.len());
+    let (n, unit) = t.split_at(split);
+    let n = n.parse::<f32>().ok().filter(|n| n.is_finite())?;
+    let nth = |all: &[&str]| all.iter().position(|u| *u == unit).map(|i| i as u32);
+    if unit.is_empty() {
+        return if can(32) { val(4, n.to_bits()) } else { None };
+    }
+    if let Some(i) = nth(&["px", "dp", "sp", "pt", "in", "mm", "dip"]).filter(|_| can(64)) {
+        return val(5, pack(n as f64) | if i == 6 { 1 } else { i });
+    }
+    nth(&["%", "%p"]).filter(|_| can(128)).and_then(|i| val(6, pack((n as f64 / 100.0) as f32 as f64) | i))
+}
+
+fn like_a_number(t: &str, a: Option<&Attr>) -> bool {
+    a.is_some_and(|a| guess(t, a).is_some())
+}
+
+/// it's a text, even if it looks like something else. the first letter as its number says so, android's tools get that too
+fn hide_first(t: &str, in_quotes: bool) -> String {
+    let c = t.chars().next().unwrap_or(' ');
+    let rest = &t[c.len_utf8().min(t.len())..];
+    format!("\\u{:04x}{}", c as u32, if in_quotes { attribute(rest) } else { plain(rest, false) })
+}
+
 /// for xml. in_quotes = it's an attribute
 fn escape(s: &str, in_quotes: bool) -> String {
     let mut out = String::with_capacity(s.len());
@@ -854,7 +946,6 @@ fn plain(s: &str, start: bool) -> String {
 /// a text in res/values. spaces at the ends or two in a row only stay when it's in quotes
 fn quote(s: &str) -> String {
     let t = plain(s, true);
-    // something that looks like a number would turn into one
     let spaces = s.starts_with(' ') || s.ends_with(' ') || s.contains("  ");
     if spaces { format!("\"{t}\"") } else { t }
 }
@@ -941,8 +1032,10 @@ fn qualifiers(b: &[u8]) -> String {
 }
 
 /// all of it: (where it goes, text), and what couldn't be done. files = every packed .xml, tables = every resources.arsc,
-/// there = the names of all files in the app. also says what every file was called before
-pub fn unpack_all(files: &[(String, Vec<u8>)], tables: &[&[u8]], there: &HashSet<String>) -> (Vec<(String, String)>, Vec<String>, HashMap<String, String>) {
+/// there = the names of all files in the app. also says what every file was called before.
+/// out = (where it goes, text, what it came out of)
+#[allow(clippy::type_complexity)]
+pub fn unpack_all(files: &[(String, Vec<u8>)], tables: &[&[u8]], there: &HashSet<String>) -> (Vec<(String, String, String)>, Vec<String>, HashMap<String, String>) {
     let mut t = Table::read(tables);
     let names = t.files(there);
     let (mut out, mut bad) = (vec![], vec![]);
@@ -968,12 +1061,12 @@ pub fn unpack_all(files: &[(String, Vec<u8>)], tables: &[&[u8]], there: &HashSet
                 if !had.insert(to.clone()) {
                     to = n.clone();
                 }
-                out.push((to, x));
+                out.push((to, x, n.clone()));
             }
             Err(e) => bad.push(e),
         }
     }
-    out.extend(t.values(there));
+    out.extend(t.values(there).into_iter().map(|(to, x)| (to, x, TABLE.into())));
     if t.broken > 0 {
         bad.push(format!("{} values in resources.arsc", t.broken));
     }
