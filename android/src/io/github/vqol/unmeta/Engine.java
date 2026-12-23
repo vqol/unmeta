@@ -15,10 +15,11 @@ class Engine {
     final List<String> got = new ArrayList<>();
     long bytes;
     int left, files;
-    /** the steps it goes through, which one it's on (from 0), how much of that is done, and that in words */
-    String[] steps = {};
+    /** the steps it goes through, which one it's on (from 0), and what it's doing there */
+    Step[] steps = {};
     int step, furthest;
-    float part;
+    /** when it last said something about that */
+    private long since;
     String doing = "";
     String version;
     boolean plain;
@@ -28,6 +29,56 @@ class Engine {
     int code = -1;
     private java.lang.Process process;
     private volatile boolean stopped;
+
+    /** one step, and how long every little part of it took. that's what the squares are made of. same as in the desktop app */
+    static class Step {
+        /** how finely the time gets kept. there are never more squares than this in one step */
+        static final int SHARES = 120;
+        final String name, what;
+        /** how much of it is done */
+        float part;
+        /** seconds, in equal shares from the start of the step to its end */
+        final float[] took = new float[SHARES];
+
+        Step(String s) {
+            String[] w = s.split("=", 2);
+            name = w[0];
+            what = w.length > 1 ? w[1] : "the work";
+        }
+
+        /** that much time went into getting from here to there. no further than before = it's all from the share it's stuck on */
+        void add(float from, float to, float secs) {
+            int a = Math.max(0, Math.min(SHARES - 1, (int) (from * SHARES))), b = a + 1;
+            if (to > from) b = Math.max(b, Math.min(SHARES, (int) Math.ceil(to * SHARES)));
+            for (int i = a; i < b; i++) took[i] += secs / (b - a);
+        }
+
+        /** seconds that went into square i out of n */
+        float took(int i, int n) {
+            float t = 0;
+            for (int k = i * SHARES / n; k < (i + 1) * SHARES / n; k++) t += took[k];
+            return t;
+        }
+    }
+
+    /** seconds since it last said something */
+    float quiet() { return code >= 0 || since == 0 ? 0 : (SystemClock.uptimeMillis() - since) / 1000f; }
+
+    /** seconds in the step it's on */
+    int inStep() { return step < steps.length ? (int) (steps[step].took(0, 1) + quiet()) : 0; }
+
+    /** it got to here */
+    private void moved(int to, float part) {
+        if (step < steps.length) steps[step].add(steps[step].part, to == step ? part : steps[step].part, quiet());
+        since = SystemClock.uptimeMillis();
+        if (to > furthest) {
+            // only gets this far when everything before it worked out. squares it didn't need stay light
+            for (int i = 0; i < to && i < steps.length; i++) steps[i].part = 1;
+            furthest = to;
+        }
+        if (to < steps.length) steps[to].part = part;
+        step = to;
+    }
 
     int lockedFiles() { return locked.values().stream().mapToInt(x -> x).sum(); }
 
@@ -74,12 +125,10 @@ class Engine {
         switch (w[0]) {
             case "made" -> made = l.substring(6);
             case "locked" -> locked.put(w[2], Integer.parseInt(w[1]));
-            case "stages" -> steps = l.substring(8).split("\\|");
+            case "stages" -> steps = Arrays.stream(l.substring(8).split("\\|")).map(Step::new).toArray(Step[]::new);
             case "at" -> {
                 String[] p = w[2].split(" ", 2);
-                step = Integer.parseInt(w[1]) - 1;
-                furthest = Math.max(furthest, step);
-                part = Integer.parseInt(p[0]) / 1000f;
+                moved(Integer.parseInt(w[1]) - 1, Integer.parseInt(p[0]) / 1000f);
                 doing = p[1];
             }
             case "left" -> left = Integer.parseInt(w[1]);

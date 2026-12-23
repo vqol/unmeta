@@ -587,12 +587,13 @@ public class Main extends Look {
         boolean ok = e.code == 0;
         String now = e.code < 0 ? unlocking ? "working" : "looking" : !unlocking ? ok ? "looked" : "broken" : e.which != null ? "which" : ok ? "done" : "failed";
         if (now.equals("working")) {
-            sub.setText(e.steps.length == 0 ? "Starting" : "Step " + (e.step + 1) + " of " + e.steps.length + ", " + e.doing);
+            int s = e.inStep();
+            sub.setText(e.steps.length == 0 ? "Starting" : "Step " + (e.step + 1) + " of " + e.steps.length + ", " + e.doing + (s < 3 ? "" : String.format(", %d:%02d", s / 60, s % 60)));
         }
         // only looking has no steps, and one that broke shows the furthest it got
         boolean broke = now.equals("failed");
         steps.setVisibility(unlocking && e.steps.length > 0 && !e.plain ? View.VISIBLE : View.GONE);
-        steps.show(e.steps, now.equals("done") || now.equals("which") ? e.steps.length : broke ? e.furthest : e.step, broke ? 0 : e.part, e.code < 0, broke);
+        steps.show(e, now.equals("done") || now.equals("which") ? e.steps.length : broke ? e.furthest : e.step, e.code < 0, broke);
         if (now.equals(state)) return;
         if (state != null && Build.VERSION.SDK_INT >= 30 && (now.equals("done") || now.equals("failed"))) {
             root.performHapticFeedback(ok ? HapticFeedbackConstants.CONFIRM : HapticFeedbackConstants.REJECT);
