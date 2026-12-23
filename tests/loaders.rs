@@ -840,6 +840,28 @@ fn keeps_talking_while_its_busy() {
     assert!(said.contains(" million steps"), "{said}");
 }
 
+/// with several cores the answers come in any order, that can't change anything: same loader, same bytes, same things said
+#[test]
+fn same_with_more_cores() {
+    let want = &clean().1;
+    let _ = build("two_askers", "two_askers", &["-O1"], &xor(want));
+    let p = |n: &str| format!("{}/two_askers/{n}", env!("CARGO_TARGET_TMPDIR"));
+    let go = |cores: &str| {
+        let _ = fs::remove_file(p("out.dat"));
+        let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).env("UNMETA_THREADS", cores).args([p("game.so"), p("meta.dat"), p("out.dat"), "-v".into(), "--ui".into()]).output().unwrap();
+        let said = String::from_utf8_lossy(&o.stdout).into_owned();
+        assert!(o.status.success() && fs::read(p("out.dat")).unwrap() == *want, "{o:?}");
+        let parts: Vec<u32> = said.lines().filter_map(|l| l.strip_prefix("@at 2 ")?.split(' ').next()?.parse().ok()).collect();
+        assert!(parts.len() > 3 && parts.windows(2).all(|w| w[0] <= w[1]), "{said}");
+        said.lines().filter(|l| !l.starts_with("@at ")).map(|l| l.split(" passed in ").next().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let one = go("1");
+    assert!(one.iter().any(|l| l.contains("(guess #37)")), "{one:?}");
+    for _ in 0..3 {
+        assert_eq!(one, go("6"));
+    }
+}
+
 /// forgetting the output name must not eat somebody's game
 #[test]
 fn never_writes_over_an_app() {

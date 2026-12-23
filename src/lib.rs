@@ -17,6 +17,7 @@ mod phone;
 mod proof;
 mod res;
 mod schema;
+mod scouts;
 mod source;
 mod threads;
 mod unlock;
@@ -442,63 +443,79 @@ pub fn run(mut args: Vec<String>) {
         let from = if !alone && e.libs.len() == 1 { good } else { 0 };
         let mut emu = emu::Emu::new(&e, &meta).unwrap_or_else(|x| die(x));
         let (mut last_asker, mut wild, mut early) = (None, false, true);
-        for (rank, f, how) in c.iter().enumerate().skip(from).flat_map(|(i, f)| tries.map(|h| (i, *f, h))) {
-            if rank >= good && alone {
-                break;
-            }
-            if rank >= good {
-                // none of the guesses worked, so try everything. most funcs crash right away, so it's quicker than it sounds
-                if !std::mem::replace(&mut wild, true) {
-                    println!("none of those worked, trying all {} other functions", c.len() - good);
+        let start = emu.start();
+        let list = if alone { &c[..good] } else { &c[..] };
+        let scouts = scouts::Scouts::new(list, from);
+        let more = start.fitting().min(threads::workers()) - 1;
+        let begin = Instant::now();
+        let mut helped = more == 0;
+        let hit = std::thread::scope(|scope| {
+            let _stop = scouts::Stop(&scouts);
+            for (rank, f, how) in list.iter().enumerate().skip(from).flat_map(|(i, f)| tries.map(|h| (i, *f, h))) {
+                if rank >= good {
+                    // none of the guesses worked, so try everything. most funcs crash right away, so it's quicker than it sounds
+                    if !std::mem::replace(&mut wild, true) {
+                        println!("none of those worked, trying all {} other functions", c.len() - good);
+                    }
+                }
+                let of = if rank < good { good } else { c.len() };
+                at(2, rank as f32 / of as f32, format_args!("trying function {} of {of}", rank + 1));
+                if t0.elapsed().as_secs() > max_time() {
+                    gave_up = format!("\n       (stopped after {rank} of {} functions, {} minutes is the limit)", c.len(), max_time() / 60);
+                    break;
+                }
+                // the first guesses are usually right, so it's only worth it when they aren't
+                if !helped && begin.elapsed().as_millis() > 300 {
+                    helped = true;
+                    (0..more).for_each(|_| drop(scope.spawn(|| scouts.help(start.clone()))));
+                }
+                if how.shortcut && !how.watch {
+                    last_asker = scouts.asks(rank, &mut emu).unwrap_or_else(|x| die(x)).then_some(f);
+                }
+                // nothing to hand over early last time = this one would be the same run again
+                if last_asker != Some(f) || !how.shortcut && !early {
+                    continue;
+                }
+                at(3, 0.0, "running the game's own loader");
+                let Some(r) = start.run(f, how, None, stop).unwrap_or_else(|x| die(x)) else {
+                    early = true;
+                    continue;
+                };
+                early = r.early;
+                if !how.watch {
+                    askers.push((f, how.shortcut));
+                }
+                if verbose || how.shortcut && !how.watch {
+                    println!("loader at {f:#x} (guess #{}), it opened \"{}\"", rank + 1, r.asked);
+                }
+                if verbose {
+                    println!("  file handed over {}{}", if r.early { "early" } else { "through the file api" }, if how.watch { ", watching memory" } else { "" });
+                }
+                // real loader mallocs ~filesize; way more means it read lengths out of still-wrapped bytes
+                if r.max_alloc > 4 * meta.len() as u64 {
+                    packed = true;
+                }
+                at(4, 0.0, "putting the file back together");
+                let unpacked = r.unpacked.clone();
+                let mut hit = scouts.alone(|| put_together(r, Some(&meta), only, verbose, &mut note));
+                // it was packed, and what came out needs more work. go again and pretend that's the file
+                if hit.is_none() && (container.is_some() || packed) {
+                    hit = unpacked.into_iter().find_map(|b| {
+                        let r = start.run(f, how, Some(b), stop).unwrap_or_else(|x| die(x))?;
+                        scouts.alone(|| put_together(r, None, only, verbose, &mut note))
+                    });
+                }
+                if hit.is_some() {
+                    return hit;
                 }
             }
-            let of = if rank < good { good } else { c.len() };
-            at(2, rank as f32 / of as f32, format_args!("trying function {} of {of}", rank + 1));
-            if t0.elapsed().as_secs() > max_time() {
-                gave_up = format!("\n       (stopped after {rank} of {} functions, {} minutes is the limit)", c.len(), max_time() / 60);
-                break;
-            }
-            if how.shortcut && !how.watch {
-                last_asker = emu.asks(f).unwrap_or_else(|x| die(x)).then_some(f);
-            }
-            // nothing to hand over early last time = this one would be the same run again
-            if last_asker != Some(f) || !how.shortcut && !early {
-                continue;
-            }
-            at(3, 0.0, "running the game's own loader");
-            let Some(r) = emu.run(f, how, None, stop).unwrap_or_else(|x| die(x)) else {
-                early = true;
-                continue;
-            };
-            early = r.early;
-            if !how.watch {
-                askers.push((f, how.shortcut));
-            }
-            if verbose || how.shortcut && !how.watch {
-                println!("loader at {f:#x} (guess #{}), it opened \"{}\"", rank + 1, r.asked);
-            }
-            if verbose {
-                println!("  file handed over {}{}", if r.early { "early" } else { "through the file api" }, if how.watch { ", watching memory" } else { "" });
-            }
-            // real loader mallocs ~filesize; way more means it read lengths out of still-wrapped bytes
-            if r.max_alloc > 4 * meta.len() as u64 {
-                packed = true;
-            }
-            at(4, 0.0, "putting the file back together");
-            let unpacked = r.unpacked.clone();
-            let mut hit = put_together(r, Some(&meta), only, verbose, &mut note);
-            // it was packed, and what came out needs more work. go again and pretend that's the file
-            if hit.is_none() && (container.is_some() || packed) {
-                hit = unpacked.into_iter().find_map(|b| {
-                    let r = emu.run(f, how, Some(b), stop).unwrap_or_else(|x| die(x))?;
-                    put_together(r, None, only, verbose, &mut note)
-                });
-            }
-            if let Some((s, end)) = hit {
-                let more = save(out, &s, &s.bytes[..end], &so, &apks, stop, verbose);
-                println!("ok, {} checks passed{more} in {:.2}s -> {}", s.checks, t0.elapsed().as_secs_f32(), out);
-                return;
-            }
+            None
+        });
+        drop((emu, start));
+        if let Some((s, end)) = hit {
+            let more = save(out, &s, &s.bytes[..end], &so, &apks, stop, verbose);
+            println!("ok, {} checks passed{more} in {:.2}s -> {}", s.checks, t0.elapsed().as_secs_f32(), out);
+            return;
         }
         // maybe half of the loader is in another lib. those have to be in there for real before trying everything
         if std::mem::take(&mut alone) && gave_up.is_empty() {

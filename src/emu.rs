@@ -1,9 +1,9 @@
 //! runs one game func with everything around it faked
 //! can't touch the real system: we answer imports, syscalls kill the run
 //! the only file that exists in here is the metadata
-use crate::elf::{Elf, IMPORT_BASE, LOAD_BASE};
+use crate::{elf::{Elf, IMPORT_BASE, LOAD_BASE}, threads};
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 use miniz_oxide::inflate::stream::{inflate, InflateState};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
@@ -116,14 +116,17 @@ struct Unzip {
     done: bool,
 }
 
+/// (name, what it exports)
+type Libs = Arc<[(String, HashMap<String, u64>)]>;
+
 pub struct State {
     imports: Vec<String>,
     /// which one of those is BACK
     back_at: u64,
-    /// (name, what it exports) for every lib in here
-    libs: Rc<[(String, HashMap<String, u64>)]>,
+    /// every lib in here
+    libs: Libs,
     funcs: HashSet<u64>,
-    meta: Rc<[u8]>,
+    meta: Arc<[u8]>,
     heap: u64,
     asked: Option<String>,
     /// the file was handed to a func that got its name, nobody opened anything
@@ -151,7 +154,7 @@ pub struct State {
     /// for collecting what the app's funcs hand each other, looking for keys
     passed: Option<HashSet<Vec<u8>>>,
     blocks: u64,
-    /// same, but never starts over. it's the clock
+    /// same, but also counts what the constructors did. it's the clock
     pub ticks: u64,
     max_alloc: u64,
     note: String,
@@ -781,9 +784,15 @@ pub struct How {
 /// for the file gets a proper run in a new one
 pub struct Emu<'a> {
     scout: Unicorn<'a, State>,
-    e: &'a Elf,
-    meta: &'a [u8],
     regs: Context,
+    start: Arc<Start<'a>>,
+}
+
+/// the game right after its constructors ran. every emulator starts from here, so it doesn't matter which one runs what
+#[derive(Clone)]
+pub struct Start<'a> {
+    e: &'a Elf,
+    meta: Arc<[u8]>,
     /// pages the constructors changed, on top of image + metadata + zeros
     saved: HashMap<u64, Vec<u8>>,
     heap: u64,
@@ -791,6 +800,9 @@ pub struct Emu<'a> {
     /// where the loader left the file, for calling getters after it
     copies: Vec<Copy>,
     files: Vec<u64>,
+    libs: Libs,
+    sizes: HashMap<u64, u64>,
+    ticks: u64,
 }
 
 fn er(x: unicorn_engine::uc_error) -> String {
@@ -798,13 +810,13 @@ fn er(x: unicorn_engine::uc_error) -> String {
 }
 
 /// everything mapped, args set, ready to jump somewhere
-fn machine<'a>(e: &Elf, meta: &[u8]) -> Result<Unicorn<'a, State>, String> {
+fn machine<'a>(e: &Elf, meta: Arc<[u8]>) -> Result<Unicorn<'a, State>, String> {
     let st = State {
         imports: e.imports.iter().cloned().chain([BACK.to_string()]).collect(),
         back_at: e.imports.len() as u64,
-        libs: Rc::new([]),
+        libs: Arc::new([]),
         funcs: e.funcs.iter().map(|f| f.0 + LOAD_BASE).collect(),
-        meta: meta.into(),
+        meta: meta.clone(),
         heap: HEAP,
         asked: None,
         early: false,
@@ -836,7 +848,7 @@ fn machine<'a>(e: &Elf, meta: &[u8]) -> Result<Unicorn<'a, State>, String> {
     for (a, n) in [(STACK, STACK_SZ), (TLS, 0x1000), (ARGS, 0x10000), (META, page(meta.len() as u64) + 0x1000), (HEAP, MAX_HEAP), (IMPORT_BASE, imp), (DONE, 0x1000)] {
         uc.mem_map(a, n, Prot::ALL).map_err(er)?;
     }
-    uc.mem_write(META, meta).map_err(er)?;
+    uc.mem_write(META, &meta).map_err(er)?;
     let ret_op = 0xd65f_03c0u32.to_le_bytes();
     uc.mem_write(IMPORT_BASE, &ret_op.repeat(imp as usize / 4)).map_err(er)?;
     uc.mem_write(DONE, &ret_op).map_err(er)?;
@@ -853,50 +865,30 @@ fn machine<'a>(e: &Elf, meta: &[u8]) -> Result<Unicorn<'a, State>, String> {
 }
 
 impl<'a> Emu<'a> {
-    pub fn new(e: &'a Elf, meta: &'a [u8]) -> Result<Emu<'a>, String> {
-        let mut scout = machine(e, meta)?;
+    pub fn new(e: &'a Elf, meta: &[u8]) -> Result<Emu<'a>, String> {
+        let libs = e.libs.iter().map(|l| (l.name.clone(), l.exports.clone())).collect();
+        let mut start = Start { e, meta: meta.into(), saved: HashMap::new(), heap: HEAP, imports: vec![], libs, sizes: HashMap::new(), ticks: 0, copies: vec![], files: vec![] };
+        let (mut scout, regs) = start.scout()?;
         scout.get_data_mut().booting = true;
-        scout
-            .add_mem_hook(HookType::MEM_WRITE, 1, 0, |uc, _, at, n, _| {
-                uc.get_data_mut().touch(at, n as u64);
-                true
-            })
-            .map_err(er)?;
-        scout.get_data_mut().libs = e.libs.iter().map(|l| (l.name.clone(), l.exports.clone())).collect();
-        let regs = scout.context_init().map_err(er)?;
-        let mut m = Emu { scout, e, meta, regs, saved: HashMap::new(), heap: HEAP, imports: vec![], copies: vec![], files: vec![] };
-        m.boot()?;
+        start.boot(&mut scout, &regs)?;
+        scout.get_data_mut().booting = false;
+        let mut m = Emu { scout, regs, start: Arc::new(start) };
+        m.rewind()?;
         Ok(m)
     }
 
-    /// constructors unscramble strings and fill tables the loader needs later. one crashing is fine
-    fn boot(&mut self) -> Result<(), String> {
-        let t0 = Instant::now();
-        for (i, &f) in self.e.init.iter().enumerate() {
-            crate::also(format_args!("starting the game's library, part {} of {}", i + 1, self.e.init.len()));
-            let _ = self.scout.emu_start(f, DONE, 5_000_000, 0);
-            self.scout.context_restore(&self.regs).map_err(er)?;
-            if self.scout.get_data().blocks > INIT_BLOCKS || t0.elapsed().as_secs() > 20 {
-                break;
-            }
-        }
-        self.scout.get_data_mut().booting = false;
-        self.scout.get_data_mut().scouting = true;
-        self.save()
+    /// what other emulators need to do the same as this one
+    pub fn start(&self) -> Arc<Start<'a>> {
+        self.start.clone()
     }
 
-    /// from now on every rewind goes back to right here
-    fn save(&mut self) -> Result<(), String> {
-        let pages: Vec<u64> = self.scout.get_data().dirty.iter().copied().filter(|p| !(STACK..STACK + STACK_SZ).contains(&(p << 12))).collect();
-        for p in pages {
-            // wild writes to unmapped memory end up in here too, skip those
-            if let Ok(b) = self.scout.mem_read_as_vec(p << 12, 4096) {
-                self.saved.insert(p, b);
-            }
-        }
-        self.heap = self.scout.get_data().heap;
-        self.imports = self.scout.get_data().imports.clone();
-        self.rewind()
+    /// another one of the same game, without running its constructors again
+    pub fn again(start: Arc<Start<'a>>) -> Result<Emu<'a>, String> {
+        let (mut scout, regs) = start.scout()?;
+        start.fill(&mut scout)?;
+        let mut m = Emu { scout, regs, start };
+        m.rewind()?;
+        Ok(m)
     }
 
     fn rewind(&mut self) -> Result<(), String> {
@@ -904,10 +896,10 @@ impl<'a> Emu<'a> {
         for p in dirty {
             let at = p << 12;
             let mut b = vec![0u8; 4096];
-            if let Some(x) = self.saved.get(&p) {
+            if let Some(x) = self.start.saved.get(&p) {
                 b.copy_from_slice(x);
             } else {
-                for (base, src) in [(LOAD_BASE, &self.e.image[..]), (META, self.meta)] {
+                for (base, src) in [(LOAD_BASE, &self.start.e.image[..]), (META, &self.start.meta[..])] {
                     if let Some(x) = at.checked_sub(base).and_then(|o| src.get(o as usize..)) {
                         let n = x.len().min(4096);
                         b[..n].copy_from_slice(&x[..n]);
@@ -918,17 +910,19 @@ impl<'a> Emu<'a> {
         }
         self.scout.context_restore(&self.regs).map_err(er)?;
         let s = self.scout.get_data_mut();
-        s.heap = self.heap;
-        s.imports.truncate(self.imports.len());
+        s.heap = self.start.heap;
+        s.imports.truncate(self.start.imports.len());
         s.asked = None;
         s.early = false;
-        s.copies.clone_from(&self.copies);
+        s.copies.clone_from(&self.start.copies);
         s.unzips.clear();
         s.back.clear();
-        s.files.clone_from(&self.files);
+        s.files.clone_from(&self.start.files);
         let heap = s.heap;
         s.sizes.retain(|at, _| *at < heap); // constructors' buffers are still there
         s.blocks = 0;
+        // else what a func sees on its clock depends on who went before it
+        s.ticks = self.start.ticks;
         s.max_alloc = 0;
         s.note.clear();
         s.last_dirty = 0;
@@ -938,7 +932,7 @@ impl<'a> Emu<'a> {
     /// the game's lib after its constructors ran
     pub fn image(&mut self) -> Result<Vec<u8>, String> {
         self.rewind()?;
-        self.scout.mem_read_as_vec(LOAD_BASE, self.e.image.len()).map_err(er)
+        self.scout.mem_read_as_vec(LOAD_BASE, self.start.e.image.len()).map_err(er)
     }
 
     /// does this func ever ask for the metadata file?
@@ -952,11 +946,11 @@ impl<'a> Emu<'a> {
     /// string in the file
     pub fn strings(&mut self, stop: Instant) -> Result<HashSet<Vec<u8>>, String> {
         self.scout.get_data_mut().passed = Some(HashSet::new());
-        for (i, &(f, _)) in self.e.funcs.iter().enumerate() {
+        for (i, &(f, _)) in self.start.e.funcs.iter().enumerate() {
             if Instant::now() > stop {
                 break;
             }
-            crate::also(format_args!("looking for strings in function {} of {}", i + 1, self.e.funcs.len()));
+            crate::also(format_args!("looking for strings in function {} of {}", i + 1, self.start.e.funcs.len()));
             self.rewind()?;
             let _ = self.scout.emu_start(LOAD_BASE + f, DONE, 200_000, 0);
         }
@@ -968,7 +962,7 @@ impl<'a> Emu<'a> {
         self.rewind()?;
         let s = self.scout.get_data_mut();
         (s.scouting, s.shortcut) = (false, shortcut);
-        s.bits = Some(Bits { seen: vec![0; self.meta.len()], call: 1, until: deadline, late: false, fresh: 0, run: (0, 0), wrote: true, outs: vec![], opened: vec![] });
+        s.bits = Some(Bits { seen: vec![0; self.start.meta.len()], call: 1, until: deadline, late: false, fresh: 0, run: (0, 0), wrote: true, outs: vec![], opened: vec![] });
         self.scout.add_mem_hook(HookType::MEM_WRITE, 1, 0, |uc, _, at, n, _| {
             if !(STACK..STACK + STACK_SZ).contains(&at) {
                 uc.get_data_mut().bit_write(at, n as u64);
@@ -976,7 +970,7 @@ impl<'a> Emu<'a> {
             true
         }).map_err(er)?;
         // the file, the heap, and the game's own memory. it can keep things in there too
-        for (from, to) in [(META, HEAP + MAX_HEAP), (LOAD_BASE, LOAD_BASE + self.e.image.len() as u64)] {
+        for (from, to) in [(META, HEAP + MAX_HEAP), (LOAD_BASE, LOAD_BASE + self.start.e.image.len() as u64)] {
             self.scout.add_mem_hook(HookType::MEM_READ, from, to, |uc, _, at, n, _| {
                 uc.get_data_mut().bit_read(at, n as u64);
                 true
@@ -984,15 +978,19 @@ impl<'a> Emu<'a> {
         }
         self.scout.mem_map(ROOM, 1 << 20, Prot::ALL).map_err(er)?;
         let left = deadline.saturating_duration_since(Instant::now()).as_micros() as u64;
-        let _ = self.scout.emu_start(LOAD_BASE + entry, DONE, per_try_micros(self.meta.len(), true, left), 0);
+        let _ = self.scout.emu_start(LOAD_BASE + entry, DONE, per_try_micros(self.start.meta.len(), true, left), 0);
         let s = self.scout.get_data_mut();
         s.shortcut = false;
-        (self.copies, self.files) = (s.copies.iter().filter(|c| c.old.is_none()).cloned().collect(), s.files.clone());
+        let (copies, files) = (s.copies.iter().filter(|c| c.old.is_none()).cloned().collect(), s.files.clone());
         if let Some(b) = &mut s.bits {
             b.opened = std::mem::take(&mut b.outs);
         }
         let opened = self.scout.get_data().bits.iter().flat_map(|b| &b.opened).filter_map(|o| self.part(o.dst, o.off, o.len)).collect();
-        self.save()?;
+        // from now on every rewind goes back to right here
+        let mut here = Start { copies, files, ..(*self.start).clone() };
+        here.save(&self.scout);
+        self.start = Arc::new(here);
+        self.rewind()?;
         Ok(opened)
     }
 
@@ -1003,7 +1001,7 @@ impl<'a> Emu<'a> {
         if let Some(b) = &mut self.scout.get_data_mut().bits {
             b.call += 1;
             b.late = false;
-            b.until = Instant::now() + std::time::Duration::from_micros(2_000_000 + self.meta.len() as u64);
+            b.until = Instant::now() + std::time::Duration::from_micros(2_000_000 + self.start.meta.len() as u64);
             (b.fresh, b.run, b.wrote) = (0, (0, 0), true);
             b.outs.clear();
         }
@@ -1019,7 +1017,7 @@ impl<'a> Emu<'a> {
         let s = self.scout.get_data();
         let Some(bits) = &s.bits else { return Ok(None) };
         let hit = [back, ROOM].into_iter().find_map(|p| {
-            let copies = s.copies.iter().skip(self.copies.len()).filter(|c| c.old.is_none());
+            let copies = s.copies.iter().skip(self.start.copies.len()).filter(|c| c.old.is_none());
             bits.outs.iter().map(|o| (o.dst, o.off, o.len)).chain(copies.map(|c| (c.dst, c.off, c.len))).find(|o| (o.0..o.0 + o.2).contains(&p))
         });
         let old = |at: u64| bits.opened.iter().find(|o| (o.dst..o.dst + o.len).contains(&at)).map(|o| (o.off + at - o.dst, o.dst + o.len - at));
@@ -1045,23 +1043,81 @@ impl<'a> Emu<'a> {
 
     /// reads one opened part, never more of it than the file has
     fn part(&self, dst: u64, off: u64, len: u64) -> Option<(usize, Vec<u8>)> {
-        let n = len.min((self.meta.len() as u64).saturating_sub(off)) as usize;
+        let n = len.min((self.start.meta.len() as u64).saturating_sub(off)) as usize;
         Some((off as usize, self.scout.mem_read_as_vec(dst, n).ok()?)).filter(|_| n > 0)
     }
+}
 
-    /// inner = what came out of the file on an earlier run, treat that like it's the file
-    pub fn run(&self, entry: u64, how: How, inner: Option<Buffer>, deadline: Instant) -> Result<Option<Run>, String> {
-        let mut uc = machine(self.e, self.meta)?;
+impl<'a> Start<'a> {
+    /// how many emulators there's memory for. each one is a copy of the whole game
+    pub fn fitting(&self) -> usize {
+        threads::fitting(self.e.image.len() + self.meta.len() + (64 << 20))
+    }
+
+    /// everything's mapped and nothing ran yet
+    fn scout(&self) -> Result<(Unicorn<'a, State>, Context), String> {
+        let mut uc = machine(self.e, self.meta.clone())?;
+        uc.add_mem_hook(HookType::MEM_WRITE, 1, 0, |uc, _, at, n, _| {
+            uc.get_data_mut().touch(at, n as u64);
+            true
+        })
+        .map_err(er)?;
+        uc.get_data_mut().libs = self.libs.clone();
+        uc.get_data_mut().scouting = true;
+        let regs = uc.context_init().map_err(er)?;
+        Ok((uc, regs))
+    }
+
+    /// constructors unscramble strings and fill tables the loader needs later. one crashing is fine
+    fn boot(&mut self, uc: &mut Unicorn<State>, regs: &Context) -> Result<(), String> {
+        let t0 = Instant::now();
+        for (i, &f) in self.e.init.iter().enumerate() {
+            crate::also(format_args!("starting the game's library, part {} of {}", i + 1, self.e.init.len()));
+            let _ = uc.emu_start(f, DONE, 5_000_000, 0);
+            uc.context_restore(regs).map_err(er)?;
+            if uc.get_data().blocks > INIT_BLOCKS || t0.elapsed().as_secs() > 20 {
+                break;
+            }
+        }
+        self.save(uc);
+        Ok(())
+    }
+
+    fn save(&mut self, uc: &Unicorn<State>) {
+        let pages: Vec<u64> = uc.get_data().dirty.iter().copied().filter(|p| !(STACK..STACK + STACK_SZ).contains(&(p << 12))).collect();
+        for p in pages {
+            // wild writes to unmapped memory end up in here too, skip those
+            if let Ok(b) = uc.mem_read_as_vec(p << 12, 4096) {
+                self.saved.insert(p, b);
+            }
+        }
+        let s = uc.get_data();
+        self.heap = s.heap;
+        self.imports = s.imports.clone();
+        self.sizes = s.sizes.iter().filter(|x| *x.0 < s.heap).map(|(a, n)| (*a, *n)).collect();
+        self.ticks = s.ticks;
+    }
+
+    /// puts everything the constructors did into a new one
+    fn fill(&self, uc: &mut Unicorn<State>) -> Result<(), String> {
         for (p, b) in &self.saved {
             uc.mem_write(p << 12, b).map_err(er)?;
         }
         let s = uc.get_data_mut();
         s.heap = self.heap;
         // constructors can hold on to addresses they looked up
-        s.libs = self.scout.get_data().libs.clone();
+        s.libs = self.libs.clone();
         s.imports = self.imports.clone();
-        s.ticks = self.scout.get_data().ticks;
-        s.sizes = self.scout.get_data().sizes.iter().filter(|x| *x.0 < self.heap).map(|(a, n)| (*a, *n)).collect();
+        s.ticks = self.ticks;
+        s.sizes = self.sizes.clone();
+        Ok(())
+    }
+
+    /// inner = what came out of the file on an earlier run, treat that like it's the file
+    pub fn run(&self, entry: u64, how: How, inner: Option<Buffer>, deadline: Instant) -> Result<Option<Run>, String> {
+        let mut uc = machine(self.e, self.meta.clone())?;
+        self.fill(&mut uc)?;
+        let s = uc.get_data_mut();
         s.shortcut = how.shortcut;
         s.inner = inner.map(|b| (b.0, b.1));
         if how.watch {
