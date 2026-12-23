@@ -166,6 +166,8 @@ struct App {
     after: Option<(Then, bool)>,
     /// said yes to closing
     sure: bool,
+    /// files can be dropped on the window
+    drops: bool,
     log: bool,
     steps: look::Steps,
     mark: egui::TextureHandle,
@@ -231,6 +233,7 @@ impl App {
             asking: None,
             after: None,
             sure: false,
+            drops: drops(cfg!(target_os = "linux"), |n| std::env::var(n).unwrap_or_default()),
             log: false,
             steps: look::Steps::default(),
             mark: cc.egui_ctx.load_texture("mark", pixels, egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear))),
@@ -537,12 +540,16 @@ impl App {
         ui.add_space((ui.available_height() * 0.06).clamp(0.0, 48.0));
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 212.0), Sense::hover());
         ui.painter().rect_filled(r, l.round(24), l.card);
-        // a line made of dashes says drop here, everywhere
-        let edge = around(r.shrink(0.5), l.round(24).nw as f32);
-        ui.painter().extend(egui::Shape::dashed_line(&edge, egui::Stroke::new(1.0_f32, look::mix(l.line, l.dim, 0.45)), 5.0, 5.0));
+        if self.drops {
+            // a line made of dashes says drop here, everywhere
+            let edge = around(r.shrink(0.5), l.round(24).nw as f32);
+            ui.painter().extend(egui::Shape::dashed_line(&edge, egui::Stroke::new(1.0_f32, look::mix(l.line, l.dim, 0.45)), 5.0, 5.0));
+        } else {
+            ui.painter().rect_stroke(r, l.round(24), egui::Stroke::new(1.0_f32, l.line), egui::StrokeKind::Inside);
+        }
         let mid = r.center().x;
         ui.painter().image(self.mark.id(), Rect::from_center_size(pos2(mid, r.top() + 50.0), vec2(56.0, 56.0)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-        ui.painter().text(pos2(mid, r.top() + 98.0), egui::Align2::CENTER_CENTER, "Drop an app here", l.bold_font(20.0), l.ink);
+        ui.painter().text(pos2(mid, r.top() + 98.0), egui::Align2::CENTER_CENTER, if self.drops { "Drop an app here" } else { "Open an app" }, l.bold_font(20.0), l.ink);
         ui.painter().text(pos2(mid, r.top() + 122.0), egui::Align2::CENTER_CENTER, "An apk, or all the split ones of an app together", l.font(14.0), l.dim);
         let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_center_size(pos2(mid, r.top() + 168.0), vec2(340.0, 36.0))).layout(Layout::left_to_right(Align::Center)));
         buttons.spacing_mut().item_spacing.x = 10.0;
@@ -957,6 +964,12 @@ fn made_of(ui: &mut Ui, l: Look, p: &Inside) {
     }
 }
 
+/// winit can't take dropped files on wayland, only on x11, windows and mac. it goes with wayland when one of these is set, so that's
+/// what we look at too
+fn drops(linux: bool, var: impl Fn(&str) -> String) -> bool {
+    !linux || ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"].iter().all(|n| var(n).is_empty())
+}
+
 /// a folder the way people write it
 fn short(p: &Path) -> String {
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
@@ -1095,6 +1108,13 @@ impl eframe::App for App {
 mod tests {
     use super::*;
     use engine::State::*;
+
+    #[test]
+    fn dropping_only_where_it_works() {
+        let with = |set: &'static str| move |n: &str| if n == set { "x".into() } else { String::new() };
+        assert!(drops(true, with("DISPLAY")) && drops(false, with("WAYLAND_DISPLAY")));
+        assert!(!drops(true, with("WAYLAND_DISPLAY")) && !drops(true, with("WAYLAND_SOCKET")));
+    }
 
     #[test]
     fn asks_only_when_something_would_be_gone() {
