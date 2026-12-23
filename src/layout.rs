@@ -745,34 +745,31 @@ pub fn solve(b: &[u8], header: Option<&[u8]>, pieces: &[(usize, usize)], only: O
 
     TRIED.store(0, Relaxed);
     BEST.store(0, Relaxed);
-    // versions don't affect each other, so one thread each
-    let attempt = |want: &dyn Fn(u32) -> bool| -> Vec<(usize, bool, Option<Found>, Schema)> { std::thread::scope(|scope| {
-        let runs: Vec<_> = schema::all().filter(|t| want(t.ver)).map(|t| {
-            scope.spawn(move || {
-                // don't know where it ends? then hope it's still the normal size
-                let header = header.unwrap_or(&b[..t.header_len().min(b.len())]);
-                let mut pool: Vec<(usize, usize)> = vec![];
-                for w in header.chunks_exact(4).map(|c| u32at(c, 0) as usize).filter(|w| *w > 0 && *w < b.len()) {
-                    match pool.iter_mut().find(|p| p.0 == w) {
-                        Some(p) => p.1 += 1,
-                        None => pool.push((w, 1)),
-                    }
+    // versions don't affect each other, so they don't have to wait for each other either
+    let attempt = |want: &dyn Fn(u32) -> bool| -> Vec<(usize, bool, Option<Found>, Schema)> {
+        crate::threads::each(&schema::all().filter(|t| want(t.ver)).collect::<Vec<_>>(), |t| {
+            // don't know where it ends? then hope it's still the normal size
+            let header = header.unwrap_or(&b[..t.header_len().min(b.len())]);
+            let mut pool: Vec<(usize, usize)> = vec![];
+            for w in header.chunks_exact(4).map(|c| u32at(c, 0) as usize).filter(|w| *w > 0 && *w < b.len()) {
+                match pool.iter_mut().find(|p| p.0 == w) {
+                    Some(p) => p.1 += 1,
+                    None => pool.push((w, 1)),
                 }
-                // big sizes first, else tiny wrong ones eat the whole search
-                pool.sort_by_key(|p| std::cmp::Reverse(p.0));
-                let sizes = t.unknown_sizes();
-                let mut s = Search {
-                    b, pool, pieces, best: None, cur: vec![], sizes, nodes: 0, ticks: 0, verified: 0, cut: false, deepest: 0, alive: HashMap::new(),
-                    picks: HashMap::new(), shapes: t.secs.iter().map(|s| shapes(s, &sizes)).collect(), needs: HashMap::new(), t,
-                };
-                s.go(0, header.len());
-                // the memo looks further ahead than the search ever gets when nothing fits
-                let deepest = s.deepest.max(s.alive.keys().map(|k| k.0).max().unwrap_or(0));
-                (deepest, s.cut, s.best, s.t)
-            })
-        }).collect();
-        runs.into_iter().map(|r| r.join().unwrap()).collect()
-    }) };
+            }
+            // big sizes first, else tiny wrong ones eat the whole search
+            pool.sort_by_key(|p| std::cmp::Reverse(p.0));
+            let sizes = t.unknown_sizes();
+            let mut s = Search {
+                b, pool, pieces, best: None, cur: vec![], sizes, nodes: 0, ticks: 0, verified: 0, cut: false, deepest: 0, alive: HashMap::new(),
+                picks: HashMap::new(), shapes: t.secs.iter().map(|s| shapes(s, &sizes)).collect(), needs: HashMap::new(), t: t.clone(),
+            };
+            s.go(0, header.len());
+            // the memo looks further ahead than the search ever gets when nothing fits
+            let deepest = s.deepest.max(s.alive.keys().map(|k| k.0).max().unwrap_or(0));
+            (deepest, s.cut, s.best, s.t)
+        })
+    };
     // the header usually still says its version. if that one fits there's no point trying the rest
     let says = only.unwrap_or(header.map_or(u32at(b, 4), |h| u32at(h, 4)));
     let mut tried = attempt(&|v| v == says);
