@@ -9,9 +9,9 @@ mod model;
 mod phone;
 mod viewer;
 
-use eframe::egui::{self, vec2, Align, Color32, CornerRadius, Layout, RichText, Sense, Ui};
+use eframe::egui::{self, pos2, vec2, Align, Color32, Layout, Rect, RichText, Sense, Ui};
 use engine::Engine;
-use look::{Look, ACCENTS};
+use look::{icon, Look, ACCENTS};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use unmeta::update;
@@ -25,7 +25,7 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../android/res/drawable-nodpi/mark.png")).unwrap_or_default();
-    let view = egui::ViewportBuilder::default().with_title("unmeta").with_app_id("unmeta").with_inner_size([1120.0, 740.0]).with_min_inner_size([620.0, 480.0]).with_icon(icon);
+    let view = egui::ViewportBuilder::default().with_title("unmeta").with_app_id("unmeta").with_inner_size([1120.0, 740.0]).with_min_inner_size([620.0, 480.0]).with_drag_and_drop(true).with_icon(icon);
     eframe::run_native("unmeta", eframe::NativeOptions { viewport: view, ..Default::default() }, Box::new(|cc| Ok(Box::new(App::new(cc, args.iter().map(PathBuf::from).collect())))))
 }
 
@@ -45,7 +45,42 @@ struct Settings {
     source: usize,
     /// 1 = ask github for a newer version when it opens
     updates: usize,
-    recent: Vec<Vec<PathBuf>>,
+    recent: Vec<Recent>,
+}
+
+#[derive(Clone, Default)]
+struct Recent {
+    files: Vec<PathBuf>,
+    /// what it's made with and how it went
+    made: String,
+    went: String,
+    /// seconds since 1970, 0 = no idea
+    when: u64,
+    /// not where it was. only looked up now and then, asking a disk that's asleep takes forever
+    gone: bool,
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn ago(when: u64) -> String {
+    let s = now().saturating_sub(when);
+    let say = |n: u64, what: &str| format!("{n} {what}{} ago", if n == 1 { "" } else { "s" });
+    match s {
+        _ if when == 0 => String::new(),
+        0..60 => "just now".into(),
+        60..3600 => say(s / 60, "minute"),
+        3600..86400 => say(s / 3600, "hour"),
+        _ => say(s / 86400, "day"),
+    }
+}
+
+impl Recent {
+    fn name(&self) -> String {
+        let more = if self.files.len() > 1 { format!(" + {}", self.files.len() - 1) } else { String::new() };
+        self.files.first().and_then(|f| f.file_name()).map_or(String::new(), |n| n.to_string_lossy().into_owned()) + &more
+    }
 }
 
 const MINUTES: [u64; 3] = [3, 10, 30];
@@ -54,7 +89,10 @@ const RECENT: usize = 12;
 impl Settings {
     fn load(s: Option<&dyn eframe::Storage>) -> Settings {
         let num = |k: &str| s.and_then(|s| s.get_string(k)).and_then(|v| v.parse().ok()).unwrap_or(0);
-        let recent = s.and_then(|s| s.get_string("recent")).unwrap_or_default();
+        let list = |k: &str| s.and_then(|s| s.get_string(k)).unwrap_or_default();
+        let (recent, about) = (list("recent"), list("recent_about"));
+        // same order as the files. an older unmeta doesn't write these, then there's just less to show
+        let about: Vec<Vec<&str>> = about.lines().map(|l| l.split('\t').collect()).collect();
         Settings {
             theme: num("theme").min(2),
             accent: num("accent").min(ACCENTS.len() - 1),
@@ -63,7 +101,11 @@ impl Settings {
             assets: num("assets").min(1),
             source: num("source").min(1),
             updates: s.and_then(|s| s.get_string("updates")).is_none_or(|v| v != "0") as usize,
-            recent: recent.lines().map(|l| l.split('\t').map(PathBuf::from).collect()).take(RECENT).collect(),
+            recent: recent.lines().take(RECENT).enumerate().map(|(i, l)| {
+                let a = about.get(i).filter(|a| a.len() == 3);
+                let files: Vec<PathBuf> = l.split('\t').map(PathBuf::from).collect();
+                Recent { gone: files.iter().any(|f| !f.exists()), made: a.map_or("", |a| a[0]).into(), went: a.map_or("", |a| a[1]).into(), when: a.and_then(|a| a[2].parse().ok()).unwrap_or(0), files }
+            }).collect(),
         }
     }
 
@@ -75,7 +117,8 @@ impl Settings {
         s.set_string("assets", self.assets.to_string());
         s.set_string("source", self.source.to_string());
         s.set_string("updates", self.updates.to_string());
-        s.set_string("recent", self.recent.iter().map(|f| f.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>().join("\n"));
+        s.set_string("recent", self.recent.iter().map(|r| r.files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>().join("\n"));
+        s.set_string("recent_about", self.recent.iter().map(|r| [&r.made, &r.went, &r.when.to_string()].map(|x| x.replace(['\t', '\n'], " ")).join("\t")).collect::<Vec<_>>().join("\n"));
     }
 }
 
@@ -97,6 +140,8 @@ struct App {
     unlocking: bool,
     /// last thing we want to say about saving
     note: String,
+    /// where it got saved
+    saved: Option<PathBuf>,
     log: bool,
     steps: look::Steps,
     mark: egui::TextureHandle,
@@ -126,9 +171,10 @@ impl App {
             engine: None,
             unlocking: false,
             note: String::new(),
+            saved: None,
             log: false,
             steps: look::Steps::default(),
-            mark: cc.egui_ctx.load_texture("mark", pixels, egui::TextureOptions::LINEAR),
+            mark: cc.egui_ctx.load_texture("mark", pixels, egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear))),
             out: std::env::temp_dir().join(format!("unmeta-{}", std::process::id())),
             inside: vec![],
             viewer: None,
@@ -160,8 +206,8 @@ impl App {
         files.sort_by_key(|f| (f.extension().is_none_or(|e| e != "so"), f.clone()));
         // copies from a phone are gone after this
         if !files.iter().any(|f| phone::is_ours(f)) {
-            self.set.recent.retain(|r| *r != files);
-            self.set.recent.insert(0, files.clone());
+            let old = self.set.recent.iter().position(|r| r.files == files).map(|i| self.set.recent.remove(i)).unwrap_or_default();
+            self.set.recent.insert(0, Recent { files: files.clone(), when: now(), gone: false, ..old });
             self.set.recent.truncate(RECENT);
         }
         self.files = files;
@@ -211,6 +257,7 @@ impl App {
         self.engine = None; // stops the old one
         self.unlocking = unlocking;
         self.note.clear();
+        self.saved = None;
         self.engine = Some(Engine::start(args, self.out.display().to_string(), ctx.clone()));
     }
 
@@ -239,7 +286,10 @@ impl App {
             std::fs::copy(self.out.join(n), t).map(|_| ())
         });
         self.note = match copy() {
-            Ok(_) => format!("Saved to {}", to.display()),
+            Ok(_) => {
+                self.saved = Some(to.clone());
+                format!("Saved to {}", to.display())
+            }
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&to); // don't leave half of it there
                 format!("Couldn't save it: {e}")
@@ -249,54 +299,35 @@ impl App {
 
     // ---- pages
 
+    /// the strip on the left. small, so the files get the room
     fn side(&mut self, ui: &mut Ui) {
         let l = self.look;
-        ui.add_space(18.0);
-        ui.horizontal(|ui| {
-            ui.add_space(6.0);
-            ui.image((self.mark.id(), vec2(34.0, 34.0)));
-            ui.add_space(2.0);
-            ui.label(l.bold("unmeta", 22.0));
-        });
-        ui.add_space(16.0);
-        if l.button(ui, "Open an app", true, ui.available_width()).clicked() {
-            self.pick(&ui.ctx().clone());
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.add_space(12.0);
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+        ui.painter().image(self.mark.id(), Rect::from_center_size(r.center(), vec2(32.0, 32.0)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        ui.vertical_centered(|ui| ui.label(l.bold("unmeta", 14.0)));
+        ui.add_space(10.0);
+        if l.place(ui, icon::HOME, "Start", self.page == Page::Home).clicked() {
+            self.page = Page::Home;
         }
-        ui.add_space(8.0);
-        if l.row(ui, "From a phone", self.page == Page::Phone).clicked() {
+        if self.engine.is_some() && l.place(ui, icon::APP, "App", self.page == Page::App).on_hover_text(self.name()).clicked() {
+            self.page = Page::App;
+        }
+        if l.place(ui, icon::PHONE, "Phone", self.page == Page::Phone).clicked() {
             self.page = Page::Phone;
         }
-        ui.add_space(12.0);
         let new = match &*self.newest.lock().unwrap() {
             Some(Ok(Some(v))) if self.set.updates == 1 => Some(v.clone()),
             _ => None,
         };
-        let bottom = if new.is_some() { 104.0 } else { 56.0 };
-        let h = ui.available_height() - bottom;
-        egui::ScrollArea::vertical().max_height(h).auto_shrink([false, false]).show(ui, |ui| {
-            if !self.set.recent.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.add_space(12.0);
-                    ui.label(l.text("Recent", 14.0).color(l.dim));
-                });
-            }
-            ui.add_space(2.0);
-            for files in self.set.recent.clone() {
-                let here = self.page == Page::App && files == self.files;
-                let name = files[0].file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
-                let more = if files.len() > 1 { format!(" + {}", files.len() - 1) } else { String::new() };
-                if l.row(ui, &format!("{name}{more}"), here).on_hover_text(files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join("\n")).clicked() && !here {
-                    self.open(files, &ui.ctx().clone());
-                }
-            }
-        });
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            ui.add_space(12.0);
-            if l.row(ui, "Settings", self.page == Page::Settings).clicked() {
+            ui.add_space(10.0);
+            if l.place(ui, icon::GEAR, "Settings", self.page == Page::Settings).clicked() {
                 self.page = Page::Settings;
             }
             if let Some(v) = new {
-                if l.row(ui, &format!("Get unmeta {v}"), true).clicked() {
+                if l.place(ui, icon::NEWER, "Update", false).on_hover_text(format!("unmeta {v} is out")).clicked() {
                     browse(update::PAGE);
                 }
             }
@@ -304,18 +335,105 @@ impl App {
     }
 
     fn home(&mut self, ui: &mut Ui) {
-        let (l, hover) = (self.look, ui.input(|i| !i.raw.hovered_files.is_empty()));
-        let r = ui.available_rect_before_wrap();
-        let click = ui.allocate_rect(r, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-        ui.painter().rect_filled(r, CornerRadius::same(36), if hover { look::mix(l.card, l.accent, 0.25) } else { l.card });
-        let size = 128.0 + 14.0 * ui.ctx().animate_bool(click.id, hover);
-        let field = egui::Rect::from_center_size(r.center() - vec2(0.0, 70.0), vec2(size, size));
-        ui.painter().image(self.mark.id(), field, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+        let (l, ctx) = (self.look, ui.ctx().clone());
+        ui.add_space((ui.available_height() * 0.06).clamp(0.0, 48.0));
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 212.0), Sense::hover());
+        ui.painter().rect_filled(r, l.round(24), l.card);
+        // a line made of dashes says drop here, everywhere
+        let edge = around(r.shrink(0.5), l.round(24).nw as f32);
+        ui.painter().extend(egui::Shape::dashed_line(&edge, egui::Stroke::new(1.0_f32, look::mix(l.line, l.dim, 0.45)), 5.0, 5.0));
         let mid = r.center().x;
-        ui.painter().text(egui::pos2(mid, r.center().y + 40.0), egui::Align2::CENTER_CENTER, if hover { "Let go" } else { "Drop an app here" }, l.bold_font(30.0), l.ink);
-        ui.painter().text(egui::pos2(mid, r.center().y + 76.0), egui::Align2::CENTER_CENTER, "An apk, or all the split ones of an app together", l.font(16.0), l.dim);
-        if click.clicked() {
-            self.pick(&ui.ctx().clone());
+        ui.painter().image(self.mark.id(), Rect::from_center_size(pos2(mid, r.top() + 50.0), vec2(56.0, 56.0)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        ui.painter().text(pos2(mid, r.top() + 98.0), egui::Align2::CENTER_CENTER, "Drop an app here", l.bold_font(20.0), l.ink);
+        ui.painter().text(pos2(mid, r.top() + 122.0), egui::Align2::CENTER_CENTER, "An apk, or all the split ones of an app together", l.font(14.0), l.dim);
+        let mut buttons = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_center_size(pos2(mid, r.top() + 168.0), vec2(340.0, 36.0))).layout(Layout::left_to_right(Align::Center)));
+        buttons.spacing_mut().item_spacing.x = 10.0;
+        if l.push(&mut buttons, Some(icon::OPEN), "Choose a file", &keys(&ctx, egui::Key::O), true, 200.0).clicked() {
+            self.pick(&ctx);
+        }
+        if l.push(&mut buttons, Some(icon::PHONE), "From a phone", "", false, 130.0).clicked() {
+            self.page = Page::Phone;
+        }
+        ui.add_space(28.0);
+        if self.set.recent.is_empty() {
+            // first start: what's going to happen, so nobody has to guess
+            let w = (ui.available_width() - 24.0) / 3.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                for (i, head, say) in [(icon::FIND, "It looks first", "What the app is made with, and which of its files are locked."), (icon::UNLOCKED, "Then it unlocks", "Only what passes every check gets saved, nothing that might be wrong."), (icon::CODE, "You read it", "Code, pictures and the rest, right in here or in a folder.")] {
+                    let (r, _) = ui.allocate_exact_size(vec2(w, 112.0), Sense::hover());
+                    l.icon(ui, r.min + vec2(12.0, 12.0), i, 22.0, l.accent_text());
+                    ui.painter().text(r.min + vec2(2.0, 30.0), egui::Align2::LEFT_TOP, head, l.bold_font(14.0), l.ink);
+                    let g = ui.painter().layout(say.into(), l.font(13.0), l.dim, w - 12.0);
+                    ui.painter().galley(r.min + vec2(2.0, 50.0), g, l.dim);
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(l.text("Everything stays on this computer.", 13.0).color(l.dim));
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.set_height(32.0);
+            ui.label(l.bold("Recent", 14.0));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| if l.quiet(ui, "Clear").on_hover_text("Only forgets them, the files stay").clicked() {
+                self.set.recent.clear();
+            });
+        });
+        ui.add_space(4.0);
+        ui.spacing_mut().item_spacing.y = 2.0;
+        let (mut open, mut forget) = (None, None);
+        for (i, f) in self.set.recent.iter().enumerate() {
+            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click());
+            let over = ui.rect_contains_pointer(r);
+            if over || resp.has_focus() {
+                ui.painter().rect_filled(r, l.round(12), l.press(ui, &resp, l.high));
+            }
+            l.ring(ui, r, &resp, l.round(12));
+            let box_ = Rect::from_center_size(pos2(r.left() + 28.0, r.center().y), vec2(36.0, 36.0));
+            let what = if f.gone { icon::GONE } else if f.made.starts_with("Unity") || f.made.starts_with("Godot") || f.made.starts_with("Cocos") { icon::CUBE } else if f.made.is_empty() { icon::APP } else { icon::ANDROID };
+            ui.painter().rect_filled(box_, l.round(12), if f.gone { l.high } else { look::mix(l.bg, l.accent, if l.dark { 0.2 } else { 0.11 }) });
+            l.icon(ui, box_.center(), what, 20.0, if f.gone { l.dim } else { l.accent_text() });
+            let text = |s: &str, bold: bool, c: Color32, w: f32| {
+                let mut job = egui::text::LayoutJob::simple_singleline(s.into(), if bold { l.bold_font(14.0) } else { l.font(12.5) }, c);
+                job.wrap = egui::text::TextWrapping::truncate_at_width(w);
+                ui.fonts(|f| f.layout_job(job))
+            };
+            let when = text(&ago(f.when), false, l.dim, 120.0);
+            let (x, w) = (r.left() + 58.0, r.width() - 58.0 - when.size().x - 48.0);
+            ui.painter().galley(pos2(x, r.top() + 8.0), text(&f.name(), true, if f.gone { l.dim } else { l.ink }, w), l.ink);
+            let folder = f.files.first().and_then(|p| p.parent()).map_or(String::new(), short);
+            let sub = if f.gone { format!("Not there anymore  ·  {folder}") } else { [&f.made, &f.went, &folder].into_iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join("  ·  ") };
+            ui.painter().galley(pos2(x, r.top() + 28.0), text(&sub, false, l.dim, w), l.dim);
+            if over {
+                let mut x = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_center_size(pos2(r.right() - 24.0, r.center().y), vec2(26.0, 26.0))));
+                if l.small(&mut x, icon::CLOSE, "Take it off this list").clicked() {
+                    forget = Some(i);
+                }
+            } else {
+                ui.painter().galley(pos2(r.right() - 14.0 - when.size().x, r.center().y - when.size().y / 2.0), when, l.dim);
+            }
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, !f.gone, format!("{}, {sub}", f.name())));
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !f.gone {
+                open = Some(f.files.clone());
+            }
+        }
+        if let Some(i) = forget {
+            self.set.recent.remove(i);
+        } else if let Some(f) = open {
+            self.open(f, &ctx);
+        }
+        ui.add_space(24.0);
+    }
+
+    /// over everything while a file is held above the window, dropping works on every page
+    fn drop_here(&self, ctx: &egui::Context) {
+        let t = ctx.animate_bool("drop".into(), ctx.input(|i| !i.raw.hovered_files.is_empty()));
+        if t > 0.0 {
+            let (l, p) = (self.look, ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, "drop".into())));
+            let r = ctx.screen_rect();
+            p.rect_filled(r, 0.0, l.bg.gamma_multiply(0.92 * t));
+            p.rect_stroke(r.shrink(14.0), l.round(24), egui::Stroke::new(2.0_f32, l.accent_text().gamma_multiply(t)), egui::StrokeKind::Inside);
+            p.text(r.center(), egui::Align2::CENTER_CENTER, "Let go to open it", l.bold_font(22.0), l.ink.gamma_multiply(t));
         }
     }
 
@@ -326,26 +444,46 @@ impl App {
             self.inside = files_in(&self.out);
         }
         let mut v = self.viewer.take().unwrap_or_else(|| Viewer::new(self.out.clone(), &self.inside, &run.got, &ctx));
+        self.remember(run, engine::State::Done);
         let (head, sub) = run.words(engine::State::Done, self.any_locked, self.inside.iter().map(|x| x.1).sum());
-        ui.horizontal(|ui| {
-            ui.set_height(54.0);
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(4, 0)).show(ui, |ui| ui.horizontal(|ui| {
+            ui.set_height(48.0);
+            ui.spacing_mut().item_spacing.x = 8.0;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if l.button(ui, "Save folder…", true, 0.0).clicked() {
+                if l.push(ui, Some(icon::SAVE), "Save folder…", "", true, 0.0).clicked() {
                     self.save();
                 }
                 if l.quiet(ui, "Log").clicked() {
                     v.log(&run.log, &ctx);
                 }
-                ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                    ui.add(egui::Label::new(l.bold(&format!("{}: {}", self.name(), head.to_lowercase()), 22.0)).truncate());
-                    let say = if self.note.is_empty() { l.text(&sub, 14.5).color(l.dim) } else { l.text(&self.note, 14.5).color(l.accent_text()) };
+                if let Some(p) = self.saved.as_ref().filter(|_| l.quiet(ui, "Show it").clicked()) {
+                    browse(&p.display().to_string());
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(l.bold(&self.name(), 16.0)).truncate());
+                    let (i, c) = if run.left > 0 { (icon::LOCKED, l.bad) } else if run.got.is_empty() { (icon::CHECK, l.accent_text()) } else { (icon::UNLOCKED, l.good) };
+                    l.chip(ui, i, &head, c).on_hover_text(&sub);
+                    let say = if self.note.is_empty() { l.text(&sub, 13.0).color(l.dim) } else { l.text(&self.note, 13.0).color(l.accent_text()) };
                     ui.add(egui::Label::new(say).truncate()).on_hover_text(&sub);
                 });
             });
-        });
-        ui.add_space(8.0);
+        }));
         v.show(ui, l);
         self.viewer = Some(v);
+    }
+
+    fn remember(&mut self, run: &engine::Run, state: engine::State) {
+        if let Some(r) = self.set.recent.iter_mut().find(|r| r.files == self.files) {
+            if !run.made().is_empty() {
+                r.made = run.made();
+            }
+            match state {
+                engine::State::Looked if r.went.is_empty() => r.went = if run.locked.is_empty() { "not locked" } else { "locked" }.into(),
+                engine::State::Done => r.went = run.words(state, true, 0).0.to_lowercase(),
+                engine::State::Failed => r.went = "couldn't unlock it".into(),
+                _ => {}
+            }
+        }
     }
 
     fn app(&mut self, ui: &mut Ui) {
@@ -353,21 +491,22 @@ impl App {
         let Some(run) = self.engine.as_ref().map(|e| e.now()) else { return };
         let ctx = ui.ctx().clone();
         ui.add_space(4.0);
-        ui.label(l.bold(&self.name(), 26.0));
+        ui.label(l.bold(&self.name(), 22.0));
         let more = if self.files.len() > 1 { format!("{} files", self.files.len()) } else { String::new() };
-        ui.label(l.text(&[run.made(), more].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(", "), 15.0).color(l.dim));
+        ui.label(l.text(&[run.made(), more].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(", "), 14.0).color(l.dim));
         ui.add_space(16.0);
 
         let state = run.state(self.unlocking);
         if state == engine::State::Looked {
             self.any_locked = !run.locked.is_empty();
         }
+        self.remember(&run, state);
         let (head, sub) = run.words(state, self.any_locked, self.inside.iter().map(|x| x.1).sum());
-        egui::Frame::new().fill(l.card).corner_radius(36.0).inner_margin(egui::Margin::symmetric(28, 26)).show(ui, |ui| {
+        l.card().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(l.bold(&head, 30.0));
+            ui.label(l.bold(&head, 20.0));
             ui.add_space(4.0);
-            ui.label(l.text(&sub, 16.0).color(l.dim));
+            ui.label(l.text(&sub, 14.0).color(l.dim));
             // only looking has no steps, and one that broke shows the furthest it got
             if self.unlocking && !run.steps.is_empty() && !run.plain {
                 let step = match state {
@@ -425,7 +564,7 @@ impl App {
             self.log = !self.log;
         }
         if self.log {
-            egui::Frame::new().fill(l.card).corner_radius(20.0).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
+            l.card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.add(egui::Label::new(RichText::new(&run.log).monospace().size(12.5).color(l.dim)).selectable(true).wrap());
             });
@@ -436,14 +575,14 @@ impl App {
     fn settings(&mut self, ui: &mut Ui) {
         let l = self.look;
         ui.add_space(4.0);
-        ui.label(l.bold("Settings", 32.0));
+        ui.label(l.bold("Settings", 22.0));
         ui.add_space(14.0);
         let card = |ui: &mut Ui, title: &str, about: &str, body: &mut dyn FnMut(&mut Ui)| {
-            egui::Frame::new().fill(l.card).corner_radius(28.0).inner_margin(egui::Margin::symmetric(22, 18)).show(ui, |ui| {
+            l.card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(l.bold(title, 18.0));
+                ui.label(l.bold(title, 14.0));
                 if !about.is_empty() {
-                    ui.label(l.text(about, 14.5).color(l.dim));
+                    ui.label(l.text(about, 13.0).color(l.dim));
                 }
                 ui.add_space(10.0);
                 body(ui);
@@ -470,6 +609,29 @@ impl App {
         };
         card(ui, concat!("unmeta ", env!("CARGO_PKG_VERSION")), &(about + "Only use it on apps you're allowed to look inside. Your files stay on this computer. unmeta is MIT, the emulator inside it (unicorn) is GPL 2, the fonts are Google Sans Flex and Code (OFL) and Hack (MIT), the icons are Phosphor (MIT)."), &mut |_| {});
     }
+}
+
+/// a folder the way people write it
+fn short(p: &Path) -> String {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+    match home.as_ref().and_then(|h| p.strip_prefix(h).ok()) {
+        Some(rest) => Path::new("~").join(rest).display().to_string(),
+        None => p.display().to_string(),
+    }
+}
+
+/// ctrl or the mac one, however this system writes it
+fn keys(ctx: &egui::Context, k: egui::Key) -> String {
+    ctx.format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, k))
+}
+
+/// the edge of a box with round corners, as points
+fn around(r: Rect, round: f32) -> Vec<egui::Pos2> {
+    let r2 = r.shrink(round);
+    let turn = |c: egui::Pos2, from: f32| (0..=8).map(move |i| c + round * egui::Vec2::angled((from + i as f32 / 8.0) * std::f32::consts::FRAC_PI_2));
+    let mut p: Vec<_> = turn(r2.right_bottom(), 0.0).chain(turn(r2.left_bottom(), 1.0)).chain(turn(r2.left_top(), 2.0)).chain(turn(r2.right_top(), 3.0)).collect();
+    p.push(p[0]);
+    p
 }
 
 /// opens a page in whatever browser they use
@@ -524,24 +686,35 @@ impl eframe::App for App {
             self.open(files, ctx);
             self.phone.clean(false);
         }
-        let fill = |c: Color32, x: i8, y: i8| egui::Frame::new().fill(c).inner_margin(egui::Margin::symmetric(x, y));
-        egui::SidePanel::left("side").exact_width(236.0).resizable(false).show_separator_line(false).frame(fill(self.look.bg, 14, 0)).show(ctx, |ui| self.side(ui));
-        egui::CentralPanel::default().frame(fill(self.look.bg, 16, 16)).show(ctx, |ui| match self.page {
-            Page::Home => self.home(ui),
-            p => {
-                let run = self.engine.as_ref().map(|e| e.now()).filter(|r| p == Page::App && r.state(self.unlocking) == engine::State::Done);
-                if let Some(run) = run {
-                    return self.done(ui, &run);
-                }
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.set_max_width(ui.available_width().min(760.0));
-                    match p {
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O)) {
+            self.pick(ctx);
+        }
+        let l = self.look;
+        let fill = |x: i8, y: i8| egui::Frame::new().fill(l.bg).inner_margin(egui::Margin::symmetric(x, y));
+        egui::SidePanel::left("side").exact_width(72.0).resizable(false).show_separator_line(false).frame(fill(8, 0)).show(ctx, |ui| self.side(ui));
+        let run = self.engine.as_ref().filter(|_| self.page == Page::App).map(|e| e.now()).filter(|r| r.state(self.unlocking) == engine::State::Done);
+        let edge = if run.is_some() { fill(8, 8) } else { fill(24, 0) };
+        egui::CentralPanel::default().frame(edge).show(ctx, |ui| {
+            if let Some(run) = run {
+                return self.done(ui, &run);
+            }
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                // in the middle, a wide window would have it all stuck to the left
+                let wide = ui.available_width();
+                let at = Rect::from_min_size(ui.cursor().min + vec2(((wide - 760.0) / 2.0).max(0.0), 0.0), vec2(wide.min(760.0), ui.available_height()));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| {
+                    if self.page != Page::Home {
+                        ui.add_space(20.0);
+                    }
+                    match self.page {
+                        Page::Home => self.home(ui),
                         Page::App => self.app(ui),
-                        Page::Phone => self.phone.show(ui, self.look),
-                        _ => self.settings(ui),
+                        Page::Phone => self.phone.show(ui, l),
+                        Page::Settings => self.settings(ui),
                     }
                 });
-            }
+            });
         });
+        self.drop_here(ctx);
     }
 }
