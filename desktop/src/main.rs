@@ -468,7 +468,7 @@ impl App {
             Some(Err(_)) => "Couldn't check for a newer one. ".into(),
             None => String::new(),
         };
-        card(ui, concat!("unmeta ", env!("CARGO_PKG_VERSION")), &(about + "Only use it on apps you're allowed to look inside. Your files stay on this computer. unmeta is MIT, the emulator inside it (unicorn) is GPL 2, the fonts are Google Sans Flex (OFL) and Hack (MIT)."), &mut |_| {});
+        card(ui, concat!("unmeta ", env!("CARGO_PKG_VERSION")), &(about + "Only use it on apps you're allowed to look inside. Your files stay on this computer. unmeta is MIT, the emulator inside it (unicorn) is GPL 2, the fonts are Google Sans Flex and Code (OFL) and Hack (MIT), the icons are Phosphor (MIT)."), &mut |_| {});
     }
 }
 

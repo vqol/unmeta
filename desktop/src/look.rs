@@ -30,14 +30,17 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 }
 
 const BOLD: &str = "bold";
+const ICONS: &str = "icons";
 
 pub fn fonts(ctx: &egui::Context) {
     let mut f = egui::FontDefinitions::default();
-    for (name, bytes) in [("regular", &include_bytes!("../assets/regular.ttf")[..]), (BOLD, &include_bytes!("../assets/bold.ttf")[..])] {
+    for (name, bytes) in [("regular", &include_bytes!("../assets/regular.ttf")[..]), (BOLD, &include_bytes!("../assets/bold.ttf")[..]), ("code", &include_bytes!("../assets/code.ttf")[..]), (ICONS, &include_bytes!("../assets/icons.ttf")[..])] {
         f.font_data.insert(name.into(), Arc::new(egui::FontData::from_static(bytes)));
     }
     let rest = f.families[&FontFamily::Proportional].clone();
     f.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "regular".into());
+    f.families.get_mut(&FontFamily::Monospace).unwrap().insert(0, "code".into());
+    f.families.insert(FontFamily::Name(ICONS.into()), vec![ICONS.into()]);
     f.families.insert(FontFamily::Name(BOLD.into()), [vec![BOLD.to_string()], rest].concat());
     ctx.set_fonts(f);
 }
