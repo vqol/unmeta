@@ -8,6 +8,7 @@ use crate::godot::{self, Blob, Pack};
 use crate::cipher::{Cipher, Mode, Sample};
 use crate::keys::{self, unbase64};
 use crate::proof::familiar;
+use crate::threads::workers;
 use crate::{elf::Elf, emu::Emu};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -131,11 +132,12 @@ pub fn text_key(b: &[u8; 16]) -> [u8; 16] {
     std::array::from_fn(|i| if i < n { b[i] } else { 0 })
 }
 
-/// tries every key on every cpu core til one opens a sample. part = where this is in the whole search, and how much of it
+/// tries every key til one opens a sample, on a few cores at once. more than one fits? then it's the first of them, no matter
+/// who was quickest. part = where this is in the whole search, and how much of it
 fn hunt<T: Sync>(keys: &[T], stop: Instant, part: (f32, f32), test: &(dyn Fn(&T) -> Option<Key> + Sync)) -> Option<Key> {
-    let (next, done, hit) = (AtomicUsize::new(0), AtomicBool::new(false), Mutex::new(None));
+    let (next, done, hits) = (AtomicUsize::new(0), AtomicBool::new(false), Mutex::new(vec![]));
     std::thread::scope(|s| {
-        for _ in 0..std::thread::available_parallelism().map_or(2, |n| n.get()) {
+        for _ in 0..workers() {
             s.spawn(|| loop {
                 let at = next.fetch_add(256, Relaxed);
                 if at >= keys.len() || done.load(Relaxed) || Instant::now() > stop {
@@ -143,13 +145,14 @@ fn hunt<T: Sync>(keys: &[T], stop: Instant, part: (f32, f32), test: &(dyn Fn(&T)
                 }
                 crate::at(2, part.0 + part.1 * at as f32 / keys.len() as f32, format_args!("trying key {at} of {}", keys.len()));
                 if let Some(k) = keys[at..keys.len().min(at + 256)].iter().find_map(test) {
+                    // whoever has keys from before this one still goes through all of theirs
                     done.store(true, Relaxed);
-                    *hit.lock().unwrap() = Some(k);
+                    hits.lock().unwrap().push((at, k));
                 }
             });
         }
     });
-    hit.into_inner().unwrap()
+    hits.into_inner().unwrap().into_iter().min_by_key(|x| x.0).map(|x| x.1)
 }
 
 /// a lib without its code. no sections (some protectors wipe them) = all of it
@@ -645,5 +648,29 @@ impl<W: Write> Zip<W> {
         end.extend([0, 0]);
         self.put(&end)?;
         self.w.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// two keys that both open it: always the first one, also when the other one's found way sooner
+    #[test]
+    fn first_key_wins() {
+        let keys: Vec<u32> = (0..2000).collect();
+        let key = |n: u32| Key::Xxtea { key: u128::from(n).to_le_bytes(), tag: vec![] };
+        let test = |k: &u32| match k {
+            // time enough for every other core to get to the second one
+            10 => {
+                std::thread::sleep(Duration::from_millis(30));
+                Some(key(10))
+            }
+            300 => Some(key(300)),
+            _ => None,
+        };
+        for _ in 0..5 {
+            assert_eq!(hunt(&keys, Instant::now() + Duration::from_secs(60), (0.0, 1.0), &test), Some(key(10)));
+        }
     }
 }
