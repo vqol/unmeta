@@ -28,8 +28,8 @@ impl<'a> Scouts<'a> {
     fn one(&self, emu: &mut Emu) -> bool {
         let i = self.next.fetch_add(1, Relaxed);
         let Some(f) = self.list.get(i) else { return false };
-        let r = emu.asks(*f).map_or(BROKE, |x| if x { YES } else { NO });
-        self.said[i].store(r, Release);
+        let mut answer = Answer(&self.said[i], BROKE);
+        answer.1 = emu.asks(*f).map_or(BROKE, |x| if x { YES } else { NO });
         true
     }
 
@@ -68,11 +68,38 @@ impl<'a> Scouts<'a> {
     }
 }
 
+/// a thread that crashes still has to say something, else everybody waits for it forever
+struct Answer<'a>(&'a AtomicU8, u8);
+
+impl Drop for Answer<'_> {
+    fn drop(&mut self) {
+        self.0.store(self.1, Release);
+    }
+}
+
 /// whatever way this ends, the others have to stop too
 pub struct Stop<'s, 'a>(pub &'s Scouts<'a>);
 
 impl Drop for Stop<'_, '_> {
     fn drop(&mut self) {
         self.0.stop.store(true, Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_crash_is_an_answer() {
+        let said = AtomicU8::new(0);
+        std::thread::scope(|s| {
+            let t = s.spawn(|| {
+                let _answer = Answer(&said, BROKE);
+                std::panic::resume_unwind(Box::new(()));
+            });
+            assert!(t.join().is_err());
+        });
+        assert_eq!(said.load(Acquire), BROKE);
     }
 }
