@@ -84,8 +84,7 @@ pub enum Kind {
 }
 
 pub fn op_name(op: u8) -> &'static str {
-    // the listing calls that one shl
-    if op == 0xdf { "xor-int/lit8" } else { OPS[op as usize].0 }
+    OPS[op as usize].0
 }
 
 pub fn kind(op: u8) -> Option<Kind> {

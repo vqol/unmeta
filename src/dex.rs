@@ -337,17 +337,17 @@ impl<'a> Dex<'a> {
             F::F45cc => {
                 // invoke-polymorphic: like 35c but a method and a proto
                 let (count, g) = (bn, a);
-                let w = unit(3);
+                let w = unit(2);
                 let regs = [w & 0xf, w >> 4 & 0xf, w >> 8 & 0xf, w >> 12 & 0xf, g];
                 let list = regs.iter().take(count as usize).map(|v| format!("v{v}")).collect::<Vec<_>>().join(", ");
-                let v = format!("{name} {{{list}}}, {}, {}", self.method(unit(1)), self.proto(unit(2)));
+                let v = format!("{name} {{{list}}}, {}, {}", self.method(unit(1)), self.proto(unit(3)));
                 *pc += 4;
                 v
             }
             F::F4rcc => {
-                let (count, first) = (aa, unit(3));
+                let (count, first) = (aa, unit(2));
                 let list = (0..count).map(|k| format!("v{}", first + k)).collect::<Vec<_>>().join(", ");
-                let v = format!("{name} {{{list}}}, {}, {}", self.method(unit(1)), self.proto(unit(2)));
+                let v = format!("{name} {{{list}}}, {}, {}", self.method(unit(1)), self.proto(unit(3)));
                 *pc += 4;
                 v
             }
@@ -467,7 +467,7 @@ pub const OPS: [(&str, F); 256] = {
         0xbb "add-long/2addr" F12x, 0xbc "sub-long/2addr" F12x, 0xbd "mul-long/2addr" F12x, 0xbe "div-long/2addr" F12x, 0xbf "rem-long/2addr" F12x, 0xc0 "and-long/2addr" F12x, 0xc1 "or-long/2addr" F12x, 0xc2 "xor-long/2addr" F12x, 0xc3 "shl-long/2addr" F12x, 0xc4 "shr-long/2addr" F12x, 0xc5 "ushr-long/2addr" F12x,
         0xc6 "add-float/2addr" F12x, 0xc7 "sub-float/2addr" F12x, 0xc8 "mul-float/2addr" F12x, 0xc9 "div-float/2addr" F12x, 0xca "rem-float/2addr" F12x, 0xcb "add-double/2addr" F12x, 0xcc "sub-double/2addr" F12x, 0xcd "mul-double/2addr" F12x, 0xce "div-double/2addr" F12x, 0xcf "rem-double/2addr" F12x,
         0xd0 "add-int/lit16" F22s, 0xd1 "rsub-int" F22s, 0xd2 "mul-int/lit16" F22s, 0xd3 "div-int/lit16" F22s, 0xd4 "rem-int/lit16" F22s, 0xd5 "and-int/lit16" F22s, 0xd6 "or-int/lit16" F22s, 0xd7 "xor-int/lit16" F22s,
-        0xd8 "add-int/lit8" F22b, 0xd9 "rsub-int/lit8" F22b, 0xda "mul-int/lit8" F22b, 0xdb "div-int/lit8" F22b, 0xdc "rem-int/lit8" F22b, 0xdd "and-int/lit8" F22b, 0xde "or-int/lit8" F22b, 0xdf "shl-int/lit8" F22b, 0xe0 "shl-int/lit8" F22b, 0xe1 "shr-int/lit8" F22b, 0xe2 "ushr-int/lit8" F22b,
+        0xd8 "add-int/lit8" F22b, 0xd9 "rsub-int/lit8" F22b, 0xda "mul-int/lit8" F22b, 0xdb "div-int/lit8" F22b, 0xdc "rem-int/lit8" F22b, 0xdd "and-int/lit8" F22b, 0xde "or-int/lit8" F22b, 0xdf "xor-int/lit8" F22b, 0xe0 "shl-int/lit8" F22b, 0xe1 "shr-int/lit8" F22b, 0xe2 "ushr-int/lit8" F22b,
         0xfa "invoke-polymorphic" F45cc, 0xfb "invoke-polymorphic/range" F4rcc,
         0xfc "invoke-custom" F35c(RM), 0xfd "invoke-custom/range" F3rc(RM), 0xfe "const-method-handle" F21c(Ref::Other), 0xff "const-method-type" F21c(Ref::Other),
     }
@@ -507,6 +507,11 @@ mod tests {
         assert!(line(&d, &[0x1070, 0, 0]).starts_with("invoke-direct {v0}, "));
         // branch target is relative to the instruction, written as an absolute offset
         assert_eq!(line(&d, &[0x0128]), "goto 0001");
+        assert_eq!(line(&d, &[0x01df, 0x0502]), "xor-int/lit8 v1, v2, #5");
+        // registers come before the proto in these two
+        let d = Dex { types: vec![0], protos: vec![(0, 0, 0)], ..d };
+        assert_eq!(line(&d, &[0x20fa, 0, 0x0043, 0]), "invoke-polymorphic {v3, v4}, hi.hi:()hi, ()hi");
+        assert_eq!(line(&d, &[0x02fb, 0, 3, 0]), "invoke-polymorphic/range {v3, v4}, hi.hi:()hi, ()hi");
     }
 
     // hostile input: a truncated or random "dex" must give nothing or a listing, never a panic or a hang
