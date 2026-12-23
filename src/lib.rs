@@ -521,6 +521,8 @@ pub fn run(mut args: Vec<String>) {
                 match getters::ask(&e, &meta, f, shortcut, stop) {
                     Ok(s) => {
                         println!("v{}, opened bit by bit with the game's own funcs", s.version);
+                        // constants and attributes are just bytes, a layer that's still on those wouldn't fail any check
+                        println!("  careful: that way is new. every check fits, but nothing can check what's in the constants and attributes");
                         let more = save(out, &s, &s.bytes, &so, &apks, stop, verbose);
                         println!("ok, {} checks passed{more} in {:.2}s -> {}", s.checks, t0.elapsed().as_secs_f32(), out);
                         return;
