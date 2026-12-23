@@ -49,19 +49,37 @@ do { n = owner.TakeDamage(n); } while (n > 5); return n;
 
 int Last(int want)
 for (int i = coins.Length - 1; i >= 0; i--) if (coins[i] == want) return i; return -1;
+
+class Coin { int worth; Coin next; public bool Rare { get; } int[] marks; float weight = 1.5f;
+Coin(int worth) { this.worth = worth; }
+int Worth { get { return worth * 2; } get { return worth * 2; } set { worth = value + 1; } }
+
+class Purse : Coin { Coin[] coins; Coin best; string note = "boss"; int full;
+Purse(int size) : base(size) { coins = new Coin[size]; }
+void Add(int worth) { Coin c = new Coin(worth); c.Worth = 3; best = c; }
+int Both(Coin c) { return c.Worth + get_Lucky(3); }
+int get_Lucky(int n) { return full * n; }   // not a property, somebody just called it that
+bool Rich(Coin c) { return c.Rare && best.Rare; }
 '''
-VOID, INT, STR, BOOL, FLOAT, INTS, LONG, SINT, ENEMIES = 60, 61, 62, 71, 72, 73, 74, 75, 76
-PLAYER, ENEMY, BAG, STATS, SHOP = 30, 31, 33, 34, 35   # every 5th type is a struct
-P, E, B, S = 120, 124, 132, 140      # their first methods. each has 4, with one thing they take
-names = {'Type30': 'Player', 'Type31': 'Enemy', 'Type33': 'Bag', 'Type34': 'Stats', 'Type35': 'Shop', 'Assembly0.dll': 'mscorlib.dll', 'Assembly1.dll': 'Assembly-CSharp.dll', 'Assembly2.dll': 'UnityEngine.CoreModule.dll'}
-returns, params, fields, flags = {}, {}, {}, {}
-def method(i, name, back, arg, kind, static=False):
-    names[f'Method{i}'] = name; returns[i] = back; names[f'param{90 + i}'] = arg; params[90 + i] = kind; flags[i] = 0x16 if static else 6
+VOID, INT, STR, BOOL, FLOAT, INTS, LONG, SINT, ENEMIES, COINS = 60, 61, 62, 71, 72, 73, 74, 75, 76, 77
+OBJECT, PLAYER, ENEMY, BAG, STATS, SHOP, COIN, PURSE = 2, 30, 31, 33, 34, 35, 36, 37   # every 5th type is a struct
+P, E, B, S, C, U = 120, 124, 132, 140, 144, 148      # their first methods. each has 4, with one thing they take
+names = {'Type30': 'Player', 'Type31': 'Enemy', 'Type33': 'Bag', 'Type34': 'Stats', 'Type35': 'Shop', 'Type36': 'Coin', 'Type37': 'Purse', 'Type2': 'Object', 'Method8': '.ctor', 'Assembly0.dll': 'mscorlib.dll', 'Assembly1.dll': 'Assembly-CSharp.dll', 'Assembly2.dll': 'UnityEngine.CoreModule.dll'}
+returns, params, fields, flags, takes = {8: VOID}, {}, {}, {}, {8: 0}
+def method(i, name, back, arg=None, kind=0, static=False):
+    names[f'Method{i}'] = name; returns[i] = back
+    if not arg: takes[i] = 0; return
+    names[f'param{90 + i}'] = arg; params[90 + i] = kind; flags[i] = 0x16 if static else 6
 def field(i, name, kind): names[f'field{i}'] = name; fields[i] = kind
 method(P, 'TakeDamage', INT, 'amount', INT); method(P + 1, 'Attack', VOID, 'power', INT); method(P + 2, 'Total', INT, 'start', INT); method(P + 3, 'IsAlive', BOOL, 'p', PLAYER, True)
 method(E, 'Hit', INT, 'damage', INT); method(E + 1, 'Title', STR, 'n', INT); method(E + 2, 'Move', VOID, 'by', FLOAT); method(E + 3, 'Power', INT, 'n', INT)
 method(B, 'Find', INT, 'want', INT); method(B + 1, 'Fill', VOID, 'with', INT); method(B + 2, 'Digits', INT, 'n', INT); method(B + 3, 'HitAll', VOID, 'power', INT)
 method(S, 'Weak', INT, 'most', INT); method(S + 1, 'Rows', VOID, 'n', INT); method(S + 2, 'Wait', INT, 'n', INT); method(S + 3, 'Last', INT, 'want', INT)
+method(C, '.ctor', VOID, 'worth', INT); method(C + 1, 'get_Worth', INT); method(C + 2, 'set_Worth', VOID, 'value', INT); method(C + 3, 'get_Rare', BOOL)
+method(U, '.ctor', VOID, 'size', INT); method(U + 1, 'Add', VOID, 'worth', INT); method(U + 2, 'Both', INT, 'c', COIN); method(U + 3, 'get_Lucky', INT, 'n', INT)
+names.update(Prop29='Worth', Prop30='Rare')
+for k, f in enumerate([('worth', INT), ('next', COIN), ('<Rare>k__BackingField', BOOL), ('marks', INTS), ('weight', FLOAT)]): field(180 + k, *f)
+for k, f in enumerate([('coins', COINS), ('best', COIN), ('note', STR), ('full', INT), ('empty', INT)]): field(185 + k, *f)
 for t in 33, 35:
     for k, f in enumerate([('coins', INTS), ('enemies', ENEMIES), ('owner', PLAYER), ('left', INT), ('open', BOOL)]): field(t * 5 + k, *f)
 for k, f in enumerate([('health', INT), ('speed', FLOAT), ('name', STR), ('target', ENEMY), ('scores', INTS)]): field(150 + k, *f)
@@ -88,6 +106,13 @@ __attribute__((noinline, noreturn)) void null_error(void) { __asm__ volatile("br
 __attribute__((noinline, noreturn)) void range_error(void) { __asm__ volatile("brk 2"); __builtin_unreachable(); }
 static inline void check(void *p) { if (!p) null_error(); }
 static inline void inside(int i, u64 max) { if ((unsigned)i >= (unsigned)max) range_error(); }
+typedef struct Coin { HEAD int worth; struct Coin *next; char rare; Ints *marks; float weight; } Coin;
+typedef struct { HEAD void *bounds; u64 max; Coin *items[1]; } Coins; typedef struct { Coin up; Coins *coins; Coin *best; String *note; int full, empty; } Purse;
+Class *volatile coin_class = SLOT(1, 36), *volatile coins_class = SLOT(1, 77);
+__attribute__((noinline)) void *make_object(Class *k) { void *o; __asm__ volatile("mov %0, %1" : "=r"(o) : "r"(k) : "memory"); return o; }
+__attribute__((noinline)) void *make_list(Class *k, unsigned n) { void *o; __asm__ volatile("add %0, %1, %w2, uxtw" : "=r"(o) : "r"(k), "r"(n) : "memory"); return o; }
+#define SETUP(...) static char ready; if (!ready) { __VA_ARGS__; ready = 1; }
+E void m8(void *this, void *method); E void m144(Coin *this, int worth, void *method); E int m145(Coin *this, void *method); E void m146(Coin *this, int value, void *method); E int m151(Purse *this, int n, void *method);
 E int m124(Enemy *this, int damage, void *method); E int m120(Player *this, int amount, void *method);
 '''
 code = {
@@ -108,9 +133,18 @@ code = {
  S + 1: 'E void m141(Bag *this, int n, void *method) { int i = 0; goto check; body: { int j = 0; goto check2; body2: { Player *o = this->owner; check(o); m120(o, j, 0); } j = j + 1; check2: if (j < i) goto body2; } i = i + 1; check: if (i < n) goto body; }',
  S + 2: 'E int m142(Bag *this, int n, void *method) { again: { Player *o = this->owner; check(o); n = m120(o, n, 0); } if (n > 5) goto again; return n; }',
  S + 3: 'E int m143(Bag *this, int want, void *method) { Ints *a = this->coins; check(a); int i = (int)a->max - 1; goto check; body: { Ints *a = this->coins; check(a); inside(i, a->max); if (a->items[i] != want) goto next; return i; } next: i = i - 1; check: if (i >= 0) goto body; return -1; }',
+ 8: 'E __attribute__((noinline)) void m8(void *this, void *method) { __asm__ volatile("" :: "r"(this)); }',
+ C: 'E void m144(Coin *this, int worth, void *method) { this->weight = 1.5f; m8(this, 0); this->worth = worth; }',
+ C + 1: 'E int m145(Coin *this, void *method) { return this->worth * 2; }',
+ C + 2: 'E void m146(Coin *this, int value, void *method) { this->worth = value + 1; }',
+ C + 3: 'E char m147(Coin *this, void *method) { return this->rare; }',
+ U: 'E void m148(Purse *this, int size, void *method) { SETUP(set_up(&coins_class); set_up(&text4)) this->note = text4; m144(&this->up, size, 0); this->coins = make_list(coins_class, size); }',
+ U + 1: 'E void m149(Purse *this, int worth, void *method) { SETUP(set_up(&coin_class)) Coin *c = make_object(coin_class); check(c); m144(c, worth, 0); check(c); m146(c, 3, 0); this->best = c; }',
+ U + 2: 'E int m150(Purse *this, Coin *c, void *method) { check(c); int n = m145(c, 0); return n + m151(this, 3, 0); }',
+ U + 3: 'E int m151(Purse *this, int n, void *method) { return this->full * n; }',
 }
 if __name__ == '__main__':
     out, ver = sys.argv[1:3]; here = os.path.dirname(os.path.abspath(__file__)); how = out + '/game.json'
-    json.dump(dict(names=names, returns=returns, params=params, fields=fields, flags={**flags, 'cc': '-Os -fno-strict-aliasing'}, bits={STATS: 1}, text={3: 'the "big" boss', 4: 'boss'}, before=before, code=code,
-        offsets={PLAYER: [16, 20, 24, 32, 40], ENEMY: [16, 20, 24, 32, 52], STATS: [16, 20, 24, 28, 32], 32: [0, 16, 24, 32, 40], BAG: [16, 24, 32, 40, 44], SHOP: [16, 24, 32, 40, 44]}, sizes={STATS: 36, PLAYER: 48, ENEMY: 56, BAG: 48, SHOP: 48}), open(how, 'w'))
+    json.dump(dict(names=names, returns=returns, params=params, fields=fields, flags={**flags, 'cc': '-Os -fno-strict-aliasing'}, takes=takes, props={COIN: 2, 0: 29}, getters={29: 1, 30: 3}, setters={29: 2}, parents={COIN: 68, PURSE: COIN}, kinds={OBJECT: 0x1c}, bits={STATS: 1}, text={3: 'the "big" boss', 4: 'boss'}, before=before, code=code,
+        offsets={PLAYER: [16, 20, 24, 32, 40], ENEMY: [16, 20, 24, 32, 52], STATS: [16, 20, 24, 28, 32], 32: [0, 16, 24, 32, 40], BAG: [16, 24, 32, 40, 44], SHOP: [16, 24, 32, 40, 44], COIN: [16, 24, 32, 40, 48], PURSE: [56, 64, 72, 80, 84]}, sizes={STATS: 36, PLAYER: 48, ENEMY: 56, BAG: 48, SHOP: 48, COIN: 56, PURSE: 88}), open(how, 'w'))
     subprocess.check_call([sys.executable, here + '/clean.py', out + '/game.dat', ver, how]); subprocess.check_call([sys.executable, here + '/link.py', out, ver, how])

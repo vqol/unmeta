@@ -114,6 +114,7 @@ public class unmeta_ghidra extends GhidraScript {
             Address at = base.add(Long.parseLong(l[1]));
             DataType t = pointer(VoidDataType.dataType);
             if (l[2].startsWith("str_")) t = type("t");
+            // arr_a5 = the class of int[]. nobody looks inside of that one
             else if (l[2].startsWith("cls_")) {
                 // il2cpp's own thing about a class: where its statics are, and if it's set up
                 String of = l[2].substring(4);

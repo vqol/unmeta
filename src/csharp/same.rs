@@ -49,13 +49,19 @@ impl Names for Fake {
         Some((format!("field{i}"), of.into(), 33, false))
     }
     fn method(&self, i: u32) -> Option<Method> {
-        Some(Method { name: format!("Method{i}"), owner: 30, fixed: false, takes: 1, back: "5".into() })
+        Some(Method { name: format!("Method{i}"), owner: 30, fixed: false, takes: 1, kinds: vec![], back: "5".into(), open: false })
     }
     fn param(&self, i: u32) -> Option<(String, String)> {
         Some((format!("param{i}"), "5".into()))
     }
     fn class(&self, i: u32) -> Option<String> {
         Some(format!("Type{i}"))
+    }
+    fn comes_from(&self, _: u32, _: u32) -> bool {
+        false
+    }
+    fn is_object(&self, _: u32) -> bool {
+        false
     }
     fn text(&self, _: u32) -> Option<String> {
         None
@@ -491,7 +497,7 @@ fn break_it(b: &mut Vec<S>, s: &mut u64) {
 const MORE: &str = include_str!("../../tests/fake/loops.txt");
 
 fn text(b: &[S], kinds: &HashMap<String, String>) -> String {
-    let mut w = Work { n: &Fake, kinds: kinds.clone(), odd: BTreeSet::new(), taken: HashSet::new(), class: 33, given: HashSet::new() };
+    let mut w = Work { n: &Fake, kinds: kinds.clone(), odd: BTreeSet::new(), taken: HashSet::new(), class: 33, given: HashSet::new(), me: None };
     let mut out = String::new();
     w.lines(b, 0, &HashMap::new(), &mut out);
     out
@@ -511,7 +517,7 @@ fn does_the_same_as_before() {
             for _ in 0..mistakes % 4 {
                 break_it(&mut b, &mut s);
             }
-            let mut w = Work { n: &Fake, kinds: kinds.clone(), odd: BTreeSet::new(), taken: HashSet::new(), class: 33, given: given.clone() };
+            let mut w = Work { n: &Fake, kinds: kinds.clone(), odd: BTreeSet::new(), taken: HashSet::new(), class: 33, given: given.clone(), me: None };
             let mut new = b.clone();
             w.clean(&mut new);
             changed += (new != b) as usize;

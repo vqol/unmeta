@@ -41,13 +41,14 @@ S['lit'] = lit
 S['litdata'] = litdata if V >= 38 else litdata + b'\0' * (-len(litdata) % 4)
 S['strings'] = None
 S['events'] = rows(NE, lambda i: [s(f'Event{i}'), (1, TY), (0, ME), (0, ME), (-1, ME), attr, (0x14000001 + i, 4)])
-S['props'] = rows(NPR, lambda i: [s(f'Prop{i}'), (0, ME), (-1, ME), (0, 4), attr, (0x17000001 + i, 4)])
+S['props'] = rows(NPR, lambda i: [s(f'Prop{i}'), (get('getters', i, 0), ME), (get('setters', i, -1), ME), (0, 4), attr, (0x17000001 + i, 4)])
 own = {k: share(n, NT) for k, n in dict(f=NF, m=NM, e=NE, p=NPR, n=NNT, i=NI, v=NV, o=NIO).items()}
+if 'props' in O: own['p'] = [(sum(O['props'].get(str(k), 0) for k in range(i)), O['props'].get(str(i), 0)) for i in range(NT)]
 powner, mowner = share(NP, NM), [i for i, (_, n) in enumerate(own['m']) for _ in range(n)]
 gmethod = {4: 2, 5: 3, 100: 4, 101: 5}   # methods 0-7 are on the two generic types
 S['methods'] = rows(NM, lambda i: [s(f'Method{i}'), (mowner[i], TD), (get('returns', i, i % 72), TY),   # types 60+ are the odd ones, see link.py
     (0x08000000, 4, V >= 31), (powner[i][0], PA), attr, (gmethod.get(i, -1), GC),
-    *[(-1, 4, V <= 24.1)] * 3, *rgctx, (0x06000001 + i, 4), (get('flags', i, 6), 2), (0, 2), (0xffff, 2), (powner[i][1], 2)])
+    *[(-1, 4, V <= 24.1)] * 3, *rgctx, (0x06000001 + i, 4), (get('flags', i, 6), 2), (0, 2), (0xffff, 2), (get('takes', i, powner[i][1]), 2)])
 S['pdefault'] = rows(NPD, lambda i: [(i * 3, PA), (1, TY), (i * 4, DV)])
 S['fdefault'] = rows(NFD, lambda i: [(i * 5, FI), (1, TY), (48 + i * 4, DV)]) + (row((-1, FI), (-1, TY), (116, DV)) if FILE == 106 else b'')
 S['defaults'] = rows(29, lambda i: [(0x9E3779B9 * (i + 1), 4)])
@@ -61,7 +62,7 @@ S['nested'] = rows(NNT, lambda i: [(40 + i, 4)])
 S['ifaces'] = rows(NI, lambda i: [(i + 1, TY)])
 S['vtable'] = rows(NV, lambda i: [(0x60000001 + i * 2, 4)])
 S['ioffsets'] = rows(NIO, lambda i: [(i + 1, TY), (i, 4)])
-S['types'] = rows(NT, lambda i: [s(f'Type{i}'), s('Fake.Space'), attr, (i, TY), (i, 4, V <= 24.4), (-1, TY), (0, TY), (-1, 4, V <= 31), *rgctx, (i if i < 2 else -1, GC),
+S['types'] = rows(NT, lambda i: [s(f'Type{i}'), s('Fake.Space'), attr, (i, TY), (i, 4, V <= 24.4), (-1, TY), (get('parents', i, 0), TY), (-1, 4, V <= 31), *rgctx, (i if i < 2 else -1, GC),
     (1, 4), *[(own[k][i][0], w) for k, w in zip('fmepnivo', (FI, ME, EV, PR, NE_, IF, 4, IF))], *[(own[k][i][1], 2) for k in 'mpfenvio'],
     (get('bits', i, 0), 4), (0x02000001 + i, 4)])
 if V <= 24.1: S['rgctx'] = b''

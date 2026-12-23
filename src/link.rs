@@ -143,8 +143,9 @@ impl csharp::Names for Linked<'_> {
         Some((self.s.string(name), self.letter(of), owner, self.bits(of) & 0x10 != 0))
     }
     fn method(&self, i: u32) -> Option<csharp::Method> {
-        let [name, owner, flags, takes, back] = self.s.row("methods", i, ["name", "owner", "flags", "paramCount", "return"])?;
-        Some(csharp::Method { name: self.s.string(name), owner, fixed: flags & 0x10 != 0, takes: takes as usize, back: self.letter(back) })
+        let [name, owner, flags, takes, back, p0] = self.s.row("methods", i, ["name", "owner", "flags", "paramCount", "return", "params"])?;
+        let kinds = (0..takes).map_while(|k| self.s.row("parameters", p0.checked_add(k)?, ["type"])).map(|r| self.letter(r[0])).collect();
+        Some(csharp::Method { name: self.s.string(name), owner, fixed: flags & 0x10 != 0, takes: takes as usize, kinds, back: self.letter(back), open: flags & 0x40 != 0 })
     }
     fn param(&self, i: u32) -> Option<(String, String)> {
         let [name, of] = self.s.row("parameters", i, ["name", "type"])?;
@@ -155,6 +156,25 @@ impl csharp::Names for Linked<'_> {
     }
     fn text(&self, i: u32) -> Option<String> {
         String::from_utf8(self.s.literal(i as usize).to_vec()).ok()
+    }
+    fn comes_from(&self, a: u32, b: u32) -> bool {
+        let mut at = a;
+        // a broken file could go in circles
+        for _ in 0..32 {
+            let Some(up) = self.s.row("typeDefinitions", at, ["parent"]).filter(|r| r[0] != NONE) else { return false };
+            if self.is_object(b) && self.bits(up[0]) >> 16 & 0xff == 0x1c {
+                return true;
+            }
+            match self.class_of(up[0]) {
+                Some(p) if p == b => return true,
+                Some(p) => at = p,
+                None => return false,
+            }
+        }
+        false
+    }
+    fn is_object(&self, i: u32) -> bool {
+        self.s.row("typeDefinitions", i, ["byval"]).is_some_and(|r| self.bits(r[0]) >> 16 & 0xff == 0x1c)
     }
     fn spell(&self, l: &str) -> Option<String> {
         let (c, rest) = (l.chars().next()?, l.get(1..)?);
@@ -286,7 +306,7 @@ impl Linked<'_> {
         for [image, first, n] in self.s.rows("images", ["name", "types", "typeCount"]) {
             let _ = writeln!(out, "// {}", self.s.string(image));
             for i in (0..n).map_while(|k| first.checked_add(k)) {
-                let Some(c) = self.class(i, &|_| None, false) else { break };
+                let Some(c) = self.class(i, None) else { break };
                 let _ = write!(out, "\n{c}");
             }
             out.push('\n');
@@ -294,9 +314,10 @@ impl Linked<'_> {
         out
     }
 
-    /// body = what goes in a method, if somebody knows
-    fn class(&self, i: u32, body: &dyn Fn(u32) -> Option<String>, near: bool) -> Option<String> {
+    /// code = what goes in every method, if somebody knows
+    fn class(&self, i: u32, code: Option<&HashMap<u32, Code>>) -> Option<String> {
         // Fake.Space.Player is just Player when it's in a file of its own
+        let near = code.is_some();
         let say = |n: String| if near { short(&n) } else { n };
         let s = self.s;
         let mut out = String::new();
@@ -306,25 +327,41 @@ impl Linked<'_> {
         let _ = writeln!(out, "{}{}{what} {}{}\n{{", access(flags & 7, true), if what == "class" && flags & 0x180 == 0x180 { "static " } else if what == "class" && flags & 0x80 != 0 { "abstract " } else { "" },
             say(self.type_name(i)), if matches!(&from[..], "object" | "?") { String::new() } else { format!(" : {from}") });
         let offsets = self.types.as_ref().and_then(|t| follow(self.b, t.offsets + i as u64 * 8));
+        let empty = HashMap::new();
+        let code = code.unwrap_or(&empty);
+        let methods: Vec<u32> = (0..mn).map_while(|k| m0.checked_add(k)).collect();
+        let starts: HashMap<u32, &str> = code.values().flat_map(|c| &c.starts).map(|(f, x)| (*f, &x[..])).collect();
         for k in 0..fn_ {
-            let Some([name, of]) = f0.checked_add(k).and_then(|f| s.row("fields", f, ["name", "type"])) else { break };
+            let Some((f, [name, of])) = f0.checked_add(k).and_then(|f| Some((f, s.row("fields", f, ["name", "type"])?))) else { break };
             let at = offsets.map(|o| u32at(self.b, (o + k as u64 * 4) as usize)).filter(|_| what != "enum");
             let kind = match self.bits(of) {
                 b if b & 0x40 != 0 => "const ",
                 b if b & 0x10 != 0 => "static ",
                 _ => "",
             };
-            let _ = writeln!(out, "    {}{} {};{}", if what == "enum" { "" } else { kind }, say(self.type_at(of)), s.string(name), at.map_or(String::new(), |a| format!(" // {a:#x}")));
+            let name = s.string(name);
+            let start = starts.get(&f).map_or(String::new(), |x| format!(" = {x}"));
+            let _ = writeln!(out, "    {}{} {name}{start};{}", if what == "enum" { "" } else { kind }, say(self.type_at(of)), at.map_or(String::new(), |a| format!(" // {a:#x}")));
         }
-        for m in (0..mn).map_while(|k| m0.checked_add(k)) {
+        for m in methods.iter().copied() {
             let Some([name, back, p0, pn, flags, container]) = s.row("methods", m, ["name", "return", "params", "paramCount", "flags", "container"]) else { break };
             let args: Vec<String> = (0..pn).map_while(|k| s.row("parameters", p0.checked_add(k)?, ["name", "type"])).map(|p| format!("{} {}", say(self.type_at(p[1])), s.string(p[0]))).collect();
             let kind = if flags & 0x10 != 0 { "static " } else if what != "interface" && flags & 0x400 != 0 { "abstract " } else if flags & 0x140 == 0x140 { "virtual " } else if flags & 0x40 != 0 { "override " } else { "" };
             let at = self.methods[m as usize].map_or("no code".into(), |a| format!("{a:#x}"));
-            let head = format!("    {}{kind}{} {}{}({})", access(flags & 7, false), say(self.type_at(back)), s.string(name), self.generics(container), args.join(", "));
-            let _ = match body(m) {
+            let name = s.string(name);
+            let mut head = format!("    {}{kind}{} {name}{}({})", access(flags & 7, false), say(self.type_at(back)), self.generics(container), args.join(", "));
+            if near {
+                let class = short(&self.type_name(i));
+                let class = class.split('<').next().unwrap_or("");
+                match &name[..] {
+                    ".ctor" => head = format!("    {}{class}({})", access(flags & 7, false), args.join(", ")),
+                    ".cctor" => head = format!("    static {class}()"),
+                    _ => {}
+                }
+            }
+            let _ = match code.get(&m) {
                 None => writeln!(out, "{head}; // {at}"),
-                Some(b) => writeln!(out, "\n{head} // {at}\n    {{\n{b}    }}"),
+                Some(c) => writeln!(out, "\n{head}{} // {at}\n    {{\n{}    }}", c.base.as_ref().map_or(String::new(), |b| format!(" : {b}")), indent(&c.body, 8)),
             };
         }
         out.push_str("}\n");
@@ -345,28 +382,36 @@ impl Linked<'_> {
                 continue;
             }
             for i in (0..count).map_while(|k| first.checked_add(k)) {
-                let body = |m: u32| {
-                    self.methods[m as usize]?;
-                    let mut n1 = n.get();
+                let Some([m0, mn]) = self.s.row("typeDefinitions", i, ["methods", "methodCount"]) else { break };
+                let mut code = HashMap::new();
+                for m in (0..mn).map_while(|k| m0.checked_add(k)) {
+                    if self.methods.get(m as usize).copied().flatten().is_none() {
+                        continue;
+                    }
                     let done = c.get(&m).and_then(|c| csharp::translate(c, i, self));
-                    let text = match &done {
-                        Some(d) if d.odd.is_empty() => {
-                            n1[0] += 1;
-                            d.body.clone()
+                    code.insert(m, match done {
+                        Some(d) => Code { all: d.odd.is_empty(), body: if d.odd.is_empty() { d.body } else { format!("// not all c# yet: {}\n{}", d.odd.join(", "), d.body) }, base: d.base, starts: d.starts },
+                        None => Code { all: false, body: "// couldn't get this one\n".into(), base: None, starts: vec![] },
+                    });
+                }
+                // `int health = 100;` ends up in every constructor. when they don't agree it was something else
+                let first = |m: &u32| self.s.row("methods", *m, ["name", "flags"]).is_some_and(|r| self.s.string(r[0]) == ".ctor" && r[1] & 0x10 == 0);
+                let mut makes: Vec<u32> = code.keys().copied().filter(first).filter(|m| code[m].base.as_ref().is_none_or(|b| !b.starts_with("this("))).collect();
+                makes.sort_unstable();
+                if makes.iter().any(|m| code[m].starts != code[&makes[0]].starts) {
+                    for m in makes {
+                        let c = code.get_mut(&m).unwrap();
+                        let sets: String = std::mem::take(&mut c.starts).iter().map(|(f, x)| format!("{} = {x};\n", csharp::Names::field(self, *f).map_or("?".into(), |f| f.0))).collect();
+                        if !sets.is_empty() {
+                            c.all = false;
+                            c.body = format!("// not all c# yet: these come before the parent's constructor\n{sets}{}", c.body);
                         }
-                        Some(d) => {
-                            n1[1] += 1;
-                            format!("// not all c# yet: {}\n{}", d.odd.join(", "), d.body)
-                        }
-                        None => {
-                            n1[2] += 1;
-                            "// couldn't get this one\n".into()
-                        }
-                    };
-                    n.set(n1);
-                    Some(text.lines().map(|l| if l.is_empty() { "\n".into() } else { format!("        {l}\n") }).collect())
-                };
-                let Some(mut text) = self.class(i, &body, true) else { break };
+                    }
+                }
+                let mut n1 = n.get();
+                code.values().for_each(|c| n1[if c.all { 0 } else if c.body.starts_with("// couldn't") { 2 } else { 1 }] += 1);
+                n.set(n1);
+                let Some(mut text) = self.class(i, Some(&code)) else { break };
                 let name = self.type_name(i);
                 // what it's inside of, or the namespace
                 let plain = name.split('<').next().unwrap_or("");
@@ -577,7 +622,10 @@ impl Linked<'_> {
                 return None;
             }
             let what = match kind {
-                1 => format!("cls_{}", self.class_of(n)?),
+                1 => match self.class_of(n) {
+                    Some(c) => format!("cls_{c}"),
+                    None => format!("arr_{}", self.list_of(n)?),
+                },
                 3 if (n as usize) < methods => format!("mth_{n}"),
                 5 if (n as usize) < strings => format!("str_{n}"),
                 _ => return None,
@@ -591,6 +639,19 @@ impl Linked<'_> {
         let t = self.types.as_ref()?;
         let at = follow(self.b, t.at.checked_add(i as u64 * 8)?).filter(|_| (i as u64) < t.count)?;
         matches!(u32at(self.b, at as usize + 8) >> 16 & 0xff, 0x11 | 0x12).then(|| u64at(self.b, at as usize) as u32)
+    }
+
+    /// type number -> what `new` has to say for it, when it's a list. `o` can be a few different things, so only when it's really an object
+    fn list_of(&self, i: u32) -> Option<String> {
+        let t = self.types.as_ref()?;
+        let l = self.letter(i);
+        let of = l.trim_start_matches('a');
+        let mut at = follow(self.b, t.at + i as u64 * 8)?;
+        for _ in 0..l.len() - of.len() {
+            at = follow(self.b, at)?;
+        }
+        let real = of != "o" || u32at(self.b, at as usize + 8) >> 16 & 0xff == 0x1c;
+        (l.starts_with('a') && !l.contains(['?', 'p']) && real).then_some(l)
     }
 
     fn letter(&self, i: u32) -> String {
@@ -640,6 +701,19 @@ impl Linked<'_> {
     pub fn knows_types(&self) -> bool {
         self.types.is_some()
     }
+}
+
+/// what's in a method, and what has to go around it
+struct Code {
+    /// it's all c#
+    all: bool,
+    body: String,
+    base: Option<String>,
+    starts: Vec<(u32, String)>,
+}
+
+fn indent(b: &str, by: usize) -> String {
+    b.lines().map(|l| if l.is_empty() { "\n".into() } else { format!("{}{l}\n", " ".repeat(by)) }).collect()
 }
 
 /// List<Fake.Space.Player> -> List<Player>
