@@ -1,8 +1,8 @@
 //! the files that came out, like a code editor: a tree on the left, open files in tabs on the right. only for reading
 use crate::engine::size;
-use crate::look::{mix, Look};
+use crate::look::{icon, mix, Look};
 use crate::model::{Beside, Model};
-use eframe::egui::{self, pos2, vec2, Align, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense, Ui};
+use eframe::egui::{self, pos2, vec2, Align, Color32, FontId, Layout, Rect, RichText, Sense, Ui};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::path::PathBuf;
@@ -12,7 +12,11 @@ const MOST: u64 = 64 << 20;
 /// longer lines get cut into pieces this big. minified js is one line of a megabyte, drawing that takes forever
 const CUT: usize = 300;
 const TABS: usize = 12;
-const LINE: f32 = 18.0;
+/// how much further in a folder's files are. java goes deep, so not much
+const STEP: f32 = 12.0;
+const LINE: f32 = 20.0;
+/// a file bigger than this only gets searched when enter gets pressed, or every letter typed would hang
+const QUICK: usize = 4 << 20;
 
 pub struct Viewer {
     root: PathBuf,
@@ -26,6 +30,10 @@ pub struct Viewer {
     tabs: Vec<Doc>,
     on: usize,
     find: String,
+    /// scroll the tree to the open file
+    show_it: bool,
+    /// put the cursor in the search for files
+    search: bool,
 }
 
 #[derive(Default)]
@@ -55,6 +63,8 @@ struct Doc {
     hit: Option<(usize, usize)>,
     jump: Option<usize>,
     missed: bool,
+    /// where all of the matches start
+    hits: Vec<usize>,
 }
 
 enum Kind {
@@ -163,6 +173,10 @@ enum Ink {
     Text,
     Number,
     Note,
+    /// a class, by how it's written
+    Name,
+    /// a word with a ( after it
+    Call,
 }
 
 const WORDS: &str = " abstract and as async await base bool boolean break byte case catch char class const continue def default do double elif else elseif end enum export extends \
@@ -206,7 +220,9 @@ fn paint(s: &str, ext: &str) -> Vec<(usize, Ink)> {
             while i < b.len() && (word(b[i]) || b[from].is_ascii_digit() && b[i] == b'.') {
                 i += 1;
             }
-            if b[from].is_ascii_digit() { Ink::Number } else if WORDS.contains(&format!(" {} ", &s[from..i])) { Ink::Word } else { Ink::Plain }
+            // in a java listing nothing's written like that
+            let code = !matches!(ext, "txt" | "json" | "xml" | "html" | "cfg" | "yml" | "yaml");
+            if b[from].is_ascii_digit() { Ink::Number } else if WORDS.contains(&format!(" {} ", &s[from..i])) { Ink::Word } else if code && b.get(i) == Some(&b'(') { Ink::Call } else if code && b[from].is_ascii_uppercase() && b[from..i].iter().any(|c| c.is_ascii_lowercase()) { Ink::Name } else { Ink::Plain }
         } else {
             i += 1;
             Ink::Plain
@@ -259,12 +275,12 @@ impl Doc {
         let small = |at: usize| bytes.get(at..at + 4).is_some_and(|b| u32::from_be_bytes(b.try_into().unwrap()) <= 4096);
         let image = (bytes.starts_with(b"\x89PNG\r\n\x1a\n") && small(16) && small(20)).then(|| eframe::icon_data::from_png_bytes(&bytes).ok()).flatten();
         let kind = match (image, rows_of(&bytes)) {
-            (Some(i), _) => Kind::Image(ctx.load_texture(name, egui::ColorImage::from_rgba_unmultiplied([i.width as usize, i.height as usize], &i.rgba), egui::TextureOptions::LINEAR)),
+            (Some(i), _) => Kind::Image(ctx.load_texture(name, egui::ColorImage::from_rgba_unmultiplied([i.width as usize, i.height as usize], &i.rgba), if i.width.max(i.height) < 128 { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)) })),
             (_, Some((rows, wide))) => Kind::Text(rows, wide),
             _ => Kind::Hex,
         };
         let model = Model::new(name, &bytes, bytes.len() as u64 == total, beside);
-        Doc { name: name.into(), bytes, total, kind, model, raw: false, hit: None, jump: None, missed: false }
+        Doc { name: name.into(), bytes, total, kind, model, raw: false, hit: None, jump: None, missed: false, hits: vec![] }
     }
 
     fn row_at(&self, at: usize) -> usize {
@@ -281,19 +297,75 @@ impl Doc {
         self.jump = hit.map(|h| self.row_at(h));
     }
 
+    /// a small file gets searched while typing
+    fn typed(&mut self, what: &str) {
+        (self.hit, self.missed) = (None, false);
+        self.hits.clear();
+        if self.bytes.len() <= QUICK && !what.is_empty() {
+            let mut at = 0;
+            while let Some(h) = find(&self.bytes, what, at).filter(|h| *h >= at && self.hits.len() < 9999) {
+                self.hits.push(h);
+                at = h + what.len();
+            }
+            self.find(what);
+        }
+    }
+
+    /// the match before this one, or the last one
+    fn back(&mut self, what: &str) {
+        let before = self.hits.iter().rev().find(|h| self.hit.is_some_and(|n| **h < n.0)).or(self.hits.last()).copied();
+        if let Some(h) = before {
+            self.hit = Some((h, h + what.len()));
+            self.jump = Some(self.row_at(h));
+        }
+    }
+
+    /// for the line at the bottom
+    fn kind(&self) -> String {
+        let ext = self.name.rsplit('.').next().unwrap_or("");
+        if let (Some(Ok(m)), false) = (&self.model, self.raw) {
+            return format!("3d  ·  {}", m.about());
+        }
+        match &self.kind {
+            Kind::Image(t) => format!("Picture  ·  {} × {}", t.size()[0], t.size()[1]),
+            Kind::Hex => "Raw bytes".into(),
+            Kind::Text(rows, _) => {
+                let name = match ext {
+                    "java" => "Java", "cs" => "C#", "lua" => "Lua", "js" => "JavaScript", "json" => "JSON", "xml" => "XML", "gd" => "GDScript", "kt" => "Kotlin", "html" => "HTML", _ => "Text",
+                };
+                let n = rows.iter().filter(|r| r.1 > 0).count();
+                format!("{name}  ·  {n} line{}", if n == 1 { "" } else { "s" })
+            }
+        }
+    }
+
     fn show(&mut self, ui: &mut Ui, l: Look) {
         if let (Some(Ok(m)), false) = (&mut self.model, self.raw) {
             return m.show(ui, l);
         }
         if let Kind::Image(t) = &self.kind {
-            ui.centered_and_justified(|ui| ui.add(egui::Image::new((t.id(), t.size_vec2())).shrink_to_fit()));
+            // never blurry: a small one gets whole steps bigger, a big one only gets smaller
+            let (all, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+            let size = t.size_vec2() / ui.ctx().pixels_per_point();
+            let fit = ((all.width() - 48.0) / size.x).min((all.height() - 48.0) / size.y);
+            let by = if fit < 1.0 { fit } else if size.max_elem() < 128.0 { fit.min(4.0).floor() } else { 1.0 };
+            let r = Rect::from_center_size(all.center(), size * by);
+            // squares behind it, so white and see-through ones show up too
+            let two = if l.dark { [Color32::from_gray(0x2c), Color32::from_gray(0x38)] } else { [Color32::from_gray(0xb4), Color32::from_gray(0xc2)] };
+            let (p, box_) = (ui.painter().with_clip_rect(r.expand(16.0).intersect(ui.clip_rect())), r.expand(16.0));
+            for y in 0..(box_.height() / 12.0).ceil() as usize {
+                for x in 0..(box_.width() / 12.0).ceil() as usize {
+                    p.rect_filled(Rect::from_min_size(box_.min + vec2(x as f32, y as f32) * 12.0, vec2(12.0, 12.0)), 0.0, two[(x + y) % 2]);
+                }
+            }
+            ui.painter().image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
             return;
         }
         let font = FontId::monospace(13.0);
         let letter = ui.fonts(|f| f.glyph_width(&font, '0'));
         let (n, wide, lines) = match &self.kind {
             Kind::Text(rows, wide) => (rows.len(), *wide, rows.len()),
-            _ => (self.bytes.len().div_ceil(16), 66, self.bytes.len()),
+            _ => (self.bytes.len().div_ceil(16), 67, self.bytes.len()),
         };
         let digits = if matches!(self.kind, Kind::Hex) { 8 } else { lines.to_string().len().max(3) };
         let left = digits as f32 * letter + 26.0;
@@ -306,9 +378,11 @@ impl Doc {
         let color = |i: Ink| match i {
             Ink::Plain => l.ink,
             Ink::Word => l.accent_text(),
-            Ink::Text => if l.dark { Color32::from_rgb(0x9c, 0xd0, 0x8f) } else { Color32::from_rgb(0x2b, 0x73, 0x2f) },
+            Ink::Text => if l.dark { Color32::from_rgb(0x9a, 0xd5, 0xa0) } else { Color32::from_rgb(0x2b, 0x73, 0x2f) },
             Ink::Number => if l.dark { Color32::from_rgb(0xe8, 0xb0, 0x6c) } else { Color32::from_rgb(0x9a, 0x55, 0x00) },
             Ink::Note => l.dim,
+            Ink::Name => if l.dark { Color32::from_rgb(0x74, 0xd4, 0xe4) } else { Color32::from_rgb(0x00, 0x6d, 0x80) },
+            Ink::Call => if l.dark { Color32::from_rgb(0xb5, 0xac, 0xff) } else { Color32::from_rgb(0x57, 0x42, 0xc4) },
         };
         area.show_rows(ui, LINE, n, |ui, range| {
             ui.set_min_width(left + wide as f32 * letter + 24.0);
@@ -332,16 +406,16 @@ impl Doc {
                         }
                     };
                     if self.hit.is_some_and(|h| self.row_at(h.0) == row) {
-                        ui.painter().rect_filled(Rect::from_min_max(pos2(r.left(), r.top()), pos2(ui.clip_rect().right(), r.bottom())), 0.0, mix(l.card, l.accent, 0.22));
+                        ui.painter().rect_filled(Rect::from_min_max(pos2(r.left(), r.top()), pos2(ui.clip_rect().right(), r.bottom())), 0.0, mix(l.code, l.accent, 0.22));
                     }
                     if let Kind::Text(rows, _) = &self.kind {
                         // an empty line goes with the next one that isn't, or there'd be holes in it. a cut one has no start to look at
                         let next = (row..rows.len().min(row + 20)).find_map(|k| indent(&self.bytes[rows[k].0..rows.get(k + 1).map_or(self.bytes.len(), |r| r.0)])).unwrap_or(0);
                         for k in 0..if rows[row].1 == 0 { 0 } else { next.min(CUT).div_ceil(4) } {
-                            ui.painter().vline(r.right() + k as f32 * 4.0 * letter + 0.5, r.y_range(), egui::Stroke::new(1.0_f32, mix(l.card, l.ink, 0.12)));
+                            ui.painter().vline(r.right() + k as f32 * 4.0 * letter + 0.5, r.y_range(), egui::Stroke::new(1.0_f32, mix(l.code, l.ink, 0.12)));
                         }
                     }
-                    ui.painter().text(pos2(r.right() - 16.0, r.center().y), egui::Align2::RIGHT_CENTER, number, font.clone(), mix(l.card, l.dim, 0.7));
+                    ui.painter().text(pos2(r.right() - 16.0, r.center().y), egui::Align2::RIGHT_CENTER, number, font.clone(), mix(l.code, l.dim, 0.7));
                     let mut job = egui::text::LayoutJob::default();
                     let mut from = 0;
                     for (to, ink) in paint {
@@ -352,7 +426,7 @@ impl Doc {
                             let (a, b) = (cut(a), cut(b));
                             if a < b && text.is_char_boundary(a) && text.is_char_boundary(b) {
                                 job.append(&text[from..a], 0.0, f.clone());
-                                job.append(&text[a..b], 0.0, egui::TextFormat { background: mix(l.card, l.accent, 0.6), ..f.clone() });
+                                job.append(&text[a..b], 0.0, egui::TextFormat { background: mix(l.code, l.accent, 0.6), ..f.clone() });
                                 from = b;
                             }
                         }
@@ -373,13 +447,10 @@ impl Viewer {
     pub fn new(root: PathBuf, all: &[(String, u64)], got: &[String], ctx: &egui::Context) -> Viewer {
         // "global-metadata.dat v31" is just the file
         let got: HashSet<String> = got.iter().map(|g| if g.starts_with("global-metadata.dat v") { "global-metadata.dat".into() } else { g.clone() }).collect();
-        let mut v = Viewer { root, all: all.to_vec(), got, tree: tree(all.iter().enumerate().map(|(i, f)| (i, &f.0[..]))), open: HashSet::new(), filter: String::new(), rows: vec![], tabs: vec![], on: 0, find: String::new() };
+        let mut v = Viewer { root, all: all.to_vec(), got, tree: tree(all.iter().enumerate().map(|(i, f)| (i, &f.0[..]))), open: HashSet::new(), filter: String::new(), rows: vec![], tabs: vec![], on: 0, find: String::new(), show_it: false, search: false };
         // start with something worth looking at
         let first = v.all.iter().position(|f| f.0 == "dump.cs").or_else(|| v.all.iter().position(|f| v.unlocked(&f.0)));
         if let Some(i) = first {
-            for (at, _) in v.all[i].0.match_indices('/') {
-                v.open.insert(v.all[i].0[..at].into());
-            }
             v.open(i, ctx);
         }
         v.refresh();
@@ -410,6 +481,10 @@ impl Viewer {
     }
 
     fn open(&mut self, i: usize, ctx: &egui::Context) {
+        // its folders open too, so it's in the tree when the search is over
+        for (at, _) in self.all[i].0.match_indices('/') {
+            self.open.insert(self.all[i].0[..at].into());
+        }
         let (name, total) = &self.all[i];
         if let Some(on) = self.tabs.iter().position(|t| t.name == *name) {
             self.on = on;
@@ -438,76 +513,141 @@ impl Viewer {
     }
 
     pub fn show(&mut self, ui: &mut Ui, l: Look) {
-        let round = |c| egui::Frame::new().fill(c).corner_radius(20.0);
+        let ctrl = |ui: &Ui, k| ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, k));
+        if ctrl(ui, egui::Key::P) {
+            self.search = true;
+        }
+        if ctrl(ui, egui::Key::W) && !self.tabs.is_empty() {
+            self.close(self.on);
+        }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab)) && !self.tabs.is_empty() {
+            self.on = (self.on + 1) % self.tabs.len();
+        }
+        let pane = |c| egui::Frame::new().fill(c).corner_radius(l.round(15));
         let wide = ui.available_width();
-        egui::SidePanel::left("tree").resizable(true).default_width(230.0).width_range(150.0..=(wide * 0.5).max(160.0)).show_separator_line(false).frame(round(l.card).inner_margin(egui::Margin::same(8))).show_inside(ui, |ui| self.list(ui, l));
-        egui::CentralPanel::default().frame(round(l.card).outer_margin(egui::Margin { left: 8, ..Default::default() }).inner_margin(egui::Margin::same(8))).show_inside(ui, |ui| self.page(ui, l));
+        egui::TopBottomPanel::bottom("about").exact_height(26.0).show_separator_line(false).frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 0))).show_inside(ui, |ui| self.about(ui, l));
+        egui::SidePanel::left("tree").resizable(true).default_width(290.0).width_range(170.0..=(wide * 0.5).max(180.0)).show_separator_line(false).frame(pane(l.card).inner_margin(egui::Margin { left: 8, right: 8, top: 8, bottom: 0 })).show_inside(ui, |ui| self.list(ui, l));
+        egui::CentralPanel::default().frame(pane(l.code).outer_margin(egui::Margin { left: 8, ..Default::default() })).show_inside(ui, |ui| self.page(ui, l));
+    }
+
+    fn close(&mut self, i: usize) {
+        self.tabs.remove(i);
+        if self.on > i || self.on == self.tabs.len() {
+            self.on = self.on.saturating_sub(1);
+        }
+    }
+
+    /// what's open, in one line at the bottom
+    fn about(&mut self, ui: &mut Ui, l: Look) {
+        let Some(t) = self.tabs.get(self.on) else {
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.label(l.text(&format!("{} files", self.all.len()), 12.0).color(l.dim)));
+            return;
+        };
+        let has = |n: String| self.all.iter().any(|f| f.0 == n);
+        let big = if t.total > t.bytes.len() as u64 { format!("{}, this is the first {}", size(t.total), size(t.bytes.len() as u64)) } else { size(t.total) };
+        let why = if let Some(Err(e)) = &t.model { e } else if !matches!(t.kind, Kind::Hex) || matches!((&t.model, t.raw), (Some(Ok(_)), false)) { "" } else if !t.name.ends_with(".dex") { "This isn't text, so these are its raw bytes" } else if has(format!("{}.txt", t.name)) { "The readable one is right next to it" } else { "Turn on readable code in settings to read this" };
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(l.text(&format!("{}  ·  {big}", t.kind()), 12.0).color(l.dim));
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                if self.unlocked(&t.name) {
+                    let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                    l.icon(ui, r.center(), icon::UNLOCKED, 13.0, l.good);
+                    ui.label(l.text("Was locked, opened and checked", 12.0).color(l.good));
+                }
+                ui.add(egui::Label::new(l.text(why, 12.0).color(l.dim)).truncate());
+            });
+        });
     }
 
     fn list(&mut self, ui: &mut Ui, l: Look) {
-        let r = ui.add(field(&mut self.filter, "Find a file", l).desired_width(f32::INFINITY));
+        let hint = format!("Find a file  {}", ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::P)));
+        let r = search(ui, "file", &mut self.filter, &hint, l, ui.available_width());
+        if std::mem::take(&mut self.search) {
+            r.request_focus();
+        }
         if r.changed() {
             self.refresh();
         }
+        if r.lost_focus() && !self.filter.is_empty() {
+            let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+            if let (true, Some(f)) = (enter, self.rows.iter().find_map(|r| r.what.as_ref().ok().copied())) {
+                self.open(f, ui.ctx());
+            }
+            if enter || esc {
+                self.filter.clear();
+                self.show_it = true;
+                self.refresh();
+            }
+        }
         ui.add_space(6.0);
         ui.spacing_mut().item_spacing.y = 0.0;
-        let (mut click, high) = (None, 26.0);
-        let here = self.tabs.get(self.on).and_then(|t| self.rows.iter().position(|r| r.what.as_ref().is_ok_and(|f| self.all[*f].0 == t.name)));
-        let here = here.and_then(|i| around(&self.rows, i));
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, high, self.rows.len(), |ui, range| {
+        if self.rows.is_empty() {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| ui.label(l.text("No file with that name", 13.0).color(l.dim)));
+            return;
+        }
+        let (mut click, high) = (None, 25.0);
+        let row_of = self.tabs.get(self.on).and_then(|t| self.rows.iter().position(|r| r.what.as_ref().is_ok_and(|f| self.all[*f].0 == t.name)));
+        let here = row_of.and_then(|i| around(&self.rows, i));
+        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        if let (true, Some(i)) = (std::mem::take(&mut self.show_it), row_of) {
+            area = area.vertical_scroll_offset((i as f32 * high - ui.available_height() / 2.0).max(0.0));
+        }
+        area.show_rows(ui, high, self.rows.len(), |ui, range| {
             for i in range {
                 let row = &self.rows[i];
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), high), Sense::click());
                 let on = row.what.as_ref().is_ok_and(|f| self.tabs.get(self.on).is_some_and(|t| t.name == self.all[*f].0));
                 // goes under everything else, but how wide it is depends on the name
                 let back = ui.painter().add(egui::Shape::Noop);
-                let x = r.left() + 8.0 + row.deep as f32 * 14.0;
+                let x = r.left() + 6.0 + row.deep as f32 * STEP;
                 let mid = r.center().y;
                 // a line down from the arrow of every folder it's in
                 for k in 0..row.deep {
                     let mine = here.as_ref().is_some_and(|(rows, deep)| rows.contains(&i) && *deep == k);
-                    ui.painter().vline(r.left() + 12.0 + k as f32 * 14.0, r.y_range(), egui::Stroke::new(1.0_f32, mix(l.card, l.ink, if mine { 0.45 } else { 0.16 })));
+                    ui.painter().vline(r.left() + 11.5 + k as f32 * STEP, r.y_range(), egui::Stroke::new(1.0_f32, mix(l.card, l.ink, if mine { 0.4 } else { 0.13 })));
                 }
                 let mut right = r.right() - 8.0;
                 let mut hint = row.name.clone();
-                match &row.what {
+                let (pic, tint) = match &row.what {
                     Err(path) => {
-                        // a small arrow, down when it's open
                         let open = !self.filter.trim().is_empty() || self.open.contains(path);
-                        let p = if open { [vec2(-3.5, -2.0), vec2(0.0, 2.0), vec2(3.5, -2.0)] } else { [vec2(-2.0, -3.5), vec2(2.0, 0.0), vec2(-2.0, 3.5)] };
-                        ui.painter().line(p.iter().map(|v| pos2(x + 4.0, mid) + *v).collect(), egui::Stroke::new(1.5_f32, l.dim));
+                        l.icon(ui, pos2(x + 5.5, mid), if open { icon::DOWN } else { icon::RIGHT }, 11.0, l.dim);
+                        (if open { icon::FOLDER_OPEN } else { icon::FOLDER }, l.dim)
                     }
                     Ok(f) => {
                         let (name, bytes) = &self.all[*f];
                         hint = format!("{name}\n{}", size(*bytes));
                         if self.unlocked(name) {
-                            ui.painter().circle_filled(pos2(right - 3.0, mid), 3.5, l.accent_text());
+                            l.icon(ui, pos2(right - 6.0, mid), icon::UNLOCKED, 14.0, l.good);
                             hint += "\nthis one was locked";
-                            right -= 14.0;
+                            right -= 20.0;
                         }
+                        badge(name, l)
                     }
-                }
-                let mut job = egui::text::LayoutJob::simple_singleline(row.name.clone(), l.font(14.0), l.ink);
-                job.wrap = egui::text::TextWrapping::truncate_at_width((right - x - 16.0).max(10.0));
+                };
+                l.icon(ui, pos2(x + 21.0, mid), pic, 16.0, tint);
+                let mut job = egui::text::LayoutJob::simple_singleline(row.name.clone(), l.font(13.5), l.ink);
+                job.wrap = egui::text::TextWrapping::truncate_at_width((right - x - 38.0).max(10.0));
                 let g = ui.fonts(|f| f.layout_job(job));
                 if on || resp.hovered() || resp.has_focus() {
-                    // just around the name, a folder's arrow counts too
-                    let from = if row.what.is_ok() { x + 8.0 } else { x - 5.0 };
-                    let name = Rect::from_x_y_ranges(from..=x + 24.0 + g.size().x, r.y_range());
-                    ui.painter().set(back, egui::Shape::rect_filled(name, CornerRadius::same(12), if on { mix(l.card, l.accent, 0.3) } else { l.high }));
+                    // just around the name
+                    let name = Rect::from_x_y_ranges(x + 31.0..=x + 41.0 + g.size().x, r.shrink2(vec2(0.0, 1.5)).y_range());
+                    ui.painter().set(back, egui::Shape::rect_filled(name, l.round(9), if on { mix(l.card, l.accent, if l.dark { 0.38 } else { 0.2 }) } else { l.high }));
+                    l.ring(ui, name, &resp, l.round(9));
                 }
-                ui.painter().galley(pos2(x + 16.0, mid - g.size().y / 2.0), g, l.ink);
+                ui.painter().galley(pos2(x + 36.0, mid - g.size().y / 2.0), g, l.ink);
                 resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, &row.name));
                 if resp.on_hover_text(hint).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     click = Some(i);
                 }
             }
         });
-        if self.rows.is_empty() {
-            ui.label(l.text("Nothing with that name", 14.0).color(l.dim));
-        }
         match click.map(|i| self.rows[i].what.clone()) {
-            Some(Ok(f)) => self.open(f, ui.ctx()),
+            Some(Ok(f)) => {
+                self.open(f, ui.ctx());
+                self.refresh();
+            }
             Some(Err(path)) if self.filter.trim().is_empty() => {
                 if !self.open.remove(&path) {
                     self.open.insert(path);
@@ -518,30 +658,91 @@ impl Viewer {
         }
     }
 
+    /// nothing's open yet: files most people came for
+    fn start(&mut self, ui: &mut Ui, l: Look) {
+        let good = |n: &str| {
+            let last = n.rsplit('/').next().unwrap_or(n);
+            match last {
+                "dump.cs" => 0,
+                _ if self.unlocked(n) => 1,
+                "AndroidManifest.xml" => 2,
+                "MainActivity.java" | "MainApplication.java" => 3,
+                "classes.dex.txt" => 4,
+                _ if last.ends_with("Activity.java") && !last.contains('_') && !["/androidx/", "/android/", "/com/google/"].iter().any(|p| n.contains(p)) => 5,
+                _ => 9,
+            }
+        };
+        let mut best: Vec<(usize, usize, usize)> = self.all.iter().enumerate().map(|(i, f)| (good(&f.0), f.0.len(), i)).filter(|x| x.0 < 9).collect();
+        best.sort();
+        best.truncate(5);
+        let (all, wide) = (ui.available_rect_before_wrap(), 420.0f32.min(ui.available_width() - 32.0));
+        let high = best.len() as f32 * 44.0 + 120.0;
+        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_center_size(all.center(), vec2(wide, high))));
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.label(l.bold(if best.is_empty() { "Pick a file on the left" } else { "Good places to start" }, 16.0));
+        ui.add_space(8.0);
+        let mut click = None;
+        for (_, _, i) in best {
+            let name = &self.all[i].0;
+            let (dir, last) = name.rsplit_once('/').unwrap_or(("", name));
+            let (r, resp) = ui.allocate_exact_size(vec2(wide, 42.0), Sense::click());
+            if resp.hovered() || resp.has_focus() {
+                ui.painter().rect_filled(r, l.round(12), l.high);
+            }
+            l.ring(&ui, r, &resp, l.round(12));
+            let (pic, c) = badge(name, l);
+            l.icon(&ui, pos2(r.left() + 20.0, r.center().y), pic, 20.0, c);
+            let y = if dir.is_empty() { r.center().y } else { r.top() + 14.0 };
+            ui.painter().text(pos2(r.left() + 40.0, y), egui::Align2::LEFT_CENTER, last, l.font(14.0), l.ink);
+            let mut job = egui::text::LayoutJob::simple_singleline(dir.into(), l.font(12.0), l.dim);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(wide - 50.0);
+            let g = ui.fonts(|f| f.layout_job(job));
+            ui.painter().galley(pos2(r.left() + 40.0, r.top() + 23.0), g, l.dim);
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                click = Some(i);
+            }
+        }
+        ui.add_space(10.0);
+        let key = |k| ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, k));
+        let say = format!("{}  find a file     {}  find in a file     {}  close a tab", key(egui::Key::P), key(egui::Key::F), key(egui::Key::W));
+        ui.label(l.text(&say, 12.5).color(l.dim));
+        if let Some(i) = click {
+            self.open(i, ui.ctx());
+            self.show_it = true;
+            self.refresh();
+        }
+    }
+
     fn page(&mut self, ui: &mut Ui, l: Look) {
         if self.tabs.is_empty() {
-            ui.centered_and_justified(|ui| ui.label(l.text("Pick a file on the left", 16.0).color(l.dim)));
-            return;
+            return self.start(ui, l);
         }
-        let mut close = None;
-        egui::ScrollArea::horizontal().id_salt("tabs").auto_shrink([false, true]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let (mut close, high) = (None, 36.0);
+        egui::ScrollArea::horizontal().id_salt("tabs").auto_shrink([false, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
+                ui.add_space(6.0);
                 for (i, t) in self.tabs.iter().enumerate() {
                     let on = i == self.on;
-                    let g = ui.painter().layout_no_wrap(t.name.rsplit('/').next().unwrap_or("").into(), l.font(14.0), if on { l.ink } else { l.dim });
-                    let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 44.0, 32.0), Sense::click());
-                    let x = Rect::from_center_size(pos2(r.right() - 17.0, r.center().y), vec2(20.0, 20.0));
+                    let g = ui.painter().layout_no_wrap(t.name.rsplit('/').next().unwrap_or("").into(), l.font(13.0), if on { l.ink } else { l.dim });
+                    let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 70.0, high), Sense::click());
+                    let x = Rect::from_center_size(pos2(r.right() - 18.0, r.center().y), vec2(20.0, 20.0));
                     let shut = ui.interact(x, resp.id.with("close"), Sense::click()).on_hover_text("Close");
-                    if on || resp.hovered() || resp.has_focus() {
-                        ui.painter().rect_filled(r, CornerRadius::same(12), if on { l.high } else { mix(l.card, l.high, 0.5) });
+                    let over = resp.hovered() || resp.has_focus() || shut.hovered() || shut.has_focus();
+                    if on || over {
+                        ui.painter().rect_filled(r.shrink2(vec2(0.0, 4.0)).translate(vec2(0.0, 2.0)), l.round(9), if on { l.high } else { mix(l.code, l.high, 0.5) });
                     }
-                    if shut.hovered() || shut.has_focus() {
-                        ui.painter().rect_filled(x, CornerRadius::same(8), mix(l.high, l.ink, 0.15));
-                    }
-                    ui.painter().galley(pos2(r.left() + 14.0, r.center().y - g.size().y / 2.0), g, l.ink);
-                    for d in [vec2(3.5, 3.5), vec2(3.5, -3.5)] {
-                        ui.painter().line_segment([x.center() - d, x.center() + d], egui::Stroke::new(1.4_f32, l.dim));
+                    l.ring(ui, r.shrink(2.0), &resp, l.round(9));
+                    let (pic, c) = badge(&t.name, l);
+                    l.icon(ui, pos2(r.left() + 20.0, r.center().y), pic, 15.0, if on { c } else { l.dim });
+                    ui.painter().galley(pos2(r.left() + 33.0, r.center().y - g.size().y / 2.0), g, l.ink);
+                    if on || over {
+                        if shut.hovered() || shut.has_focus() {
+                            ui.painter().rect_filled(x, l.round(6), mix(l.high, l.ink, 0.15));
+                        }
+                        l.icon(ui, x.center(), icon::CLOSE, 12.0, l.dim);
                     }
                     shut.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Close {}", t.name)));
                     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, &t.name));
@@ -549,35 +750,21 @@ impl Viewer {
                         close = Some(i);
                     } else if resp.on_hover_text(&t.name).clicked() {
                         self.on = i;
+                        self.show_it = true;
                     }
                 }
             });
         });
         if let Some(i) = close {
-            self.tabs.remove(i);
-            if self.on > i || self.on == self.tabs.len() {
-                self.on = self.on.saturating_sub(1);
-            }
+            self.close(i);
         }
-        let has = |n: String| self.all.iter().any(|f| f.0 == n);
         let Some(t) = self.tabs.get(self.on) else { return };
-        // what it is, and why it's not readable if it isn't
-        let mut about = if t.total > t.bytes.len() as u64 { format!("{}, this is the first {}", size(t.total), size(t.bytes.len() as u64)) } else { size(t.total) };
         let solid = matches!(t.model, Some(Ok(_)));
-        match &t.model {
-            Some(Ok(m)) => about += &format!(", {}", m.about()),
-            Some(Err(e)) => about += &format!(", {e}"),
-            _ => {}
-        }
-        if matches!(t.kind, Kind::Hex) && !solid {
-            about += if !t.name.ends_with(".dex") { ", not text so it's raw bytes" } else if has(format!("{}.txt", t.name)) { ", the readable one is right next to it" } else { ", turn on readable code in settings to read this" };
-        }
-        let picture = matches!(t.kind, Kind::Image(_)) || solid && !t.raw;
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.set_height(30.0);
-            ui.add_space(8.0);
+        let (picture, name) = (matches!(t.kind, Kind::Image(_)) || solid && !t.raw, t.name.clone());
+        egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 0)).show(ui, |ui| ui.horizontal(|ui| {
+            ui.set_height(38.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 if solid {
                     let t = &mut self.tabs[self.on];
                     if l.quiet(ui, if t.raw { "See it in 3d" } else { "See what's in the file" }).clicked() {
@@ -586,32 +773,88 @@ impl Viewer {
                 }
                 if !picture {
                     let ctrl = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
-                    let r = ui.add(field(&mut self.find, "Find in here", l).desired_width(150.0));
+                    let t = &mut self.tabs[self.on];
+                    if !t.hits.is_empty() {
+                        if l.small(ui, icon::DOWN, "The next one, enter does the same").clicked() {
+                            t.find(&self.find);
+                        }
+                        if l.small(ui, icon::UP, "The one before, shift + enter does the same").clicked() {
+                            t.back(&self.find);
+                        }
+                        let at = t.hits.partition_point(|h| t.hit.is_some_and(|x| *h <= x.0));
+                        ui.label(l.text(&format!("{at} of {}", t.hits.len()), 12.5).color(l.dim));
+                    } else if t.missed {
+                        ui.label(l.text("Not in here", 12.5).color(l.bad));
+                    }
+                    let hint = format!("Find  {}", ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::F)));
+                    let wide = 190.0f32.min(ui.available_width() - 8.0).max(80.0);
+                    let r = search(ui, "text", &mut self.find, &hint, l, wide);
                     if ctrl {
                         r.request_focus();
                     }
-                    let t = &mut self.tabs[self.on];
                     if r.changed() {
-                        (t.hit, t.missed) = (None, false);
+                        t.typed(&self.find);
                     }
                     if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        t.find(&self.find);
+                        if ui.input(|i| i.modifiers.shift) { t.back(&self.find) } else { t.find(&self.find) }
                         r.request_focus(); // enter again = the next one
                     }
-                    if t.missed {
-                        ui.label(l.text("Not in here", 13.0).color(l.dim));
-                    }
                 }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(l.text(&about, 13.0).color(l.dim)).truncate()));
+                // where it is. the front of a long one goes, the end says more. no room at all, then the tab has to do
+                if ui.available_width() < 90.0 {
+                    return;
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let mut parts: Vec<&str> = name.split('/').collect();
+                    let long = |p: &[&str]| p.iter().map(|x| ui.painter().layout_no_wrap(x.to_string(), l.font(12.5), l.dim).size().x + 16.0).sum::<f32>();
+                    let mut cut = false;
+                    while parts.len() > 1 && long(&parts) + 24.0 > ui.available_width() {
+                        parts.remove(0);
+                        cut = true;
+                    }
+                    if cut {
+                        parts.insert(0, "…");
+                    }
+                    let n = parts.len();
+                    for (i, p) in parts.iter().enumerate() {
+                        ui.add(egui::Label::new(l.text(p, 12.5).color(if i + 1 == n { l.ink } else { l.dim })).truncate());
+                        if i + 1 < n {
+                            let (r, _) = ui.allocate_exact_size(vec2(8.0, 12.0), Sense::hover());
+                            l.icon(ui, r.center(), icon::RIGHT, 9.0, l.dim);
+                        }
+                    }
+                });
             });
-        });
-        ui.add_space(4.0);
+        }));
         self.tabs[self.on].show(ui, l);
     }
 }
 
-fn field<'a>(s: &'a mut String, hint: &str, l: Look) -> egui::TextEdit<'a> {
-    egui::TextEdit::singleline(s).hint_text(RichText::new(hint).color(l.dim)).font(l.font(14.0)).background_color(l.high).margin(egui::Margin::symmetric(12, 6)).frame(true)
+/// a picture for what kind of file it is
+fn badge(name: &str, l: Look) -> (char, Color32) {
+    let (blue, cyan, violet, amber) = if l.dark {
+        (Color32::from_rgb(0x7d, 0xb4, 0xff), Color32::from_rgb(0x6c, 0xcf, 0xe0), Color32::from_rgb(0xb0, 0xa6, 0xff), Color32::from_rgb(0xe3, 0xb0, 0x70))
+    } else {
+        (Color32::from_rgb(0x1a, 0x66, 0xd6), Color32::from_rgb(0x00, 0x7c, 0x91), Color32::from_rgb(0x5f, 0x4a, 0xd0), Color32::from_rgb(0xa0, 0x5f, 0x05))
+    };
+    match name.rsplit('.').next().unwrap_or("").to_lowercase().as_str() {
+        "java" | "cs" | "kt" | "lua" | "js" | "gd" | "py" | "c" | "h" | "smali" => (icon::CODE, blue),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "ktx" => (icon::IMAGE, cyan),
+        "ogg" | "mp3" | "wav" | "fsb" | "m4a" => (icon::SOUND, cyan),
+        "so" | "dex" | "dll" => (icon::CHIP, violet),
+        "obj" | "fbx" | "glb" | "gltf" | "stl" => (icon::CUBE, cyan),
+        "dat" | "db" | "bin" | "pck" | "arsc" => (icon::DATA, amber),
+        "json" | "xml" | "txt" | "md" | "log" | "html" | "cfg" | "yml" | "yaml" | "properties" => (icon::TEXT, l.dim),
+        _ => (icon::FILE, l.dim),
+    }
+}
+
+/// a text box to search in, with the icon that says so
+fn search(ui: &mut Ui, id: &str, s: &mut String, hint: &str, l: Look, wide: f32) -> egui::Response {
+    // buttons show up next to it while typing, without a name it'd be another box then and lose the cursor
+    let r = ui.add(egui::TextEdit::singleline(s).id_salt(id).hint_text(RichText::new(hint).color(l.dim)).font(l.font(13.0)).background_color(l.high).margin(egui::Margin { left: 28, right: 8, top: 6, bottom: 6 }).desired_width(wide - 36.0));
+    l.icon(ui, pos2(r.rect.left() + 15.0, r.rect.center().y), icon::FIND, 14.0, l.dim);
+    r
 }
 
 #[cfg(test)]
