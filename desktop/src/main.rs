@@ -652,29 +652,36 @@ impl App {
         ui.add_space(4.0);
         ui.label(l.bold("Settings", 22.0));
         ui.add_space(14.0);
-        let card = |ui: &mut Ui, title: &str, about: &str, body: &mut dyn FnMut(&mut Ui)| {
+        let group = |ui: &mut Ui, title: &str, body: &mut dyn FnMut(&mut Ui)| {
+            ui.label(l.bold(title, 13.0).color(l.dim));
+            ui.add_space(2.0);
             l.card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(l.bold(title, 14.0));
-                if !about.is_empty() {
-                    ui.label(l.text(about, 13.0).color(l.dim));
-                }
-                ui.add_space(10.0);
                 body(ui);
             });
-            ui.add_space(12.0);
+            ui.add_space(14.0);
         };
-        card(ui, "Theme", "", &mut |ui| l.choice(ui, &["System", "Light", "Dark"], &mut self.set.theme));
-        card(ui, "Accent color", "", &mut |ui| l.accents(ui, &mut self.set.accent));
-        card(ui, "Give up after", "Stubborn apps need longer.", &mut |ui| l.choice(ui, &["3 min", "10 min", "30 min"], &mut self.set.limit));
-        card(ui, "Readable code", "Also saves the code as text: java listings, and for unity games every class with where its code is. Takes longer and more space.", &mut |ui| l.choice(ui, &["Off", "On"], &mut self.set.readable));
-        card(ui, "Source code", "Turns the code back into something you can read: .java files with jadx, and .cs files with ghidra for Unity games. The installer gets those two for you. Big games can take half an hour.", &mut |ui| l.choice(ui, &["Off", "On"], &mut self.set.source));
-        card(ui, "Pictures, models and sounds", "Also saves what the app shows and plays. Unity games have theirs packed, those come out as png and obj. Takes longer and a lot more space.", &mut |ui| l.choice(ui, &["Off", "On"], &mut self.set.assets));
+        group(ui, "Look", &mut |ui| {
+            l.option(ui, "Theme", "", 240.0, |ui| {
+                ui.set_max_width(240.0);
+                l.choice(ui, &["System", "Light", "Dark"], &mut self.set.theme);
+            });
+            l.between(ui);
+            l.option(ui, "Accent color", "", 300.0, |ui| l.accents(ui, &mut self.set.accent));
+        });
+        group(ui, "What you want from an app", &mut |ui| {
+            l.option(ui, "Readable code", "A listing next to the code: every java class, and for unity games which code is whose. Takes longer and more space.", 40.0, |ui| l.switch(ui, "Readable code", &mut self.set.readable));
+            l.between(ui);
+            l.option(ui, "Source code", "Turns the code back into .java files with jadx, and .cs files with ghidra for unity games. The installer gets those two for you. Big games can take half an hour.", 40.0, |ui| l.switch(ui, "Source code", &mut self.set.source));
+            l.between(ui);
+            l.option(ui, "Pictures, models and sounds", "What the app shows and plays. Unity games have theirs packed, those come out as png and obj. Takes longer and a lot more space.", 40.0, |ui| l.switch(ui, "Pictures, models and sounds", &mut self.set.assets));
+            l.between(ui);
+            l.option(ui, "Give up after", "Stubborn apps need longer.", 240.0, |ui| {
+                ui.set_max_width(240.0);
+                l.choice(ui, &["3 min", "10 min", "30 min"], &mut self.set.limit);
+            });
+        });
         let was = self.set.updates;
-        card(ui, "Updates", "Asks GitHub for the newest version when it opens. That's the only time it goes online.", &mut |ui| l.choice(ui, &["Off", "On"], &mut self.set.updates));
-        if self.set.updates != was && self.set.updates == 1 {
-            self.check(ui.ctx());
-        }
         let said = self.newest.lock().unwrap().clone().filter(|_| self.set.updates == 1);
         let about = match said {
             Some(Ok(Some(v))) => format!("Version {v} is out. "),
@@ -682,7 +689,14 @@ impl App {
             Some(Err(_)) => "Couldn't check for a newer one. ".into(),
             None => String::new(),
         };
-        card(ui, concat!("unmeta ", env!("CARGO_PKG_VERSION")), &(about + "Only use it on apps you're allowed to look inside. Your files stay on this computer. unmeta is MIT, the emulator inside it (unicorn) is GPL 2, the fonts are Google Sans Flex and Code (OFL) and Hack (MIT), the icons are Phosphor (MIT)."), &mut |_| {});
+        group(ui, "About", &mut |ui| {
+            l.option(ui, "Look for updates", &(about.clone() + "Asks GitHub for the newest version when it opens. That's the only time it goes online."), 40.0, |ui| l.switch(ui, "Look for updates", &mut self.set.updates));
+            l.between(ui);
+            l.option(ui, concat!("unmeta ", env!("CARGO_PKG_VERSION")), "Only use it on apps you're allowed to look inside. Your files stay on this computer. unmeta is MIT, the emulator inside it (unicorn) is GPL 2, the fonts are Google Sans Flex and Code (OFL) and Hack (MIT), the icons are Phosphor (MIT).", 0.0, |_| {});
+        });
+        if self.set.updates != was && self.set.updates == 1 {
+            self.check(ui.ctx());
+        }
     }
 }
 
