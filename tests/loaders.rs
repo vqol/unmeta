@@ -200,6 +200,10 @@ getters! {
     getter_only_for_strings: "31" "108" => "-DEAGER";
     getter_with_two_layers: "31" => "-DHALF";
     getter_per_string_and_row: "31" => "-DSMALL";
+    getter_after_bulk: "24.4" "31" "108" => "-DBULK=1";
+    getter_after_bulk_in_place: "31" "108" => "-DBULK=2";
+    getter_after_bulk_per_section: "31" "108" => "-DBULK=3";
+    getter_next_to_mean_ones: "31" "108" => "-DMEAN";
     getter_per_chunk: "31" "108" => "-DCHUNKS";
 }
 
@@ -240,6 +244,14 @@ fn getter_opens_it_halfway() {
     for (k, how, opt) in [8, 24].into_iter().flat_map(|k| (1..=6).flat_map(move |h| ["-O2", "-Os", "-O0"].map(|o| (k, h, o)))) {
         let said = getters("halfway", "31", opt, &[&format!("-DBEHIND={how}"), &format!("-DHIDE={k}")]).0.map(|b| b.len()).expect_err(&format!("section {k} BEHIND={how} {opt} is half open and it saved a file"));
         assert!(said.contains("nothing in the game opens"), "{said}");
+    }
+}
+
+/// same as getter_after_bulk, but nobody can ask for a string
+#[test]
+fn getter_after_bulk_out_of_reach() {
+    for opt in ["-O2", "-Os", "-O0"] {
+        getters("bulk_hidden", "31", opt, &["-DBULK=4"]).0.map(|b| b.len()).expect_err("the strings are still locked and it saved a file");
     }
 }
 

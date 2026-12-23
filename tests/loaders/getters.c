@@ -15,9 +15,13 @@ static u8 *hdr, *made[64];
 #define COUNT ((HDR - 8) / 4 / STEP)
 #define K(k, i) (u8)(KEY(i) + (k) * 31 + 77)
 #define SMALL_K(at, i) (u8)((at) * 13 + (i) * 5 + 9)   // key starts over for every string and row
+#define STRING_K(at, i) (u8)(SMALL_K(at, i) | 128)   // never makes a 0, that's still where it ends
 #ifdef HOST
+#ifdef BULK
+  for (u32 i = 0, s = 0; i < LEN(2); i++) { u8 *c = b + AT(2) + i; if (*c) *c ^= STRING_K(s, i - s); else s = i + 1; }
+#endif
   for (u32 i = 0; i < sizeof file; i++) out[i] = b[i] ^ KEY(i);
-#ifndef CHUNKS
+#if !defined(CHUNKS) && !defined(BULK)
   for (u32 i = HDR; i < SIZE; i++) out[i] = 0xEE;   // what's between the sections is junk
   for (u32 k = 0; k < COUNT; k++) for (u32 i = 0; i < LEN(k); i++) out[AT(k) + i] = b[AT(k) + i] ^ K(k, i);
 #ifdef HALF
@@ -34,6 +38,42 @@ static u8 *hdr, *made[64];
 #endif
 #endif
   f = fopen(v[2], "wb"); for (u32 i = 0; i < SIZE; i++) fputc(out[i], f); fclose(f); return 0; }
+#else
+#ifdef BULK   // init opens all of it, but every string has one more layer that only comes off when somebody asks for it
+static u8 done[SIZE];
+#if BULK == 4   // and here nobody can ask, it needs more than a number
+NI u8 *string(u32 a, u32 b, u32 c, u32 *how) { u32 at = how[5];
+#else
+NI u8 *string(u32 at) {
+#endif
+#if BULK == 3
+  u8 *s = made[2] + at;
+#else
+  u8 *s = g + AT(2) + at;
+#endif
+#if BULK == 2   // right where it is, and only once
+  if (!done[at]) { done[at] = 1; for (u32 i = 0; s[i]; i++) s[i] ^= STRING_K(at, i); }
+  return s; }
+#else
+  u32 n = 0; while (s[n]) n++; u8 *o = malloc(n + 1); for (u32 i = 0; i < n; i++) o[i] = s[i] ^ STRING_K(at, i); o[n] = 0; return o; }
+#endif
+NI int init(void) {
+  u8 *m = load_file("global-metadata.dat"), *o = BULK == 2 ? m : malloc(SIZE);
+#if BULK == 3   // every section goes somewhere else
+  hdr = malloc(HDR); for (u32 i = 0; i < HDR; i++) hdr[i] = m[i] ^ KEY(i);
+  for (u32 k = 0; k < COUNT; k++) { made[k] = malloc(LEN(k)); for (u32 i = 0, at = AT(k); i < LEN(k); i++) made[k][i] = m[at + i] ^ KEY(at + i); }
+#else
+  for (u32 i = 0; i < SIZE; i++) o[i] = m[i] ^ KEY(i); g = hdr = o;
+#endif
+  // it needs some of them right away, and then something goes wrong
+  u32 how[6]; for (u32 at = 0, n = 0; n < 9; n++) { how[5] = at;
+#if BULK == 4
+    u8 *s = string(0, 0, 0, how);
+#else
+    u8 *s = string(at);
+#endif
+    while (*s) s++, at++; at++; }
+  return *(volatile int *)0x1e60884; }
 #else
 long pread(int, void *, u64, long); static int file; u8 *section(u32);
 NI int init(void) {
@@ -108,6 +148,14 @@ NI u8 *rest(u32 k) { if (k != LATER) return 0; u32 n = LEN(k); u8 *b = made[k];
 #endif
   for (u32 i = 0; i < n; i++) o[i] = b[i] ^ (u8)(i * 3 + 1); return o; }
 #endif
+#ifdef MEAN   // funcs that never come back, or give out way too much
+NI void stuck(void) { for (;;) __asm__(""); }
+NI u8 *forever(u32 k) { u8 *o = malloc(SIZE); for (u32 i = 0;; i++) o[i % SIZE] = g[i % SIZE] ^ (u8)k; }
+NI u8 *hungry(u32 k) { for (;;) { u8 *o = malloc(1 << 20); o[0] = g[k % SIZE] ^ 5; } }
+NI u8 *tails(u32 k) { u8 *o = malloc(SIZE); for (u32 i = k + 1; i < SIZE - 9; i++) o[i - k - 1] = g[i] ^ 0x35; return o; }   // one byte less every time
+NI u8 *over(u32 k) { u8 *o = malloc(SIZE * 2); u64 at = SIZE - 3 + k; for (u32 i = 0; i < 64; i++) o[i] = g[at + i] ^ 0x35; return o; }
+NI u8 *huge(u64 k) { u8 *o = malloc(64); memcpy(o, g + SIZE - 1, 0x7fffffffffffull + k); return o; }
+#endif
 #ifdef WRONG   // same but with a key for something else
 NI u8 *wrong(u32 k) { if (k >= COUNT || !LEN(k)) return 0; u32 n = LEN(k); u8 *o = malloc(n), *b = g + AT(k); for (u32 i = 0; i < n; i++) o[i] = b[i] ^ (u8)(i * 3 + 1); return o; }
 #endif
@@ -122,5 +170,6 @@ NI u8 *section(u32 k) { if (k >= COUNT || HIDDEN(k) || !LEN(k)) return 0; if (ma
   u8 *o = malloc(n);
 #endif
   for (u32 i = 0; i < n; i++) o[i] = b[i] ^ K(k, i); return made[k] = o; }
+#endif
 #endif
 #endif

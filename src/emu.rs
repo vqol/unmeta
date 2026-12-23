@@ -80,6 +80,8 @@ struct Bits {
     call: u32,
     /// when this call has to be done
     until: Instant,
+    /// had to be stopped
+    late: bool,
     /// how many different ones this call read
     fresh: u64,
     /// the last bytes it read in a row, from where to where in the file
@@ -99,6 +101,8 @@ impl Bits {
     }
 }
 
+/// longest name we look for the end of
+const MAX_STRING: u64 = 0x4000;
 /// how many of those we follow at once
 const OUTS: usize = 64;
 
@@ -241,8 +245,10 @@ impl State {
             }
             return;
         }
-        let off = origin.or_else(|| b.origin(at)).map_or(b.run.0, |o| o.0);
-        let fine = new && read(off);
+        let place = origin.or_else(|| b.origin(at));
+        let off = place.map_or(b.run.0, |o| o.0);
+        // more than what was just read is something else, like a pointer to a buffer whose size came out of the header
+        let fine = new && read(off) && (place.is_some() || (off + n).min(all) <= b.run.1);
         b.outs.retain(|o| !(o.dst..o.dst + o.len).contains(&at));
         if fine {
             if b.outs.len() == OUTS {
@@ -962,7 +968,7 @@ impl<'a> Emu<'a> {
         self.rewind()?;
         let s = self.scout.get_data_mut();
         (s.scouting, s.shortcut) = (false, shortcut);
-        s.bits = Some(Bits { seen: vec![0; self.meta.len()], call: 1, until: deadline, fresh: 0, run: (0, 0), wrote: true, outs: vec![], opened: vec![] });
+        s.bits = Some(Bits { seen: vec![0; self.meta.len()], call: 1, until: deadline, late: false, fresh: 0, run: (0, 0), wrote: true, outs: vec![], opened: vec![] });
         self.scout.add_mem_hook(HookType::MEM_WRITE, 1, 0, |uc, _, at, n, _| {
             if !(STACK..STACK + STACK_SZ).contains(&at) {
                 uc.get_data_mut().bit_write(at, n as u64);
@@ -996,6 +1002,7 @@ impl<'a> Emu<'a> {
         self.rewind()?;
         if let Some(b) = &mut self.scout.get_data_mut().bits {
             b.call += 1;
+            b.late = false;
             b.until = Instant::now() + std::time::Duration::from_micros(2_000_000 + self.meta.len() as u64);
             (b.fresh, b.run, b.wrote) = (0, (0, 0), true);
             b.outs.clear();
@@ -1010,12 +1017,30 @@ impl<'a> Emu<'a> {
         }
         let back = self.scout.reg_read(R::X0).map_err(er)?;
         let s = self.scout.get_data();
-        let outs = s.bits.iter().flat_map(|b| b.outs.iter().chain(&b.opened));
+        let Some(bits) = &s.bits else { return Ok(None) };
         let hit = [back, ROOM].into_iter().find_map(|p| {
-            let copies = s.copies[self.copies.len()..].iter().filter(|c| c.old.is_none());
-            outs.clone().map(|o| (o.dst, o.off, o.len)).chain(copies.map(|c| (c.dst, c.off, c.len))).find(|o| (o.0..o.0 + o.2).contains(&p))
+            let copies = s.copies.iter().skip(self.copies.len()).filter(|c| c.old.is_none());
+            bits.outs.iter().map(|o| (o.dst, o.off, o.len)).chain(copies.map(|c| (c.dst, c.off, c.len))).find(|o| (o.0..o.0 + o.2).contains(&p))
         });
-        Ok(hit.and_then(|(dst, off, len)| self.part(dst, off, len)))
+        let old = |at: u64| bits.opened.iter().find(|o| (o.dst..o.dst + o.len).contains(&at)).map(|o| (o.off + at - o.dst, o.dst + o.len - at));
+        let zero = |at: u64| self.scout.mem_read_as_vec(at, 1).is_ok_and(|b| b == [0]);
+        Ok(match hit {
+            // in place, and it stopped at a 0. nobody writes that one again
+            Some((dst, off, len)) if old(dst + len).is_some_and(|o| o.0 == off + len) && zero(dst + len) => self.part(dst, off, len + 1),
+            Some((dst, off, len)) => self.part(dst, off, len),
+            // the loader asked for this string before us, or there's nothing in it. then the game only says where it is
+            // where a buffer starts it's all of that
+            None => bits.opened.iter().find(|o| o.dst == back).and_then(|o| self.part(o.dst, o.off, o.len)).or_else(|| old(back).and_then(|(off, left)| {
+                let (off, mut b) = self.part(back, off, left.min(MAX_STRING))?;
+                b.truncate(b.iter().position(|x| *x == 0)? + 1);
+                Some((off, b))
+            })),
+        })
+    }
+
+    /// did the last get() never come back?
+    pub fn late(&self) -> bool {
+        self.scout.get_data().bits.as_ref().is_some_and(|b| b.late)
     }
 
     /// reads one opened part, never more of it than the file has
@@ -1174,6 +1199,7 @@ fn hooks(uc: &mut Unicorn<State>) -> Result<(), String> {
         }
         // a getter that goes on forever
         if s.bits.as_ref().is_some_and(|b| b.call > 1 && (s.blocks > GETTER_BLOCKS + b.fresh * 1000 || s.blocks % 1024 == 0 && Instant::now() > b.until)) {
+            s.bits.as_mut().unwrap().late = true;
             let _ = uc.emu_stop();
             return;
         }

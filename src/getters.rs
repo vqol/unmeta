@@ -20,7 +20,7 @@ pub fn ask(e: &Elf, meta: &[u8], loader: u64, shortcut: bool, stop: Instant) -> 
     let broke = |x| (0, x);
     let slow = || (4, "the game opens its metadata bit by bit, and there wasn't enough time to get all of it. more with -t".to_string());
     let mut emu = Emu::new(e, meta).map_err(broke)?;
-    let mut bits = emu.stay(loader, shortcut, stop).map_err(broke)?;
+    let bits = emu.stay(loader, shortcut, stop).map_err(broke)?;
     let mut getters = vec![];
     let mixing = crate::find::mixing(e);
     for (n, &(f, _)) in e.funcs.iter().enumerate() {
@@ -30,9 +30,15 @@ pub fn ask(e: &Elf, meta: &[u8], loader: u64, shortcut: bool, stop: Instant) -> 
         }
         // some start counting at 1, and not every number has something. one that's only for a single section has to get the right one
         let most = if mixing[n] { MISSES as u64 } else { 4 };
+        let mut late = 0;
         for (i, room_first) in [1, 0].into_iter().chain(2..most).flat_map(|i| [(i, false), (i, true)]) {
             if emu.get(f, i, room_first).map_err(broke)?.is_some() {
                 getters.push((f, room_first));
+                break;
+            }
+            // the other order of args can still be fine, but one that never comes back eats up all the time
+            late += emu.late() as u32;
+            if late > 1 || Instant::now() > stop {
                 break;
             }
         }
@@ -59,19 +65,57 @@ pub fn ask(e: &Elf, meta: &[u8], loader: u64, shortcut: bool, stop: Instant) -> 
         let all = bits.iter().filter(|b| b.0 == 0).map(|b| &b.1[..]);
         [meta].into_iter().chain(all).find_map(|b| Some((layout::sections(b, meta.len())?, b.to_vec())))
     };
-    let mut top = header(&bits);
+    let (mut top, mut got) = (header(&bits), vec![]);
     if top.is_none() {
         // maybe there's a getter for that too
-        all(&mut bits, &[])?;
-        top = header(&bits);
+        all(&mut got, &[])?;
+        top = header(&got);
     }
     let (secs, top) = top.ok_or((0, "no getter opens the header".to_string()))?;
-    all(&mut bits, &secs)?;
+    all(&mut got, &secs)?;
 
-    // what every section is, and how many bytes at its end nobody opened
-    let mut have: Vec<Option<(&[u8], usize)>> = vec![None; secs.len()];
+    // what the loader opened on its own can still have a layer on it. a getter knows better, but that has to show below
+    let early = fill(&secs, &bits, &locked)?;
+    let asked = fill(&secs, &got, &locked)?;
+    let mut doubt = vec![];
+    let mut have = vec![];
+    for (i, (l, g)) in early.into_iter().zip(asked).enumerate() {
+        let same = l.zip(g).is_none_or(|(l, g)| l.0.iter().zip(g.0).all(|(x, y)| x == y));
+        if !same {
+            doubt.push((i, l));
+        }
+        // the one with more in it, if they agree
+        have.push(if same { l.into_iter().chain(g).min_by_key(|x| x.1) } else { g });
+    }
+    let missing: Vec<&str> = secs.iter().zip(&have).filter(|x| x.0 .2 > 0 && x.1.is_none()).map(|x| x.0 .0).collect();
+    if !missing.is_empty() {
+        let some = have.iter().any(|h| h.is_some());
+        return Err((if some { 4 } else { 0 }, format!("the game opens its metadata bit by bit, but nothing in the game opens this: {}", missing.join(", "))));
+    }
+    let s = build(&secs, &top, &have).map_err(|x| (4, x))?;
+    // if it also passes with what the loader had, then nothing says which of the two is right
+    for (i, l) in doubt {
+        crate::also(format_args!("making sure that {} is right", secs[i].0));
+        let g = std::mem::replace(&mut have[i], l);
+        if build(&secs, &top, &have).is_ok() {
+            return Err((4, differ(secs[i].0)));
+        }
+        have[i] = g;
+    }
+    Ok(s)
+}
+
+fn differ(name: &str) -> String {
+    format!("two of the game's own funcs say different things about {name}, so I won't guess")
+}
+
+/// what's in a section, and how many bytes at its end nobody opened
+type Part<'a> = Option<(&'a [u8], usize)>;
+
+fn fill<'a>(secs: &Sections, bits: &'a [Bit], locked: &[Bit]) -> Result<Vec<Part<'a>>, (usize, String)> {
+    let mut have: Vec<Part> = vec![None; secs.len()];
     let edge = |end: usize| secs.iter().any(|s| (s.1 + s.2..(s.1 + s.2).next_multiple_of(4) + 1).contains(&end));
-    for (at, b) in &bits {
+    for (at, b) in bits {
         let end = at + b.len();
         for (&(name, o, n), have) in secs.iter().zip(&mut have).filter(|x| x.0 .2 > 0) {
             // padding at the end of a section can be part of its size, no getter ever goes there
@@ -87,28 +131,28 @@ pub fn ask(e: &Elf, meta: &[u8], loader: u64, shortcut: bool, stop: Instant) -> 
                 continue;
             }
             match have {
-                Some((x, _)) if !x.iter().zip(part).all(|(x, y)| x == y) => return Err((4, format!("two of the game's own funcs say different things about {name}, so I won't guess"))),
+                Some((x, _)) if !x.iter().zip(part).all(|(x, y)| x == y) => return Err((4, differ(name))),
                 Some((_, s)) if *s <= short => {}
                 x => *x = Some((part, short)),
             }
         }
     }
-    let missing: Vec<&str> = secs.iter().zip(&have).filter(|x| x.0 .2 > 0 && x.1.is_none()).map(|x| x.0 .0).collect();
-    if !missing.is_empty() {
-        let got = have.iter().any(|h| h.is_some());
-        return Err((if got { 4 } else { 0 }, format!("the game opens its metadata bit by bit, but nothing in the game opens this: {}", missing.join(", "))));
-    }
+    Ok(have)
+}
+
+/// puts the file together, only if every check there is says it's right
+fn build(secs: &Sections, top: &[u8], have: &[Part]) -> Result<Solved, String> {
     let end = secs.iter().filter(|s| s.2 > 0).map(|s| s.1 + s.2).max().unwrap_or(0);
     // between sections there's nothing, so that stays 0
-    let first = crate::elf::u32at(&top, 8) as usize;
+    let first = crate::elf::u32at(top, 8) as usize;
     let mut file = vec![0; end.max(first).next_multiple_of(4)];
     file[..first].copy_from_slice(&top[..first]);
-    for (&(_, o, _), (b, _)) in secs.iter().zip(&have).filter_map(|(s, h)| Some((s, h.as_ref()?))) {
+    for (&(_, o, _), (b, _)) in secs.iter().zip(have).filter_map(|(s, h)| Some((s, h.as_ref()?))) {
         file[o..o + b.len()].copy_from_slice(b);
     }
-    let s = layout::solve(&file, Some(&[]), &[], None).map_err(|x| (4, x))?;
+    let s = layout::solve(&file, Some(&[]), &[], None)?;
     let mut failed = s.failed.clone();
-    if secs.iter().zip(&have).any(|(s2, h)| h.is_some_and(|h| h.1 > s.unused(s2.0))) {
+    if secs.iter().zip(have).any(|(s2, h)| h.is_some_and(|h| h.1 > s.unused(s2.0))) {
         failed.push("every byte came out");
     }
     // the only check there is for what's in those
@@ -116,7 +160,7 @@ pub fn ask(e: &Elf, meta: &[u8], loader: u64, shortcut: bool, stop: Instant) -> 
         failed.push("string literals are text");
     }
     if !failed.is_empty() {
-        return Err((4, format!("opened everything bit by bit, but {} of {} checks failed: {}", failed.len(), s.checks + 2, failed.join(", "))));
+        return Err(format!("opened everything bit by bit, but {} of {} checks failed: {}", failed.len(), s.checks + 2, failed.join(", ")));
     }
     Ok(s)
 }
@@ -134,6 +178,9 @@ fn walk(emu: &mut Emu, (f, room_first): (u64, bool), secs: &Sections, len: usize
         }
         say(i);
         let hit = emu.get(f, i, room_first)?;
+        if emu.late() {
+            return Ok(Some(vec![]));
+        }
         i += 1;
         missed += 1;
         let Some((o, b)) = hit else { continue };
