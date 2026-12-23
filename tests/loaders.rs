@@ -713,10 +713,26 @@ fn says_which_step_its_on() {
     let (d, apk, _) = fake_apk("steps", "31");
     let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).args([&apk("normal"), &d.join("out.dat").display().to_string(), "--ui"]).output().unwrap();
     let said = String::from_utf8_lossy(&o.stdout).into_owned();
-    assert!(said.contains("@stages Read|Find|Decrypt|Rebuild\n"), "{said}");
+    assert!(said.contains("@stages Read=the app's files|Find=the game's functions|Decrypt=the locked file|Rebuild=the file's sections\n"), "{said}");
     let mut steps: Vec<&str> = said.lines().filter_map(|l| l.strip_prefix("@at ")?.split(' ').next()).collect();
     steps.dedup();
     assert_eq!(steps, ["1", "2", "3", "4"], "{said}");
+}
+
+/// a step that takes long has to keep talking, and what it says has to be true
+#[test]
+fn keeps_talking_while_its_busy() {
+    let want = &clean().1;
+    exact(build("slow", "in_place", &["-O1", "-DSLOW=1500"], &xor(want)), want);
+    let p = |n: &str| format!("{}/slow/{n}", env!("CARGO_TARGET_TMPDIR"));
+    let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).args([p("game.so"), p("meta.dat"), p("out.dat"), "--ui".into()]).output().unwrap();
+    let said = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(o.status.success() && fs::read(p("out.dat")).unwrap() == *want, "{o:?}");
+    let parts: Vec<u32> = said.lines().filter_map(|l| l.strip_prefix("@at 3 ")?.split(' ').next()?.parse().ok()).collect();
+    // it goes through the file at the same speed all the way, so that's what the numbers have to look like
+    assert!(parts.len() > 5 && parts.windows(2).all(|w| w[0] <= w[1]) && *parts.last().unwrap() > 900, "{said}");
+    assert!(parts.iter().any(|p| (200..450).contains(p)) && parts.iter().any(|p| (550..800).contains(p)), "{said}");
+    assert!(said.contains(" million steps"), "{said}");
 }
 
 /// forgetting the output name must not eat somebody's game

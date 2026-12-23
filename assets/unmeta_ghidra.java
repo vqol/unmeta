@@ -205,7 +205,7 @@ public class unmeta_ghidra extends GhidraScript {
                             synchronized (out) { out.write("\u0001" + f.getName() + "\n" + r.getDecompiledFunction().getC()); }
                         }
                         int now = done.incrementAndGet();
-                        if (now % 50 == 0) synchronized (System.out) { System.out.println("@ghidra " + now + " " + want.size()); }
+                        if (now % 10 == 0) synchronized (System.out) { System.out.println("@ghidra " + now + " " + want.size()); }
                     }
                 } finally {
                     d.dispose();

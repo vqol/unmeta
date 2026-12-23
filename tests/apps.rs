@@ -125,7 +125,7 @@ fn folder_with_all_the_code() {
         }
         assert_eq!(got.keys().collect::<Vec<_>>(), want.keys().collect::<Vec<_>>(), "{kind}");
         assert!(got == want, "{kind}: wrong bytes");
-        assert!(said.contains("|Save\n") && steps(&said) == 4 - (kind == "nothing_locked") as usize * 2, "{kind}: {said}");
+        assert!(said.contains("|Save=the files to save\n") && steps(&said) == 4 - (kind == "nothing_locked") as usize * 2, "{kind}: {said}");
         assert_eq!(said.contains("@left 1\n"), kind == "half", "{said}");
     }
 }
@@ -187,7 +187,7 @@ fn talks_to_the_ui() {
     let said = String::from_utf8_lossy(&o.stdout).into_owned();
     let told: Vec<&str> = said.lines().filter(|l| l.starts_with('@') && !l.starts_with("@at ")).collect();
     assert_eq!(steps(&said), 3);
-    assert_eq!(told, ["@stages Read|Find key|Unlock", "@made cocos", "@locked 2 jsc", "@got 53 assets/src/settings.js", "@left 1"], "{said}");
+    assert_eq!(told, ["@stages Read=the app's files|Find key=the keys to try|Unlock=the locked files", "@made cocos", "@locked 2 jsc", "@got 53 assets/src/settings.js", "@left 1"], "{said}");
 }
 
 #[test]

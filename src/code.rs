@@ -128,13 +128,13 @@ pub fn copy(apks: &[impl Deref<Target = [u8]>], to: &mut Folder, step: usize) ->
     })?;
     if crate::ASSETS.load(std::sync::atomic::Ordering::Relaxed) {
         // the code is what people come for, so that still gets saved
-        if let Err(e) = crate::assets::save(apks, to, step) {
+        if let Err(e) = crate::assets::save(apks, to, step + 1) {
             println!("assets: stopped early, {e}");
         }
     }
     if crate::SOURCE.load(std::sync::atomic::Ordering::Relaxed) {
         // same here
-        match crate::source::java(&to.part, step) {
+        match crate::source::java(&to.part, step + 1 + crate::ASSETS.load(std::sync::atomic::Ordering::Relaxed) as usize) {
             Ok(Some((n, what))) => {
                 to.files += n;
                 println!("--source: {what}")
@@ -159,6 +159,7 @@ pub fn readable(dir: &Path) -> Result<usize, String> {
             if p.is_dir() {
                 stack.push(p);
             } else if ext(&p.to_string_lossy().to_lowercase()) == "dex" {
+                crate::also(format_args!("listing what's in {}", p.file_name().unwrap_or_default().to_string_lossy()));
                 let b = fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
                 if let Some(text) = crate::dex::Dex::read(&b).map(|d| d.listing()) {
                     let mut out = p.into_os_string();

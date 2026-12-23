@@ -44,7 +44,6 @@ fn tell(m: impl std::fmt::Display) {
 
 /// how far along it is, for the progress squares: which stage, how much of that is done, and the same in words
 fn at(stage: usize, part: f32, words: impl std::fmt::Display) {
-    static LAST: Mutex<Option<(usize, Instant)>> = Mutex::new(None);
     if !UI.load(Relaxed) {
         return;
     }
@@ -54,10 +53,38 @@ fn at(stage: usize, part: f32, words: impl std::fmt::Display) {
     };
     let mut last = LAST.lock().unwrap();
     // nobody reads faster than this
-    if last.is_none_or(|(s, t)| s != stage || t.elapsed().as_millis() > 100) {
-        *last = Some((stage, Instant::now()));
+    if last.is_none_or(|(s, _, t)| s != stage || t.elapsed().as_millis() > 100) {
+        *last = Some((stage, part, Instant::now()));
         tell(format_args!("at {stage} {} {words}", (part.clamp(0.0, 1.0) * 1000.0) as u32));
     }
+}
+
+/// what at() said last, and when
+static LAST: Mutex<Option<(usize, f32, Instant)>> = Mutex::new(None);
+
+/// the stage it's in, but only when it's time to say something again. for when finding out how far it is costs something
+fn due() -> Option<usize> {
+    let last = if UI.load(Relaxed) { *LAST.lock().unwrap() } else { None };
+    last.filter(|l| l.2.elapsed().as_millis() > 100).map(|l| l.0)
+}
+
+/// still in the same place, but this is what it's doing there
+fn also(words: impl std::fmt::Display) {
+    let last = *LAST.lock().unwrap();
+    if let Some((stage, part, _)) = last {
+        at(stage, part, words);
+    }
+}
+
+/// names the steps for the two apps, and what one square is a piece of. saving and everything after it comes behind these
+fn stages(first: &str, folder: bool, unity: bool) {
+    let more = [
+        (folder, "|Save=the files to save"),
+        (folder && ASSETS.load(Relaxed), "|Assets=the files with assets"),
+        (folder && SOURCE.load(Relaxed), "|Java=the java code"),
+        (folder && SOURCE.load(Relaxed) && unity, "|C#=the game's methods"),
+    ];
+    tell(format_args!("stages {first}{}", more.iter().filter(|m| m.0).map(|m| m.1).collect::<String>()));
 }
 
 fn max_time() -> u64 {
@@ -118,13 +145,16 @@ fn save(out: &str, s: &layout::Solved, b: &[u8], so: &[u8], apks: &[memmap2::Mma
         HOLD.store(0, Relaxed);
         code::copy(apks, &mut to, 5)?;
         if READABLE.load(Relaxed) || SOURCE.load(Relaxed) {
+            // the c# is the last thing it does
+            let step = 5 + ASSETS.load(Relaxed) as usize + if SOURCE.load(Relaxed) { 2 } else { 0 };
+            at(step, 0.0, "finding out which code belongs to which name");
             let r = names(so, s, &mut |l| {
                 if READABLE.load(Relaxed) {
                     to.add("script.json", l.script().as_bytes()).map_err(|e| e.to_string())?;
                     to.add("dump.cs", l.dump().as_bytes()).map_err(|e| e.to_string())?;
                 }
                 if SOURCE.load(Relaxed) {
-                    match source::csharp(so, l, &mut to, 5) {
+                    match source::csharp(so, l, &mut to, step) {
                         Ok(what) => println!("--source: {what}"),
                         Err(e) => {
                             tell(format_args!("need {e}"));
@@ -332,7 +362,7 @@ pub fn run(mut args: Vec<String>) {
         die(if unity { "for a unity game the output has to end in .dat, or be a folder" } else { "this one isn't a unity game, so the output has to end in .zip, or be a folder" });
     }
     let skip = args.iter().any(|a| a == "--skip-locked");
-    tell(format_args!("stages {}{}", if unity { "Read|Find|Decrypt|Rebuild" } else { "Read|Find key|Unlock" }, if folder { "|Save" } else { "" }));
+    stages(if unity { "Read=the app's files|Find=the game's functions|Decrypt=the locked file|Rebuild=the file's sections" } else { "Read=the app's files|Find key=the keys to try|Unlock=the locked files" }, folder, unity);
     at(1, 0.0, "reading the app");
     let (so, meta) = match apks.iter().position(|b| !apk::is_app(b)) {
         None => {
@@ -397,6 +427,7 @@ pub fn run(mut args: Vec<String>) {
     // first go: only the good guesses, only the game itself
     let mut alone = true;
     while let Some(e) = game.take() {
+        at(2, 0.0, format_args!("reading its {} functions", e.funcs.len()));
         let (c, good) = find::candidates(&e, 400);
         println!("{} functions, {good} could be the loader", e.funcs.len());
         // no other libs = those were all tried already

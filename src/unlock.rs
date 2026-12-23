@@ -345,7 +345,7 @@ pub fn run(apks: &[impl Deref<Target = [u8]>], out: &Path, skip: bool, verbose: 
         return Err("nothing in this app looks locked, so there's nothing to unlock".into());
     }
     if locked == 0 || skip && folder {
-        crate::tell("stages Read|Save");
+        crate::stages("Read=the app's files", true, false);
         let mut to = Folder::new(out)?;
         plain_scripts(&packs, &mut to)?;
         code::copy(apks, &mut to, 2)?;

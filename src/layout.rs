@@ -7,6 +7,7 @@ use crate::elf::u32at;
 use crate::schema::{self, Schema, Sec, Sizes};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 pub const MAGIC: u32 = 0xFAB1_1BAF;
 const NONE: u32 = u32::MAX;
@@ -307,6 +308,10 @@ fn grade(b: &[u8], t: &Schema, l: &Layout) -> Found {
 }
 
 const MAX_NODES: usize = 3_000_000;
+
+/// how many ways got tried, and how far the best one got in thousandths
+static TRIED: AtomicUsize = AtomicUsize::new(0);
+static BEST: AtomicUsize = AtomicUsize::new(0);
 /// full checks are slow on big files
 const MAX_VERIFIED: usize = 2_000;
 
@@ -335,6 +340,7 @@ struct Search<'a> {
     cur: Layout,
     sizes: Sizes,
     nodes: usize,
+    ticks: usize,
     verified: usize,
     cut: bool,
     deepest: usize,
@@ -438,6 +444,7 @@ impl Search<'_> {
     /// loads of paths meet at the same offset, so one answer per offset kills them all. ignores how the sections
     /// add up, so it says yes too often but never no by mistake
     fn alive(&mut self, i: usize, at: usize) -> bool {
+        self.tick();
         let Some(s) = self.t.secs.get(i) else { return true };
         if let Some(x) = self.alive.get(&(i, at)) {
             return *x;
@@ -488,9 +495,24 @@ impl Search<'_> {
         self.sizes = before;
     }
 
+    /// says how it's going, for the progress squares. all versions get tried at once, the one that's furthest counts
+    fn tick(&mut self) {
+        self.ticks += 1;
+        if self.ticks % 16 == 0 {
+            TRIED.fetch_add(16, Relaxed);
+            let best = BEST.fetch_max(self.deepest * 1000 / self.t.secs.len().max(1), Relaxed);
+            if crate::due() == Some(4) {
+                let n = TRIED.load(Relaxed);
+                let n = if n < 10_000_000 { format!("{} thousand", n / 1000) } else { format!("{} million", n / 1_000_000) };
+                crate::at(4, best as f32 / 1000.0, format_args!("putting the file back together, tried {n} ways so far"));
+            }
+        }
+    }
+
     fn go(&mut self, i: usize, at: usize) {
         self.nodes += 1;
         self.deepest = self.deepest.max(i);
+        self.tick();
         // already have a clean layout with fewer empty sections, this branch can't beat it
         let still_empty = self.t.secs[i..].iter().filter(|s| never(s)).count();
         if self.best.as_ref().is_some_and(|b| b.score.0 == 0 && empties(&self.cur) + still_empty > b.score.1) {
@@ -693,6 +715,8 @@ pub fn solve(b: &[u8], header: Option<&[u8]>, pieces: &[(usize, usize)], only: O
         }
     }
 
+    TRIED.store(0, Relaxed);
+    BEST.store(0, Relaxed);
     // versions don't affect each other, so one thread each
     let attempt = |want: &dyn Fn(u32) -> bool| -> Vec<(usize, bool, Option<Found>, Schema)> { std::thread::scope(|scope| {
         let runs: Vec<_> = schema::all().filter(|t| want(t.ver)).map(|t| {
@@ -710,7 +734,7 @@ pub fn solve(b: &[u8], header: Option<&[u8]>, pieces: &[(usize, usize)], only: O
                 pool.sort_by_key(|p| std::cmp::Reverse(p.0));
                 let sizes = t.unknown_sizes();
                 let mut s = Search {
-                    b, pool, pieces, best: None, cur: vec![], sizes, nodes: 0, verified: 0, cut: false, deepest: 0, alive: HashMap::new(),
+                    b, pool, pieces, best: None, cur: vec![], sizes, nodes: 0, ticks: 0, verified: 0, cut: false, deepest: 0, alive: HashMap::new(),
                     picks: HashMap::new(), shapes: t.secs.iter().map(|s| shapes(s, &sizes)).collect(), needs: HashMap::new(), t,
                 };
                 s.go(0, header.len());

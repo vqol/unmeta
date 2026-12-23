@@ -783,7 +783,8 @@ impl<'a> Emu<'a> {
     /// constructors unscramble strings and fill tables the loader needs later. one crashing is fine
     fn boot(&mut self) -> Result<(), String> {
         let t0 = Instant::now();
-        for &f in &self.e.init {
+        for (i, &f) in self.e.init.iter().enumerate() {
+            crate::also(format_args!("starting the game's library, part {} of {}", i + 1, self.e.init.len()));
             let _ = self.scout.emu_start(f, DONE, 5_000_000, 0);
             self.scout.context_restore(&self.regs).map_err(er)?;
             if self.scout.get_data().blocks > INIT_BLOCKS || t0.elapsed().as_secs() > 20 {
@@ -857,10 +858,11 @@ impl<'a> Emu<'a> {
     /// string in the file
     pub fn strings(&mut self, stop: Instant) -> Result<HashSet<Vec<u8>>, String> {
         self.scout.get_data_mut().passed = Some(HashSet::new());
-        for &(f, _) in &self.e.funcs {
+        for (i, &(f, _)) in self.e.funcs.iter().enumerate() {
             if Instant::now() > stop {
                 break;
             }
+            crate::also(format_args!("looking for strings in function {} of {}", i + 1, self.e.funcs.len()));
             self.rewind()?;
             let _ = self.scout.emu_start(LOAD_BASE + f, DONE, 200_000, 0);
         }
@@ -891,6 +893,7 @@ impl<'a> Emu<'a> {
         let remaining = deadline.saturating_duration_since(Instant::now()).as_micros() as u64;
         let micros = per_try_micros(self.meta.len(), how.watch, remaining);
         let end = uc.emu_start(LOAD_BASE + entry, DONE, micros, 0);
+        crate::at(3, unlocked(&uc), "the game's own loader is done");
         let raw_pc = uc.reg_read(R::PC).unwrap_or(0);
         let pc = if raw_pc >= LOAD_BASE && raw_pc < LOAD_BASE + self.e.image.len() as u64 { raw_pc - LOAD_BASE } else { raw_pc };
         let s = uc.get_data();
@@ -936,6 +939,36 @@ impl<'a> Emu<'a> {
     }
 }
 
+/// how much of the file isn't what it was anymore, going by a few bytes from all over it. only for the progress squares
+fn unlocked(uc: &Unicorn<State>) -> f32 {
+    const SPOTS: usize = 240;
+    const N: usize = 8;
+    let s = uc.get_data();
+    if s.meta.len() < SPOTS * N {
+        return 0.0;
+    }
+    let at = |i: usize| (s.meta.len() - N) * i / (SPOTS - 1);
+    let new = |i: usize, p: u64| {
+        let mut b = [0; N];
+        uc.mem_read(p, &mut b).is_ok() && b != s.meta[at(i)..at(i) + N]
+    };
+    let mut done = [false; SPOTS];
+    // unpacked files don't line up with the one in the apk
+    if s.inner.is_none() {
+        done.iter_mut().enumerate().for_each(|(i, d)| *d = new(i, META + at(i) as u64));
+    }
+    let copies = s.copies.iter().rev().take(2000).filter(|c| c.old.is_none()).map(|c| (c.dst, c.off, c.len));
+    for (dst, off, len) in copies.chain(s.streams.iter().map(|c| (c.dst, c.off, c.len))) {
+        for i in 0..SPOTS {
+            let p = at(i) as u64;
+            if !done[i] && p >= off && p + N as u64 <= off.saturating_add(len) {
+                done[i] = s.inner.is_some() || new(i, dst + (p - off));
+            }
+        }
+    }
+    done.iter().filter(|d| **d).count() as f32 / SPOTS as f32
+}
+
 /// a call is about to happen. could any of the args be a key?
 fn note_strings(uc: &mut Unicorn<State>) {
     /// nobody's key is longer
@@ -970,6 +1003,11 @@ fn hooks(uc: &mut Unicorn<State>) -> Result<(), String> {
         let s = uc.get_data_mut();
         s.blocks += 1;
         s.ticks += 1;
+        if s.blocks % (1 << 14) == 0 && s.asked.is_some() && !s.scouting && crate::due() == Some(3) {
+            let n = s.blocks as f32 / 1e6;
+            crate::at(3, unlocked(uc), format_args!("running the game's own loader, {n:.1} million steps so far"));
+        }
+        let s = uc.get_data_mut();
         if s.passed.is_some() && s.blocks > KEY_BLOCKS {
             let _ = uc.emu_stop();
             return;
