@@ -9,6 +9,7 @@ mod look;
 mod model;
 mod phone;
 mod sound;
+mod temp;
 mod viewer;
 
 use eframe::egui::{self, pos2, vec2, Align, Color32, Layout, Rect, RichText, Sense, Ui};
@@ -24,6 +25,7 @@ fn main() -> eframe::Result {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == engine::FLAG) {
         args.remove(0);
+        let _held = temp::hold();
         unmeta::run(args);
         return Ok(());
     }
@@ -167,6 +169,7 @@ type Newest = Arc<Mutex<Option<Result<Option<String>, String>>>>;
 impl App {
     fn new(cc: &eframe::CreationContext, files: Vec<PathBuf>) -> App {
         look::fonts(&cc.egui_ctx);
+        temp::sweep();
         let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../android/res/drawable-nodpi/mark.png")).unwrap_or_default();
         let pixels = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
         let mut a = App {
@@ -181,7 +184,7 @@ impl App {
             log: false,
             steps: look::Steps::default(),
             mark: cc.egui_ctx.load_texture("mark", pixels, egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear))),
-            out: std::env::temp_dir().join(format!("unmeta-{}", std::process::id())),
+            out: temp::home().join("code"),
             inside: vec![],
             viewer: None,
             any_locked: true,
@@ -791,6 +794,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.clean();
         self.phone.clean(true);
+        temp::done();
     }
 
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {

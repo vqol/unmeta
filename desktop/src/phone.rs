@@ -40,11 +40,11 @@ pub struct Page {
 
 /// where the apps go til another one gets opened
 fn place(n: usize) -> PathBuf {
-    std::env::temp_dir().join(format!("unmeta-{}-phone-{n}", std::process::id()))
+    crate::temp::home().join(format!("phone-{n}"))
 }
 
 pub fn is_ours(p: &std::path::Path) -> bool {
-    p.starts_with(std::env::temp_dir()) && p.parent().and_then(|d| d.file_name()).is_some_and(|n| n.to_string_lossy().starts_with(&format!("unmeta-{}-phone-", std::process::id())))
+    p.starts_with(crate::temp::home())
 }
 
 impl Page {

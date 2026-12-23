@@ -260,7 +260,7 @@ impl Engine {
     pub fn start(args: Vec<String>, hide: String, ctx: egui::Context) -> Engine {
         let run = Arc::new(Mutex::new(Run::default()));
         let mut c = gently(std::env::current_exe().unwrap_or("unmeta-app".into()));
-        c.arg(FLAG).args(args).arg("--ui").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        c.arg(FLAG).args(args).arg("--ui").env(crate::temp::HOLD, crate::temp::lock()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000 | 0x4000); // no black console window, and everything else goes first
         let child = match c.spawn() {
@@ -307,6 +307,7 @@ impl Drop for Engine {
         // the thread only takes this once the process is done, so it's never held for long
         if let Some(p) = self.child.lock().unwrap().as_mut() {
             let _ = p.kill();
+            let _ = p.wait(); // it's still writing til it's really gone
         }
     }
 }
