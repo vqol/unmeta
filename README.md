@@ -54,7 +54,7 @@ is missing, nothing else needs that. run the same line again to update, the app 
 
 <div align="center">
 
-<img src="assets/app.png" width="880" alt="the desktop app, showing the unlocked scripts of a game">
+<img src="assets/app.png" width="880" alt="the desktop app, showing the source code of an app">
 
 <sub>a made-up app. everything with a blue dot was encrypted a second ago.</sub>
 
