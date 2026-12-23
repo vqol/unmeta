@@ -35,6 +35,10 @@ pub struct Folder {
     files: usize,
     /// what the app's pictures and so on were called before they got short names in the store
     pub before: HashMap<String, String>,
+    /// file in here -> which one in the app it's from, for `unmeta build`
+    pub from: HashMap<String, crate::build::From>,
+    /// (name in the app, file in here) of what got turned into text
+    pub texts: Vec<(String, String)>,
 }
 
 impl Folder {
@@ -55,7 +59,7 @@ impl Folder {
     pub fn new(to: &Path) -> Result<Folder, String> {
         let part = Self::free(to)?;
         fs::create_dir_all(&part).map_err(|e| format!("{}: {e}", part.display()))?;
-        Ok(Folder { part, to: to.into(), names: HashSet::new(), files: 0, before: HashMap::new() })
+        Ok(Folder { part, to: to.into(), names: HashSet::new(), files: 0, before: HashMap::new(), from: HashMap::new(), texts: vec![] })
     }
 
     pub fn add(&mut self, name: &str, b: &[u8]) -> io::Result<()> {
@@ -126,7 +130,8 @@ impl Folder {
             for (class, text) in &all {
                 // a.smali and A.smali are the same file on some disks. what it's called doesn't matter, the class is in there too
                 let name = (1..).map(|k| safe_name(&if k == 1 { format!("{dir}/{class}.smali") } else { format!("{dir}/{class}.{k}.smali") })).find(|n| !self.names.contains(&n.to_lowercase())).unwrap();
-                self.add(&name, text.as_bytes()).map_err(|e| format!("{name}: {e}"))?;
+                let to = self.put(&name, text.as_bytes()).map_err(|e| format!("{name}: {e}"))?;
+                self.texts.push((n.clone(), to));
             }
             fs::remove_file(&from).map_err(|e| format!("{n}: {e}"))?;
             self.names.remove(&n.to_lowercase());
@@ -138,6 +143,7 @@ impl Folder {
     }
 
     pub fn finish(self) -> Result<(), String> {
+        crate::build::list(&self)?;
         // an empty one can be there already, windows won't rename over that
         let _ = fs::remove_dir(&self.to);
         fs::rename(&self.part, &self.to).map_err(|e| format!("{}: {e}", self.to.display()))?;
@@ -206,6 +212,7 @@ pub fn copy(apks: &[impl Deref<Target = [u8]>], to: &mut Folder, step: usize) ->
     }
     if crate::SMALI.load(std::sync::atomic::Ordering::Relaxed) {
         to.smali()?;
+        crate::build::keep(apks, to)?;
     }
     Ok(())
 }
@@ -241,8 +248,9 @@ fn resources(apks: &[impl Deref<Target = [u8]>], to: &mut Folder) -> Result<(), 
     if !bad.is_empty() {
         println!("couldn't unpack {}{}", bad[..bad.len().min(3)].join(", "), if bad.len() > 3 { format!(" and {} more", bad.len() - 3) } else { String::new() });
     }
-    for (n, x, _) in done {
-        to.add(&n, x.as_bytes()).map_err(|e| format!("{n:?}: {e}"))?;
+    for (n, x, from) in done {
+        let put = to.put(&n, x.as_bytes()).map_err(|e| format!("{n:?}: {e}"))?;
+        to.texts.push((from, put));
     }
     Ok(())
 }
