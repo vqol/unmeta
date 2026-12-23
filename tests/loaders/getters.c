@@ -5,6 +5,9 @@
 int main(int c, char **v) { static u8 file[1 << 20], out[1 << 20]; void *f = fopen(v[1], "rb"); fread(file, 1, sizeof file, f);
   int fputc(int, void *), fclose(void *); u8 *hdr = file, *b = file;
 #else
+#ifdef CROWD
+#include "crowd.h"
+#endif
 static u8 *hdr, *made[64];
 #ifndef SKIP
 #define SKIP 2
