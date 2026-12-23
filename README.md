@@ -62,7 +62,7 @@ is missing, nothing else needs that. run the same line again to update, the app 
 
 | 🔍 look | 🔓 unlock | 📂 read |
 |---|---|---|
-| says what an app is made with and which files are locked | finds the way in by itself, and checks every file before it says it's done | folders, tabs, search, code colors, raw bytes and pictures. save it all when you're happy |
+| says what an app is made with and which files are locked | finds the way in by itself, and checks every file before it says it's done | folders, tabs, search, code colors, raw bytes, pictures and 3d models you can turn. save it all when you're happy |
 
 there's a **phone app** too. `android/build.sh` makes an app that lists what you've got installed. tap one, it unlocks it right there and you can look through the files. no root. tried on a virtual phone with fake apps so far.
 
