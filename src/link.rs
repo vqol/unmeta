@@ -695,16 +695,17 @@ impl Linked<'_> {
     /// every global that gets something from the metadata: where, what kind, its number.
     /// 1 = a class, 2 = a type, 3 = a method, 4 = a field, 5 = a string, 6 = a method with its <T>s filled in
     fn filled(&self) -> Vec<(u64, u32, u32)> {
-        match self.s.number() {
-            // nobody checked how a real one above 31 does it. same for where a class has its statics, that comes from these too
-            27..=31 => (0..self.b.len() as u64 / 8).filter_map(|i| {
-                let v = u64at(self.b, i as usize * 8);
-                let kind = v >> 29;
-                (v & 1 == 1 && (1..=6).contains(&kind)).then_some((i * 8, kind as u32, (v as u32 & 0x1fff_ffff) >> 1))
-            }).collect(),
-            ..27 => self.old_globals().unwrap_or_default(),
-            _ => vec![],
-        }
+        let gone = match self.s.number() {
+            ..27 => return self.old_globals().unwrap_or_default(),
+            // one of the 106 ones threw kind 2 out, so everything after it is one lower. the file doesn't say which 106 it is
+            106 => return vec![],
+            v => (v > 106) as u64,
+        };
+        (0..self.b.len() as u64 / 8).filter_map(|i| {
+            let v = u64at(self.b, i as usize * 8);
+            let kind = (v >> 29) + if v >> 29 > 1 { gone } else { 0 };
+            (v & 1 == 1 && (1..=6).contains(&kind)).then_some((i * 8, kind as u32, (v as u32 & 0x1fff_ffff) >> 1))
+        }).collect()
     }
 
     /// til v26 the lib has a list with all of them, and the metadata says "number 5 in there is string 3"

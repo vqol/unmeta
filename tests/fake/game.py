@@ -120,8 +120,9 @@ def inside_class(ver):
     return f'\n#define STATICS {a}\n#define STARTED {b}\n'
 def filled(ver):
     # til 26 they start empty and a list in the metadata says what goes in, after that the lib has it
+    # 107 threw kind 2 out, so everything after it is one lower
     V = float(ver)
-    c = ''.join(f'{"Class" if k == 1 else "void"} *volatile {n} = (void *){0 if V < 27 else f"{k << 29 | i << 1 | 1}ul"};' for n, (k, i, _) in slots.items())
+    c = ''.join(f'{"Class" if k == 1 else "void"} *volatile {n} = (void *){0 if V < 27 else f"{(k - (V >= 107 and k > 1)) << 29 | i << 1 | 1}ul"};' for n, (k, i, _) in slots.items())
     # the older ones also ask if there's anything to set up
     return c + '\n#define HAS_START(k) ' + ('(k->bits & 2)' if V < 27 else '1') + '\n'
 code = {

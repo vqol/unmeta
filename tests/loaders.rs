@@ -753,7 +753,7 @@ fn code_through_ghidra() {
 #[test]
 fn slots_of_every_version() {
     use std::os::unix::fs::PermissionsExt;
-    for version in ["24.0", "24.1", "24.2", "24.4", "27", "29", "31"] {
+    for version in ["24.0", "24.1", "24.2", "24.4", "27", "29", "31", "35", "38", "39", "104", "105", "106", "107", "108"] {
         let d = dir(&format!("slots{version}"));
         let p = |n: &str| d.join(n).display().to_string();
         sh("python3", &[format!("{SRC}/fake/game.py"), p(""), version.into()]);
@@ -762,7 +762,14 @@ fn slots_of_every_version() {
         fs::write(&f, format!("#!/bin/sh\nshift 9\ncp $1 {}\ncat {SRC}/fake/ghidra.txt > $2", p("feed.txt"))).unwrap();
         fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
         let mut homes = vec![p("ghidra")];
-        homes.extend(std::env::var("GHIDRA_INSTALL_DIR"));
+        // the real one takes a while, so only where something in there is different
+        if ["24.0", "24.1", "24.4", "31", "39", "108"].contains(&version) {
+            homes.extend(std::env::var("GHIDRA_INSTALL_DIR"));
+        }
+        if version == "106" {
+            // there are two kinds of 106 and the file doesn't say which, so nothing gets a name there
+            fs::write(d.join("slots.json"), "{}").unwrap();
+        }
         for (i, home) in homes.iter().enumerate() {
             let to = format!("all{i}");
             let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).args([p("game.so"), p("game.dat"), p(&to), "--source".into()]).env("GHIDRA_INSTALL_DIR", home).output().unwrap();
