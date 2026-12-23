@@ -3,9 +3,48 @@ use eframe::egui;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// start ourselves with this first and we're the command line tool
 pub const FLAG: &str = "--engine";
+
+/// one step, and how long every little part of it took. that's what the squares are made of
+#[derive(Clone, Default)]
+pub struct Step {
+    pub name: String,
+    /// what all of its squares together are, like "the locked file"
+    pub what: String,
+    /// how much of it is done
+    pub part: f32,
+    /// seconds, in equal shares from the start of the step to its end
+    took: Vec<f32>,
+}
+
+/// how finely the time gets kept. there are never more squares than this in one step
+const SHARES: usize = 120;
+
+impl Step {
+    fn new(s: &str) -> Step {
+        let (name, what) = s.split_once('=').unwrap_or((s, "the work"));
+        Step { name: name.into(), what: what.into(), part: 0.0, took: vec![0.0; SHARES] }
+    }
+
+    /// that much time went into getting from here to there. no further than before = it's all from the share it's stuck on
+    fn add(&mut self, from: f32, to: f32, secs: f32) {
+        let share = |p: f32| ((p * SHARES as f32) as usize).min(SHARES - 1);
+        let (a, b) = (share(from), if to > from { ((to * SHARES as f32).ceil() as usize).clamp(share(from) + 1, SHARES) } else { share(from) + 1 });
+        self.took[a..b].iter_mut().for_each(|t| *t += secs / (b - a) as f32);
+    }
+
+    /// seconds that went into square i out of n
+    pub fn took(&self, i: usize, n: usize) -> f32 {
+        self.took.get(i * SHARES / n..(i + 1) * SHARES / n).map_or(0.0, |t| t.iter().sum())
+    }
+
+    pub fn total(&self) -> f32 {
+        self.took.iter().sum()
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct Run {
@@ -18,11 +57,12 @@ pub struct Run {
     pub left: usize,
     /// how many ended up in the folder
     pub files: usize,
-    /// the steps it goes through, which one it's on (from 0), how much of that is done, and that in words
-    pub steps: Vec<String>,
+    /// the steps it goes through, which one it's on (from 0), and what it's doing there
+    pub steps: Vec<Step>,
     pub step: usize,
     pub furthest: usize,
-    pub part: f32,
+    /// when it last said something about that
+    since: Option<Instant>,
     doing: String,
     pub version: Option<String>,
     pub plain: bool,
@@ -82,12 +122,11 @@ impl Run {
         match what {
             "made" => self.made = rest.into(),
             "locked" => self.locked.push((second.into(), n)),
-            "stages" => self.steps = rest.split('|').map(|s| s.into()).collect(),
+            "stages" => self.steps = rest.split('|').map(Step::new).collect(),
             "at" => {
                 let (part, doing) = second.split_once(' ').unwrap_or((second, ""));
-                self.step = n.saturating_sub(1);
-                self.furthest = self.furthest.max(self.step);
-                self.part = part.parse().unwrap_or(0.0) / 1000.0;
+                let secs = self.since.replace(Instant::now()).map_or(0.0, |t| t.elapsed().as_secs_f32());
+                self.moved(n.saturating_sub(1), part.parse().unwrap_or(0.0) / 1000.0, secs);
                 self.doing = doing.into();
             }
             "left" => self.left = n,
@@ -101,6 +140,38 @@ impl Run {
             }
             _ => {}
         }
+    }
+
+    /// it got to here, and that took this long
+    fn moved(&mut self, step: usize, part: f32, secs: f32) {
+        let same = step == self.step;
+        if let Some(s) = self.steps.get_mut(self.step) {
+            s.add(s.part, if same { part } else { s.part }, secs);
+        }
+        if step > self.furthest {
+            // only gets this far when everything before it worked out. squares it didn't need stay light
+            self.steps.iter_mut().take(step).for_each(|s| s.part = 1.0);
+            self.furthest = step;
+        }
+        if let Some(s) = self.steps.get_mut(step) {
+            s.part = part;
+        }
+        self.step = step;
+    }
+
+    /// the time since it last said something counts too, that's how a square gets darker while it's stuck
+    fn wait(&mut self, secs: f32) {
+        if let Some(s) = self.steps.get_mut(self.step) {
+            s.add(s.part, s.part, secs);
+        }
+    }
+
+    fn at_this_moment(&self) -> Run {
+        let mut r = self.clone();
+        if let (None, Some(t)) = (r.ok, r.since) {
+            r.wait(t.elapsed().as_secs_f32());
+        }
+        r
     }
 
     pub fn made(&self) -> String {
@@ -137,7 +208,11 @@ impl Run {
             }
             State::Working => (if any_locked { "Unlocking" } else { "Getting the code" }, match self.steps.len() {
                 0 => "Starting".into(),
-                n => format!("Step {} of {n}, {}", self.step + 1, self.doing),
+                n => {
+                    let secs = self.steps.get(self.step).map_or(0, |s| s.total() as u64);
+                    let time = if secs < 3 { String::new() } else { format!(", {}:{:02}", secs / 60, secs % 60) };
+                    format!("Step {} of {n}, {}{time}", self.step + 1, self.doing)
+                }
             }),
             State::Which => ("Which one is it?", format!("It's decrypted, but it can be metadata v{}. They look the same inside, so pick the one this game's Unity version uses.", self.which.join(" or v"))),
             State::Done => {
@@ -192,7 +267,10 @@ impl Engine {
                     // errors are one or two lines right before it quits, so nothing's waiting on this
                     read(err.map(|x| Box::new(x) as _));
                     let ok = c.lock().unwrap().as_mut().and_then(|p| p.wait().ok()).is_some_and(|s| s.success());
-                    r.lock().unwrap().ok = Some(ok);
+                    let mut r = r.lock().unwrap();
+                    *r = r.at_this_moment();
+                    r.ok = Some(ok);
+                    drop(r);
                     ctx.request_repaint();
                 });
                 child
@@ -208,7 +286,7 @@ impl Engine {
     }
 
     pub fn now(&self) -> Run {
-        self.run.lock().unwrap().clone()
+        self.run.lock().unwrap().at_this_moment()
     }
 }
 
@@ -217,6 +295,57 @@ impl Drop for Engine {
         // the thread only takes this once the process is done, so it's never held for long
         if let Some(p) = self.child.lock().unwrap().as_mut() {
             let _ = p.kill();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run() -> Run {
+        let mut r = Run::default();
+        r.line("@stages Read=the app's files|Find=the game's functions|Decrypt=the locked file");
+        r
+    }
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.01
+    }
+
+    #[test]
+    fn time_lands_in_the_right_squares() {
+        let mut r = run();
+        r.moved(1, 0.0, 1.0);
+        assert!(near(r.steps[0].took(0, 6), 1.0) && r.steps[0].part == 1.0);
+        r.moved(1, 0.5, 3.0);
+        let f = |r: &Run, i| r.steps[1].took(i, 6);
+        assert!((0..3).all(|i| near(f(&r, i), 1.0)) && (3..6).all(|i| near(f(&r, i), 0.0)));
+        // stuck: only the square it's on gets darker
+        r.moved(1, 0.5, 2.0);
+        r.wait(2.0);
+        assert!(near(f(&r, 3), 4.0) && near(f(&r, 2), 1.0) && near(f(&r, 4), 0.0));
+        assert!(near(r.steps[1].total(), 7.0));
+    }
+
+    #[test]
+    fn going_back_keeps_what_it_found_out() {
+        let mut r = run();
+        r.moved(1, 0.2, 0.0);
+        r.moved(2, 0.0, 1.0);
+        r.moved(2, 0.4, 1.0);
+        // that one wasn't it, next function
+        r.moved(1, 0.3, 5.0);
+        assert!(r.steps[1].part == 0.3 && r.steps[2].part == 0.4 && near(r.steps[2].total(), 6.0));
+        r.moved(2, 0.0, 1.0);
+        assert!(r.steps[1].part == 0.3 && r.steps[2].part == 0.0 && near(r.steps[2].total(), 6.0));
+    }
+
+    #[test]
+    fn odd_lines_are_fine() {
+        let mut r = run();
+        for l in ["@at", "@at 0", "@at 99 5000 x", "@at 2 -7 x", "@at 2 9999 x", "@at 2 1000 x", "@at 2 0 x", "@at x y z"] {
+            r.line(l);
+            r.wait(1.0);
         }
     }
 }

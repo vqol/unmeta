@@ -369,13 +369,13 @@ impl App {
             ui.label(l.text(&sub, 16.0).color(l.dim));
             // only looking has no steps, and one that broke shows the furthest it got
             if self.unlocking && !run.steps.is_empty() && !run.plain {
-                let (step, part) = match state {
-                    engine::State::Done | engine::State::Which => (run.steps.len(), 0.0),
-                    engine::State::Failed => (run.furthest, 0.0),
-                    _ => (run.step, run.part),
+                let step = match state {
+                    engine::State::Done | engine::State::Which => run.steps.len(),
+                    engine::State::Failed => run.furthest,
+                    _ => run.step,
                 };
                 ui.add_space(20.0);
-                self.steps.show(ui, l, &run.steps, step, part, state == engine::State::Working, state == engine::State::Failed);
+                self.steps.show(ui, l, &run.steps, step, state == engine::State::Working, state == engine::State::Failed);
             }
         });
         ui.add_space(14.0);

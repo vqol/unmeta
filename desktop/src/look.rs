@@ -1,5 +1,6 @@
 //! same look as the phone app: greys with a bit of the accent in them, big round shapes, clovers
 use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, FontFamily, FontId, Rect, Response, RichText, Sense, Ui};
+use crate::engine::Step;
 use std::sync::Arc;
 
 pub const ACCENTS: [(&str, [u8; 3]); 7] = [
@@ -208,54 +209,106 @@ fn clover(m: &mut egui::Mesh, at: egui::Pos2, size: f32, turn: f32, bend: f32, c
     }
 }
 
-/// progress as squares, one block for every step. they fill up as the step gets done, and the block it died in goes red
+/// a block of squares for every step. a square is an equal share of that step, and the longer it took the darker it is
 #[derive(Default)]
 pub struct Steps {
-    step: usize,
-    shown: f32,
+    /// how full every block looks right now, it slides to where it should be
+    shown: Vec<f32>,
 }
 
 const ROWS: usize = 6;
 const RED: Color32 = Color32::from_rgb(0xd2, 0x45, 0x2d);
 
+/// how dark a square is that took this long. 0.05 seconds or less is the lightest, a minute the darkest
+fn hard(secs: f32) -> f32 {
+    ((secs.max(1e-3) / 0.05).ln() / (60.0f32 / 0.05).ln()).clamp(0.0, 1.0)
+}
+
+fn shade(l: Look, hard: f32) -> Color32 {
+    let (easy, dark) = (mix(l.accent, Color32::WHITE, 0.62), mix(l.accent, Color32::BLACK, 0.55));
+    if hard < 0.5 { mix(easy, l.accent, hard * 2.0) } else { mix(l.accent, dark, hard * 2.0 - 1.0) }
+}
+
+fn time(secs: f32) -> String {
+    match secs {
+        0.0..0.05 => "no time at all".into(),
+        0.0..10.0 => format!("{secs:.1} seconds"),
+        0.0..60.0 => format!("{secs:.0} seconds"),
+        _ => format!("{}:{:02} minutes", secs as u64 / 60, secs as u64 % 60),
+    }
+}
+
 impl Steps {
-    /// step is from 0, names.len() = all done
-    pub fn show(&mut self, ui: &mut Ui, l: Look, names: &[String], step: usize, part: f32, busy: bool, failed: bool) {
+    /// step is from 0, steps.len() = all done
+    pub fn show(&mut self, ui: &mut Ui, l: Look, steps: &[Step], step: usize, busy: bool, failed: bool) {
         let gap = 14.0;
         let wide = ui.available_width();
-        let cols = ((wide / 24.0) as usize / names.len().max(1)).max(3);
-        let cell = (wide - gap * (names.len() as f32 - 1.0)) / (cols * names.len()) as f32;
-        let (r, resp) = ui.allocate_exact_size(vec2(wide, cell * ROWS as f32 + 26.0), Sense::hover());
+        let cols = ((wide / 24.0) as usize / steps.len().max(1)).clamp(3, 20);
+        let cell = (wide - gap * (steps.len() as f32 - 1.0)) / (cols * steps.len()) as f32;
+        let (r, resp) = ui.allocate_exact_size(vec2(wide, cell * ROWS as f32 + 52.0), Sense::hover());
         let (now, dt) = ui.input(|i| (i.time as f32, i.stable_dt.min(0.06)));
-        if step != self.step {
-            *self = Steps { step, shown: 0.0 };
-        }
-        self.shown = if part > self.shown { (self.shown + dt * 2.0).min(part) } else { part };
+        self.shown.resize(steps.len(), 0.0);
         let all = cols * ROWS;
-        for (b, name) in names.iter().enumerate() {
+        let (mut tip, mut moving) = (None, false);
+        for (b, s) in steps.iter().enumerate() {
             let left = r.left() + b as f32 * (cols as f32 * cell + gap);
             let here = b == step;
-            let full = if b < step { all as f32 } else if here { self.shown * all as f32 } else { 0.0 };
+            let want = if step >= steps.len() { 1.0 } else { s.part };
+            self.shown[b] += (want - self.shown[b]) * (dt * 10.0).min(1.0);
+            moving |= (want - self.shown[b]).abs() > 0.002;
+            // the block it's on has a blinking square right behind the full ones, so that can't lag
+            let full = if here && busy { want } else { self.shown[b] } * all as f32 + 0.01;
+            // the one it's working on
+            let current = if here && busy { ((s.part * all as f32) as usize).min(all - 1) } else { all };
             for i in 0..all {
                 // fills up from the bottom, like water
                 let (x, y) = ((i % cols) as f32, (ROWS - 1 - i / cols) as f32);
                 let lit = (full - i as f32).clamp(0.0, 1.0);
-                let mut c = mix(l.high, l.accent, lit);
+                let took = s.took(i, all);
+                let mut c = mix(l.high, shade(l, hard(took)), lit);
                 if here && failed {
                     c = mix(l.high, RED, 0.45 + 0.55 * lit);
+                } else if i == current {
+                    // blinks slowly, and gets darker the longer it takes
+                    c = mix(l.high, shade(l, hard(took)), 0.65 + 0.35 * (now * 5.0).sin());
                 } else if here && busy && lit < 1.0 {
                     // the rest of the block breathes, so you can tell it's alive when the numbers don't move
-                    c = mix(c, l.accent, ((now * 3.1 - y * 0.7 - x * 0.4).sin() + 1.0) * 0.15);
+                    c = mix(c, l.accent, ((now * 3.1 - y * 0.7 - x * 0.4).sin() + 1.0) * 0.1);
                 }
-                let at = Rect::from_min_size(pos2(left + x * cell, r.top() + y * cell), vec2(cell, cell)).shrink(cell * 0.08);
-                ui.painter().rect_filled(at, cell * 0.22, c);
+                let spot = Rect::from_min_size(pos2(left + x * cell, r.top() + y * cell), vec2(cell, cell));
+                if resp.hover_pos().is_some_and(|p| spot.contains(p)) {
+                    let how = match (i == current, lit > 0.0, took > 0.0) {
+                        (true, ..) => format!("working on it for {}", time(took)),
+                        (_, true, true) => format!("took {}", time(took)),
+                        (_, true, false) => "didn't have to do this one".into(),
+                        (_, false, true) => format!("not done, but it spent {} on it before", time(took)),
+                        _ => "not done yet".into(),
+                    };
+                    tip = Some(format!("{}: piece {} of {all} of {}\n{how}", s.name, i + 1, s.what));
+                }
+                ui.painter().rect_filled(spot.shrink(cell * 0.08), cell * 0.22, c);
             }
             let (font, c) = if here { (l.bold_font(14.0), l.ink) } else { (l.font(14.0), l.dim) };
-            ui.painter().text(pos2(left + cols as f32 * cell / 2.0, r.bottom() - 9.0), egui::Align2::CENTER_CENTER, name, font, c);
+            ui.painter().text(pos2(left + cols as f32 * cell / 2.0, r.top() + ROWS as f32 * cell + 17.0), egui::Align2::CENTER_CENTER, &s.name, font, c);
         }
-        let said = names.get(step).map_or("all steps done".into(), |n| format!("step {} of {}, {n}{}", step + 1, names.len(), if failed { ", failed" } else { "" }));
+        // what it all means
+        let y = r.bottom() - 7.0;
+        if let Some(s) = steps.get(step).or(steps.last()) {
+            ui.painter().text(pos2(r.left(), y), egui::Align2::LEFT_CENTER, format!("1 square = 1/{all} of {}", s.what), l.font(12.5), l.dim);
+        }
+        let hard_at = ui.painter().text(pos2(r.right(), y), egui::Align2::RIGHT_CENTER, "hard", l.font(12.5), l.dim);
+        for i in 0..5 {
+            let at = Rect::from_center_size(pos2(hard_at.left() - 14.0 - (4 - i) as f32 * 15.0, y), vec2(12.0, 12.0));
+            ui.painter().rect_filled(at, 3.0, shade(l, i as f32 / 4.0));
+        }
+        ui.painter().text(pos2(hard_at.left() - 88.0, y), egui::Align2::RIGHT_CENTER, "easy", l.font(12.5), l.dim);
+
+        let said = steps.get(step).map_or("all steps done".into(), |s| format!("step {} of {}, {}{}", step + 1, steps.len(), s.name, if failed { ", failed" } else { "" }));
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ProgressIndicator, true, &said));
-        if busy || self.shown < part {
+        if let Some(t) = tip {
+            resp.on_hover_text_at_pointer(l.text(&t, 14.0));
+        }
+        if busy || moving {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
         }
     }
