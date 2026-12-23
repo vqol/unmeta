@@ -682,9 +682,8 @@ fn names_for_the_code() {
             assert!(!d.join("all/script.json").exists() && !d.join("all/dump.cs").exists() && said.contains("no table for Assembly1.dll"), "{said}");
             continue;
         }
-        let py = "import json,sys; a,b=(json.load(open(p)) for p in sys.argv[1:]); assert [{k:x[k] for k in ('Address','Name')} for x in a['ScriptMethod']]==b, a['ScriptMethod'][:3]";
         assert!(d.join("all/script.json").exists(), "{version}{how}: {said}");
-        sh("python3", &["-c".into(), py.into(), p("all/script.json"), p("want.json")]);
+        same_script(&p("all/script.json"), &p("want.json"));
         let dump = fs::read_to_string(d.join("all/dump.cs")).unwrap();
         // one of every kind of type
         for line in [" void Method60(", " int Method61(", " string Method62(", " Fake.Space.Type3[] Method63(", " Fake.Space.Type0<int, string> Method64(", " T Method65(", " int* Method66(", " ref int Method67(",
@@ -780,9 +779,18 @@ fn slots_of_every_version() {
                 assert!(got == fs::read_to_string(f.path()).unwrap(), "{version} {home}: {got}\n{o:?}");
             }
         }
+        let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).args([p("game.so"), p("game.dat"), p("names"), "--readable".into()]).output().unwrap();
+        assert!(o.status.success(), "{version} {o:?}");
+        same_script(&p("names/script.json"), &p("want.json"));
         let py = "import json,sys; a=[l.rstrip().split('\\t') for l in open(sys.argv[1])]; a={l[1]: l[2] for l in a if l[0]=='L'}; b=json.load(open(sys.argv[2])); assert a==b, (a, b)";
         sh("python3", &["-c".into(), py.into(), p("feed.txt"), p("slots.json")]);
     }
+}
+
+/// both have to say exactly the same about every method and every global
+fn same_script(got: &str, want: &str) {
+    let py = "import json,sys; a,b=(json.load(open(p)) for p in sys.argv[1:]); assert a.keys()==b.keys(); bad=[(k,x,y) for k in a for x,y in zip(a[k],b[k]) if x!=y]; assert not bad, bad[:4]; assert a==b, {k:(len(a[k]),len(b[k])) for k in a}";
+    sh("python3", &["-c".into(), py.into(), got.into(), want.into()]);
 }
 
 /// a .cs file without where every method is, that depends on the compiler

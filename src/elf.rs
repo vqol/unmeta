@@ -28,6 +28,8 @@ pub struct Elf {
     pub init: Vec<u64>,
     /// (start, end) of the parts with code in them
     pub exec: Vec<(u64, u64)>,
+    /// same for the parts it can write to
+    pub write: Vec<(u64, u64)>,
     /// one or more, the game is always first
     pub libs: Vec<Lib>,
 }
@@ -43,6 +45,7 @@ struct Part {
     image: Vec<u8>,
     ph: Vec<(u32, u32, u64, u64, u64, u64)>,
     exec: Vec<(u64, u64)>,
+    write: Vec<(u64, u64)>,
     dy: HashMap<u64, u64>,
 }
 
@@ -75,7 +78,7 @@ impl Part {
             return Err("library claims to be over 1GB".into());
         }
         let mut image = vec![0u8; ((top + 0xfff) & !0xfff) as usize];
-        let mut exec = vec![];
+        let (mut exec, mut write) = (vec![], vec![]);
         for &(t, flags, off, va, fsz, msz) in &ph {
             if t != PT_LOAD {
                 continue;
@@ -84,6 +87,9 @@ impl Part {
             image.get_mut(va as usize..va.saturating_add(fsz) as usize).ok_or("bad segment")?.copy_from_slice(src);
             if flags & 1 != 0 {
                 exec.push((va, va + msz));
+            }
+            if flags & 2 != 0 {
+                write.push((va, va + msz));
             }
         }
 
@@ -97,7 +103,7 @@ impl Part {
                 dy.insert(tag, val);
             }
         }
-        Ok(Part { image, ph, exec, dy })
+        Ok(Part { image, ph, exec, write, dy })
     }
 
     fn tag(&self, t: u64) -> usize {
@@ -151,7 +157,7 @@ impl Elf {
 
     /// several libs that use each other, one behind the other in the same image. only the first one has to be fine
     pub fn link(files: &[(&str, &[u8])]) -> Result<Elf, String> {
-        let mut out = Elf { image: vec![], funcs: vec![], imports: vec![], init: vec![], exec: vec![], libs: vec![] };
+        let mut out = Elf { image: vec![], funcs: vec![], imports: vec![], init: vec![], exec: vec![], write: vec![], libs: vec![] };
         let (mut parts, mut end) = (vec![], 0u64);
         for (i, (name, b)) in files.iter().enumerate() {
             let p = match Part::read(b) {
@@ -181,7 +187,7 @@ impl Elf {
 
     fn join(&mut self, p: Part, base: u64, slot: &mut HashMap<String, u64>) -> Result<(), String> {
         let load = LOAD_BASE + base;
-        let Part { mut image, ph, exec, dy } = p;
+        let Part { mut image, ph, exec, write, dy } = p;
         let g = |t: u64| dy.get(&t).copied().unwrap_or(0) as usize;
         let (strtab, symtab) = (g(5), g(6));
         let mut relocs: Vec<Reloc> = vec![];
@@ -267,6 +273,7 @@ impl Elf {
         // backwards, link turns the whole list around
         self.init.extend(init.into_iter().rev());
         self.exec.extend(exec.iter().map(|x| (base + x.0, base + x.1)));
+        self.write.extend(write.iter().map(|x| (base + x.0, base + x.1)));
         self.image.resize(base as usize, 0);
         self.image.append(&mut image);
         Ok(())

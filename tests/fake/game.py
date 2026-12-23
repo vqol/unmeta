@@ -113,7 +113,13 @@ E void m8(void *this, void *method); E void m144(Coin *this, int worth, void *me
 E int m124(Enemy *this, int damage, void *method); E int m120(Player *this, int amount, void *method);
 '''
 # the globals the code gets its strings and classes from: what kind, its number, and what the feed has to call it
-slots = {'text3': (5, 3, 'str_3'), 'text4': (5, 4, 'str_4'), 'counter_class': (1, 32, 'cls_32'), 'coin_class': (1, 36, 'cls_36'), 'coins_class': (1, 77, 'arr_ac36')}
+slots = {'text3': (5, 3, 'str_3'), 'text4': (5, 4, 'str_4'), 'counter_class': (1, 32, 'cls_32'), 'coin_class': (1, 36, 'cls_36'), 'coins_class': (1, 77, 'arr_ac36'),
+    # these only end up in script.json
+    'some_type': (2, 63, None), 'some_method': (3, 120, 'mth_120'), 'some_field': (4, 3, None)}
+script = {'text3': ('ScriptString', dict(Value='the "big" boss')), 'text4': ('ScriptString', dict(Value='boss')), 'counter_class': ('ScriptMetadata', dict(Name='Fake.Space.Counter_TypeInfo', Signature='Fake_Space_Counter_c*')),
+    'coin_class': ('ScriptMetadata', dict(Name='Fake.Space.Coin_TypeInfo', Signature='Fake_Space_Coin_c*')), 'coins_class': ('ScriptMetadata', dict(Name='Fake.Space.Coin[]_TypeInfo', Signature='Il2CppClass*')),
+    'some_type': ('ScriptMetadata', dict(Name='Fake.Space.Type3[]_var', Signature='Il2CppType*')), 'some_method': ('ScriptMetadataMethod', dict(Name='Method$Fake.Space.Player.TakeDamage()', MethodAddress='m120')),
+    'some_field': ('ScriptMetadata', dict(Name='Field$Fake.Space.Type3.field15', Signature=None))}
 def inside_class(ver):
     # il2cpp's class got two pointers more in 24.1, and one more in 24.2
     a, b = {'24.0': (0xa0, 0xbc), '24.1': (0xb8, 0xd8)}.get(ver, (0xb8, 0xe0))
@@ -154,7 +160,9 @@ code = {
  U + 3: 'E int m151(Purse *this, int n, void *method) { return this->full * n; }',
 }
 if __name__ == '__main__':
-    out, ver = sys.argv[1:3]; here = os.path.dirname(os.path.abspath(__file__)); how = out + '/game.json'
-    json.dump(dict(names=names, returns=returns, params=params, fields=fields, flags={**flags, 'cc': '-Os -fno-strict-aliasing'}, takes=takes, props={COIN: 2, 0: 29}, getters={29: 1, 30: 3}, setters={29: 2}, parents={COIN: 68, PURSE: COIN}, kinds={OBJECT: 0x1c}, bits={STATS: 1}, text={3: 'the "big" boss', 4: 'boss'}, before=inside_class(ver) + before + filled(ver), code=code, slots=[(n, s[2]) for n, s in slots.items()], usages=[k << 29 | i for k, i, _ in slots.values()],
+    out, ver = sys.argv[1:3]
+    if float(ver) >= 107: del slots['some_type'], script['some_type']   # those don't have that kind
+    here = os.path.dirname(os.path.abspath(__file__)); how = out + '/game.json'
+    json.dump(dict(names=names, returns=returns, params=params, fields=fields, flags={**flags, 'cc': '-Os -fno-strict-aliasing'}, takes=takes, props={COIN: 2, 0: 29}, getters={29: 1, 30: 3}, setters={29: 2}, parents={COIN: 68, PURSE: COIN}, kinds={OBJECT: 0x1c}, bits={STATS: 1}, text={3: 'the "big" boss', 4: 'boss'}, before=inside_class(ver) + before + filled(ver), code=code, slots=[(n, s[2]) for n, s in slots.items()], script=script, usages=[k << 29 | i for k, i, _ in slots.values()],
         offsets={PLAYER: [16, 20, 24, 32, 40], ENEMY: [16, 20, 24, 32, 52], STATS: [16, 20, 24, 28, 32], 32: [0, 16, 24, 32, 40], BAG: [16, 24, 32, 40, 44], SHOP: [16, 24, 32, 40, 44], COIN: [16, 24, 32, 40, 48], PURSE: [56, 64, 72, 80, 84]}, sizes={STATS: 36, PLAYER: 48, ENEMY: 56, BAG: 48, SHOP: 48, COIN: 56, PURSE: 88}), open(how, 'w'))
     subprocess.check_call([sys.executable, here + '/clean.py', out + '/game.dat', ver, how]); subprocess.check_call([sys.executable, here + '/link.py', out, ver, how])

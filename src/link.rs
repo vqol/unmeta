@@ -308,22 +308,191 @@ impl Linked<'_> {
 
     /// same as il2cppdumper's, so the ghidra and ida scripts that come with it can read it
     pub fn script(&self) -> String {
-        let owners: Vec<[u32; 2]> = self.s.rows("methods", ["name", "owner"]).collect();
-        let mut names: HashMap<u32, String> = HashMap::new();
+        let names: Vec<String> = (0..self.s.rows("typeDefinitions", ["name"]).count() as u32).map(|i| self.type_name(i)).collect();
+        // two classes can end up with the same name in c, the second one gets a number
+        let mut used: HashMap<String, u32> = HashMap::new();
+        let mut taken: HashSet<String> = HashSet::new();
+        let structs: Vec<String> = names.iter().map(|n| {
+            let n = c_name(n);
+            let mut one = n.clone();
+            while !taken.insert(one.clone()) {
+                let k = used.entry(n.clone()).or_default();
+                *k += 1;
+                one = format!("{n}_{k}");
+            }
+            one
+        }).collect();
+        let mut known: HashMap<u32, Option<(String, char)>> = HashMap::new();
+        let mut c_type = |i: u32| known.entry(i).or_insert_with(|| self.c_type(self.type_place(i)?, &structs, 16)).clone();
         let mut out = String::from("{\n  \"ScriptMethod\": [");
         let mut all = vec![];
-        for (r, at) in owners.iter().zip(&self.methods) {
+        for ([name, owner, back, p0, pn, flags], at) in self.s.rows("methods", ["name", "owner", "return", "params", "paramCount", "flags"]).zip(&self.methods) {
             let Some(at) = at else { continue };
-            let of = names.entry(r[1]).or_insert_with(|| self.type_name(r[1]));
+            let full = format!("{}$${}", names.get(owner as usize).map_or("?", |n| n), self.s.string(name));
+            // the c version, when every type in it makes sense
+            let mut c = || {
+                let (back, l) = c_type(back)?;
+                let mut letters = l.to_string();
+                let mut takes = vec![];
+                if flags & 0x10 == 0 {
+                    let (of, l) = c_type(self.s.row("typeDefinitions", owner, ["byval"])?[0])?;
+                    letters.push(l);
+                    takes.push(format!("{of} __this"));
+                } else if self.s.version == "24.0" {
+                    // the oldest ones give static methods one too, it's always empty
+                    letters.push('i');
+                    takes.push("Il2CppObject* __this".into());
+                }
+                for k in 0..pn {
+                    let [name, of] = self.s.row("parameters", p0.checked_add(k)?, ["name", "type"])?;
+                    let (of, l) = c_type(of)?;
+                    letters.push(l);
+                    takes.push(format!("{of} {}", c_name(&self.s.string(name))));
+                }
+                takes.push("const MethodInfo* method".into());
+                Some((format!("{back} {} ({});", c_name(&full), takes.join(", ")), letters + "i"))
+            };
+            let (c, letters) = c().unwrap_or_default();
             let comma = if all.is_empty() { "" } else { "," };
-            let _ = write!(out, "{comma}\n    {{\"Address\": {at}, \"Name\": {}, \"Signature\": \"\", \"TypeSignature\": \"\"}}", quote(&format!("{of}$${}", self.s.string(r[0]))));
+            let _ = write!(out, "{comma}\n    {{\"Address\": {at}, \"Name\": {}, \"Signature\": {}, \"TypeSignature\": \"{letters}\"}}", quote(&full), quote(&c));
             all.push(*at);
         }
         all.sort_unstable();
         all.dedup();
         let all: Vec<String> = all.iter().map(|a| a.to_string()).collect();
-        let _ = write!(out, "\n  ],\n  \"ScriptString\": [],\n  \"ScriptMetadata\": [],\n  \"ScriptMetadataMethod\": [],\n  \"Addresses\": [{}]\n}}\n", all.join(", "));
+        out.push_str("\n  ]");
+        let mut lists = [vec![], vec![], vec![]];
+        for (at, kind, n) in self.filled() {
+            let Some((list, row)) = self.script_row(kind, n, &names, &structs) else { continue };
+            lists[list].push(format!("\n    {{\"Address\": {at}, {row}}}"));
+        }
+        for (name, rows) in ["ScriptString", "ScriptMetadata", "ScriptMetadataMethod"].iter().zip(lists) {
+            let _ = write!(out, ",\n  \"{name}\": [{}{}]", rows.join(","), if rows.is_empty() { "" } else { "\n  " });
+        }
+        let _ = write!(out, ",\n  \"Addresses\": [{}]\n}}\n", all.join(", "));
         out
+    }
+
+    /// what script.json says about a global: which list it's in, and the rest of the row
+    fn script_row(&self, kind: u32, n: u32, names: &[String], structs: &[String]) -> Option<(usize, String)> {
+        let t = self.types.as_ref()?;
+        let spelled = |at: u64| Some(self.spell(t, at, &Cell::new(100))).filter(|n| !n.contains('?'));
+        Some(match kind {
+            1 | 2 => {
+                let at = self.type_place(n)?;
+                let name = spelled(at)?;
+                if kind == 2 {
+                    (1, format!("\"Name\": {}, \"Signature\": \"Il2CppType*\"", quote(&(name + "_var"))))
+                } else {
+                    let c = self.c_struct(at, structs, 16)?;
+                    let c = if c.ends_with("_array") { "Il2CppClass*".into() } else { c + "_c*" };
+                    (1, format!("\"Name\": {}, \"Signature\": {}", quote(&(name + "_TypeInfo")), quote(&c)))
+                }
+            }
+            3 => {
+                let [name, owner] = self.s.row("methods", n, ["name", "owner"])?;
+                let name = format!("Method${}.{}()", names.get(owner as usize)?, self.s.string(name));
+                (2, format!("\"Name\": {}, \"MethodAddress\": {}", quote(&name), self.methods.get(n as usize)?.unwrap_or(0)))
+            }
+            4 => {
+                let [of, k] = self.s.row("fieldRefs", n, ["type", "field"])?;
+                let at = self.type_place(of)?;
+                let [first, count] = self.s.row("typeDefinitions", self.def_of(t, at)?, ["fields", "fieldCount"])?;
+                let [f] = self.s.row("fields", first.checked_add(k).filter(|_| k < count)?, ["name"])?;
+                (1, format!("\"Name\": {}, \"Signature\": null", quote(&format!("Field${}.{}", spelled(at)?, self.s.string(f)))))
+            }
+            5 if (n as usize) < self.s.literal_count() => (0, format!("\"Value\": {}", quote(&csharp::Names::text(self, n)?))),
+            // 6 = a method with its <T>s filled in. how that list looks changed a few times, nobody checked it
+            _ => return None,
+        })
+    }
+
+    /// type number -> where it is
+    fn type_place(&self, i: u32) -> Option<u64> {
+        let t = self.types.as_ref()?;
+        follow(self.b, t.at + i as u64 * 8).filter(|_| (i as u64) < t.count)
+    }
+
+    /// the class behind a type, also when it's one with its <T>s filled in
+    fn def_of(&self, t: &Types, at: u64) -> Option<u32> {
+        let data = u64at(self.b, at as usize);
+        match u32at(self.b, at as usize + 8) >> 16 & 0xff {
+            0x11 | 0x12 => u32::try_from(data).ok(),
+            0x15 => {
+                let g = data.checked_sub(LOAD_BASE).filter(|p| *p < self.b.len() as u64)?;
+                if t.pointers { u32::try_from(u64at(self.b, follow(self.b, g)? as usize)).ok() } else { Some(u32at(self.b, g as usize)) }
+            }
+            _ => None,
+        }
+    }
+
+    /// what's behind the pointer in a type. for int[,] there's one more in between
+    fn inside(&self, at: u64) -> Option<u64> {
+        let p = u64at(self.b, at as usize).checked_sub(LOAD_BASE).filter(|p| *p < self.b.len() as u64)?;
+        if u32at(self.b, at as usize + 8) >> 16 & 0xff == 0x14 { follow(self.b, p) } else { Some(p) }
+    }
+
+    /// what the struct for a type is called in c, without the _o behind it
+    fn c_struct(&self, at: u64, structs: &[String], deep: u32) -> Option<String> {
+        let t = self.types.as_ref()?;
+        let deep = deep.checked_sub(1)?;
+        Some(match u32at(self.b, at as usize + 8) >> 16 & 0xff {
+            k @ 0x01..=0x0e => format!("System_{}", ["Void", "Boolean", "Char", "SByte", "Byte", "Int16", "UInt16", "Int32", "UInt32", "Int64", "UInt64", "Single", "Double", "String"][k as usize - 1]),
+            0x0f => self.c_struct(self.inside(at)?, structs, deep)?,
+            0x11 | 0x12 => structs.get(self.def_of(t, at)? as usize)?.clone(),
+            0x13 | 0x1c | 0x1e => "System_Object".into(),
+            0x14 | 0x1d => self.c_struct(self.inside(at)?, structs, deep)? + "_array",
+            0x15 => {
+                let d = self.def_of(t, at)?;
+                let name = self.spell(t, at, &Cell::new(100));
+                if name.contains('?') {
+                    return None;
+                }
+                // Thing<int> instead of Thing<T>, and the number if that one got one
+                structs.get(d as usize)?.replace(&c_name(&self.type_name(d)), &c_name(name.strip_prefix("ref ").unwrap_or(&name)))
+            }
+            0x16 => "System_TypedReference".into(),
+            0x18 => "System_IntPtr".into(),
+            0x19 => "System_UIntPtr".into(),
+            _ => return None,
+        })
+    }
+
+    /// a type in c, and the letter for it. None = there's something in it that makes no sense
+    fn c_type(&self, at: u64, structs: &[String], deep: u32) -> Option<(String, char)> {
+        let t = self.types.as_ref()?;
+        let deep = deep.checked_sub(1)?;
+        let bits = u32at(self.b, at as usize + 8);
+        let k = bits >> 16 & 0xff;
+        let c = match k {
+            0x01..=0x0e => ["void", "bool", "uint16_t", "int8_t", "uint8_t", "int16_t", "uint16_t", "int32_t", "uint32_t", "int64_t", "uint64_t", "float", "double", "System_String_o*"][k as usize - 1].into(),
+            0x0f => self.c_type(self.inside(at)?, structs, deep)?.0 + "*",
+            0x11 | 0x12 | 0x15 => {
+                let [b, f] = self.s.row("typeDefinitions", self.def_of(t, at)?, ["bits", "fields"])?;
+                if b & 2 != 0 {
+                    // an enum is the number in its first field
+                    self.c_type(self.type_place(self.s.row("fields", f, ["type"])?[0])?, structs, deep)?.0
+                } else {
+                    let value = if k == 0x15 { b & 1 != 0 } else { k == 0x11 };
+                    self.c_struct(at, structs, deep)? + if value { "_o" } else { "_o*" }
+                }
+            }
+            0x13 | 0x16 | 0x1c | 0x1e => "Il2CppObject*".into(),
+            0x14 | 0x1d => self.c_struct(at, structs, deep)? + "*",
+            0x18 => "intptr_t".into(),
+            0x19 => "uintptr_t".into(),
+            _ => return None,
+        };
+        if bits & t.by_ref != 0 {
+            return Some((c + "*", 'i'));
+        }
+        Some((c, match k {
+            0x01 => 'v',
+            0x0a | 0x0b => 'j',
+            0x0c => 'f',
+            0x0d => 'd',
+            _ => 'i',
+        }))
     }
 
     /// every class with its fields and methods, close to how it was written
@@ -701,10 +870,19 @@ impl Linked<'_> {
             106 => return vec![],
             v => (v > 106) as u64,
         };
-        (0..self.b.len() as u64 / 8).filter_map(|i| {
-            let v = u64at(self.b, i as usize * 8);
+        // the game writes the real thing over it later, so it can't be anywhere else
+        let mut parts = self.e.write.clone();
+        parts.sort_unstable();
+        // a broken lib can say the same part a thousand times
+        let mut done = 0;
+        parts.into_iter().flat_map(|(from, to)| {
+            let from = from.max(done);
+            done = done.max(to);
+            (from.next_multiple_of(8)..to.min(self.b.len() as u64)).step_by(8)
+        }).filter_map(|at| {
+            let v = u64at(self.b, at as usize);
             let kind = (v >> 29) + if v >> 29 > 1 { gone } else { 0 };
-            (v & 1 == 1 && (1..=6).contains(&kind)).then_some((i * 8, kind as u32, (v as u32 & 0x1fff_ffff) >> 1))
+            (v & 1 == 1 && (1..=6).contains(&kind)).then_some((at, kind as u32, (v as u32 & 0x1fff_ffff) >> 1))
         }).collect()
     }
 
@@ -869,6 +1047,13 @@ fn access(flags: u32, class: bool) -> &'static str {
         (true, 6) | (false, 2) => "private protected ",
         _ => "",
     }
+}
+
+/// a name c is fine with
+fn c_name(s: &str) -> String {
+    const WORDS: &str = "auto bool break case char class const continue default delete do double else enum extern false float for goto if inline int long namespace new operator private protected public register return short signed sizeof static struct switch template this throw true try typedef union unsigned using virtual void volatile while";
+    let extra = s.starts_with(|c: char| c.is_ascii_digit()) || WORDS.split(' ').any(|w| w == s && !w.is_empty());
+    extra.then_some('_').into_iter().chain(s.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })).collect()
 }
 
 fn quote(s: &str) -> String {
