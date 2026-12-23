@@ -42,6 +42,7 @@ jobs:
           key: ${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-apps
       - run: sudo apt-get update && sudo apt-get install -y clang cmake
       - run: cargo test --locked -p unmeta-desktop
+      - run: android/test.sh
       - run: rustup target add aarch64-linux-android
       - run: |
           export BUILD_TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)"
