@@ -16,6 +16,7 @@ const MOST: u64 = 64 << 20;
 /// longer lines get cut into pieces this big. minified js is one line of a megabyte, drawing that takes forever
 const CUT: usize = 300;
 const TABS: usize = 12;
+const LOG: &str = "unmeta.log";
 /// how much further in a folder's files are. java goes deep, so not much
 const STEP: f32 = 12.0;
 const LINE: f32 = 20.0;
@@ -29,6 +30,8 @@ pub struct Viewer {
     all: Arc<Vec<(String, u64)>>,
     /// good places to start
     best: Vec<usize>,
+    /// it's a game and its own code stayed locked
+    no_code: bool,
     /// tabs that are still being read
     coming: Vec<(String, Receiver<Doc>)>,
     /// the ones that were locked
@@ -477,10 +480,10 @@ impl Doc {
 
 impl Viewer {
     /// got = the names of the ones that were locked
-    pub fn new(root: PathBuf, all: Vec<(String, u64)>, got: &[String], ctx: &egui::Context) -> Viewer {
+    pub fn new(root: PathBuf, all: Vec<(String, u64)>, got: &[String], no_code: bool, ctx: &egui::Context) -> Viewer {
         // "global-metadata.dat v31" is just the file
         let got: HashSet<String> = got.iter().map(|g| if g.starts_with("global-metadata.dat v") { "global-metadata.dat".into() } else { g.clone() }).collect();
-        let mut v = Viewer { root, got, tree: tree(all.iter().enumerate().map(|(i, f)| (i, &f.0[..]))), all: Arc::new(all), best: vec![], coming: vec![], open: HashSet::new(), filter: String::new(), rows: vec![], tabs: vec![], on: 0, find: String::new(), show_it: false, search: false };
+        let mut v = Viewer { root, got, tree: tree(all.iter().enumerate().map(|(i, f)| (i, &f.0[..]))), all: Arc::new(all), best: vec![], no_code, coming: vec![], open: HashSet::new(), filter: String::new(), rows: vec![], tabs: vec![], on: 0, find: String::new(), show_it: false, search: false };
         // start with something worth looking at
         let first = v.all.iter().position(|f| f.0 == "dump.cs").or_else(|| v.all.iter().position(|f| v.unlocked(&f.0)));
         if let Some(i) = first {
@@ -567,9 +570,9 @@ impl Viewer {
     }
 
     pub fn log(&mut self, log: String, ctx: &egui::Context) {
-        self.tabs.retain(|t| t.name != "unmeta.log");
+        self.tabs.retain(|t| t.name != LOG);
         let n = log.len() as u64;
-        self.load("unmeta.log".into(), n, ctx, move |ctx| Doc::new("unmeta.log", log.into_bytes(), n, ctx, &|_| None));
+        self.load(LOG.into(), n, ctx, move |ctx| Doc::new(LOG, log.into_bytes(), n, ctx, &|_| None));
     }
 
     pub fn show(&mut self, ui: &mut Ui, l: Look) {
@@ -726,6 +729,8 @@ impl Viewer {
             match last {
                 "dump.cs" => 0,
                 _ if self.unlocked(n) => 1,
+                // none of that is the game's
+                _ if self.no_code && (last.ends_with(".java") || last.ends_with(".dex.txt")) => 9,
                 "AndroidManifest.xml" => 2,
                 "MainActivity.java" | "MainApplication.java" => 3,
                 "classes.dex.txt" => 4,
@@ -745,6 +750,9 @@ impl Viewer {
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_center_size(all.center(), vec2(wide, high))));
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.label(l.bold(if self.best.is_empty() { "Pick a file on the left" } else { "Good places to start" }, 16.0));
+        if self.no_code {
+            ui.label(l.text("The game's own code isn't in here, it's still locked", 13.0).color(l.dim));
+        }
         ui.add_space(8.0);
         let mut click = None;
         for &i in &self.best {
@@ -844,6 +852,9 @@ impl Viewer {
                     if l.quiet(ui, if t.raw && song { "Listen to it" } else if t.raw { "See it in 3d" } else { "See what's in the file" }).clicked() {
                         t.raw = !t.raw;
                     }
+                }
+                if name == LOG && l.quiet(ui, "Copy all").clicked() {
+                    ui.ctx().copy_text(String::from_utf8_lossy(&self.tabs[self.on].bytes).into());
                 }
                 if !picture {
                     let ctrl = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
@@ -957,12 +968,23 @@ mod tests {
     }
 
     #[test]
+    fn java_isnt_the_code_of_a_locked_game() {
+        let all = ["source/java/com/unity3d/player/UnityPlayerActivity.java", "source/java/a/MainActivity.java", "AndroidManifest.xml", "classes.dex.txt", "assets/open.json"];
+        let best = |no_code| {
+            let v = Viewer::new("nowhere".into(), all.map(|n| (n.into(), 1)).into(), &["assets/open.json".into()], no_code, &egui::Context::default());
+            v.best.iter().map(|i| all[*i]).collect::<Vec<_>>()
+        };
+        assert_eq!(best(true), ["assets/open.json", "AndroidManifest.xml"]);
+        assert_eq!(best(false).len(), 5);
+    }
+
+    #[test]
     fn a_slow_file_gets_its_tab_later() {
         let d = std::env::temp_dir().join(format!("unmeta-test-{}-viewer", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("a.txt"), "hello").unwrap();
         let ctx = egui::Context::default();
-        let mut v = Viewer::new(d.clone(), vec![("a.txt".into(), 5), ("gone.txt".into(), 5)], &[], &ctx);
+        let mut v = Viewer::new(d.clone(), vec![("a.txt".into(), 5), ("gone.txt".into(), 5)], &[], false, &ctx);
         v.open(0, &ctx);
         v.open(1, &ctx);
         let (tx, rx) = channel::<()>();

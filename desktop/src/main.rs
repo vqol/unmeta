@@ -164,6 +164,8 @@ struct App {
     asking: Option<Then>,
     /// comes right after the saving. true = also when nothing got saved
     after: Option<(Then, bool)>,
+    /// read why the game's code isn't there and closed that
+    told: bool,
     /// said yes to closing
     sure: bool,
     /// files can be dropped on the window
@@ -232,6 +234,7 @@ impl App {
             saving: None,
             asking: None,
             after: None,
+            told: false,
             sure: false,
             drops: drops(cfg!(target_os = "linux"), |n| std::env::var(n).unwrap_or_default()),
             log: false,
@@ -330,6 +333,7 @@ impl App {
     fn start(&mut self, args: Vec<String>, unlocking: bool, ctx: &egui::Context) {
         self.engine = None; // stops the old one
         self.unlocking = unlocking;
+        self.told = false;
         self.note.clear();
         self.saved = None;
         self.engine = Some(Engine::start(args, self.out.display().to_string(), ctx.clone()));
@@ -647,11 +651,11 @@ impl App {
         let (l, ctx) = (self.look, ui.ctx().clone());
         if self.viewer.is_none() {
             let rx = self.coming.get_or_insert_with(|| {
-                let ((tx, rx), out, got, ctx) = (channel(), self.out.clone(), run.got.clone(), ctx.clone());
+                let ((tx, rx), out, got, no_code, ctx) = (channel(), self.out.clone(), run.got.clone(), run.no_game_code(), ctx.clone());
                 std::thread::spawn(move || {
                     let (all, bad) = files_in(&out).map_or_else(|e| (vec![], format!("Couldn't list the files: {e}")), |a| (a, String::new()));
                     all.iter().for_each(|f| fonts::need(&ctx, f.0.as_bytes()));
-                    let _ = tx.send((all.iter().map(|f| f.1).sum(), Viewer::new(out, all, &got, &ctx), bad));
+                    let _ = tx.send((all.iter().map(|f| f.1).sum(), Viewer::new(out, all, &got, no_code, &ctx), bad));
                     ctx.request_repaint();
                 });
                 rx
@@ -689,12 +693,39 @@ impl App {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.add(egui::Label::new(l.bold(&self.name(), 16.0)).truncate());
                     let (i, c) = if run.left > 0 { (icon::LOCKED, l.bad) } else if run.got.is_empty() { (icon::CHECK, l.accent_text()) } else { (icon::UNLOCKED, l.good) };
-                    l.chip(ui, i, &head, c).on_hover_text(&sub);
+                    // the box right below says it bigger
+                    if !run.no_game_code() || self.told {
+                        l.chip(ui, i, &head, c).on_hover_text(&sub);
+                    }
                     let say = if self.note.is_empty() { l.text(&sub, 13.0).color(l.dim) } else { l.text(&self.note, 13.0).color(l.accent_text()) };
                     ui.add(egui::Label::new(say).truncate()).on_hover_text(&sub);
                 });
             });
         }));
+        if run.no_game_code() && !self.told {
+            egui::Frame::new().fill(look::mix(l.bg, l.bad, 0.12)).corner_radius(l.round(15)).inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(20.0, 26.0), Sense::hover());
+                    l.icon(ui, r.center(), icon::LOCKED, 18.0, l.bad);
+                    ui.label(l.bold(&head, 16.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.told = l.small(ui, icon::CLOSE, "Got it").clicked());
+                });
+                ui.add(egui::Label::new(l.text(&run.no_game_code_why(), 13.5)).wrap());
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if l.button(ui, "See the log", true, 0.0).clicked() {
+                        v.log(self.log_text(), &ctx);
+                    }
+                    if l.button(ui, "Copy the whole log", false, 0.0).clicked() {
+                        ctx.copy_text(format!("unmeta log for {}\n{}", self.name(), self.log_text()));
+                        self.note = "Copied".into();
+                    }
+                });
+            });
+            ui.add_space(8.0);
+        }
         v.show(ui, l);
         self.viewer = Some(v);
     }
@@ -785,7 +816,7 @@ impl App {
                         }
                     }
                     engine::State::Failed => {
-                        if !self.loose() && b(ui, "Get the rest of its code", true) {
+                        if !self.loose() && b(ui, if run.no_game_code() { "Get everything else" } else { "Get the rest of its code" }, true) {
                             self.unlock(&["--skip-locked"], &ctx);
                         }
                         if b(ui, "Try again", false) {

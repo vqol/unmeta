@@ -170,6 +170,23 @@ impl Run {
         r
     }
 
+    /// the one with all the names of a unity game's own code was locked and didn't come out. without it there's nothing of the game to read
+    pub fn no_game_code(&self) -> bool {
+        self.locked.iter().any(|l| l.0 == "global-metadata.dat") && self.version.is_none()
+    }
+
+    /// what that means, for somebody who's looking for it
+    pub fn no_game_code_why(&self) -> String {
+        let source = self.steps.iter().any(|s| s.name == "Java");
+        let more = match self.left {
+            0 | 1 => String::new(),
+            2 => " 1 other file is still locked too.".into(),
+            n => format!(" {} other files are still locked too.", n - 1),
+        };
+        format!("global-metadata.dat didn't open, and nobody can read the game's code without it. Everything else came out.{more}{}",
+            if source { " That's also why there are no .cs files. What's in source/java is only the part Unity adds to every game." } else { "" })
+    }
+
     pub fn made(&self) -> String {
         sentence(&self.made).trim_end_matches('.').into()
     }
@@ -214,6 +231,7 @@ impl Run {
             State::Done => {
                 let n = self.got.len();
                 let head = match (n, self.left) {
+                    _ if self.no_game_code() => "The game's code is still locked",
                     (0, _) => "Got the code",
                     _ if self.plain => "Wasn't locked",
                     (_, 0) => "Unlocked",
@@ -336,6 +354,25 @@ mod tests {
     }
     fn near(a: f32, b: f32) -> bool {
         (a - b).abs() < 0.01
+    }
+
+    #[test]
+    fn says_when_the_games_own_code_stayed_locked() {
+        let done = |lines: &[&str]| {
+            let mut r = Run::default();
+            lines.iter().for_each(|l| r.line(l));
+            r.ok = Some(true);
+            (r.words(State::Done, true, 0).0, r.no_game_code(), r.no_game_code_why())
+        };
+        let (head, no, why) = done(&["@locked 1 global-metadata.dat", "@stages Read=a|Save=b|Java=c", "@files 9", "@left 1"]);
+        assert!(head == "The game's code is still locked" && no && why.contains(".cs files") && why.contains("source/java") && !why.contains("other file"));
+        // nobody asked for source code, and there's more that's locked
+        let (_, no, why) = done(&["@locked 1 global-metadata.dat", "@locked 2 json", "@stages Read=a|Save=b", "@left 3"]);
+        assert!(no && !why.contains("source/java") && why.contains("2 other files are still locked"));
+        // some of the others opened, it's still not the game's code
+        assert_eq!(done(&["@locked 1 global-metadata.dat", "@locked 2 json", "@got 9 assets/a.json", "@left 1"]).0, "The game's code is still locked");
+        assert_eq!(done(&["@locked 1 global-metadata.dat", "@locked 1 json", "@got 9 global-metadata.dat v31", "@left 1"]).0, "Partly unlocked");
+        assert_eq!(done(&["@locked 3 lua", "@left 3"]).0, "Got the code");
     }
 
     #[test]
