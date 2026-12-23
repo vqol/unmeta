@@ -3,12 +3,13 @@ use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, FontFamily, FontId, 
 use crate::engine::Step;
 use std::sync::Arc;
 
+/// white words go on these, so none of them can be any lighter. `every_button_can_be_read` checks
 pub const ACCENTS: [(&str, [u8; 3]); 7] = [
-    ("Blue", [0x1a, 0x73, 0xf0]),
-    ("Teal", [0x0a, 0x8f, 0x8f]),
-    ("Green", [0x2e, 0x8b, 0x3d]),
-    ("Amber", [0xb2, 0x6a, 0x00]),
-    ("Red", [0xd2, 0x45, 0x2d]),
+    ("Blue", [0x19, 0x70, 0xea]),
+    ("Teal", [0x09, 0x82, 0x82]),
+    ("Green", [0x2c, 0x85, 0x3b]),
+    ("Amber", [0xa9, 0x65, 0x00]),
+    ("Red", [0xd0, 0x44, 0x2d]),
     ("Pink", [0xc2, 0x33, 0x7f]),
     ("Purple", [0x6a, 0x4b, 0xe0]),
 ];
@@ -139,9 +140,9 @@ impl Look {
         });
     }
 
-    /// the accent, light enough to read on the dark background
+    /// the accent, so it can be read on the background
     pub fn accent_text(&self) -> Color32 {
-        if self.dark { mix(self.accent, Color32::WHITE, 0.45) } else { self.accent }
+        if self.dark { mix(self.accent, Color32::WHITE, 0.45) } else { mix(self.accent, Color32::BLACK, 0.1) }
     }
 
     pub fn font(&self, size: f32) -> FontId {
@@ -176,7 +177,12 @@ impl Look {
     /// background for something you can press
     pub fn press(&self, ui: &Ui, r: &Response, base: Color32) -> Color32 {
         let t = ui.ctx().animate_bool(r.id, r.hovered() || r.has_focus()) * 0.07 + if r.is_pointer_button_down_on() { 0.07 } else { 0.0 };
-        mix(base, self.ink, t)
+        self.pressed(base, t)
+    }
+
+    fn pressed(&self, base: Color32, t: f32) -> Color32 {
+        // darker behind white words, lighter would make them hard to read
+        mix(base, if base == self.accent { Color32::BLACK } else { self.ink }, t)
     }
 
     /// a line around what the keyboard is on
@@ -195,7 +201,7 @@ impl Look {
     pub fn push(&self, ui: &mut Ui, i: Option<char>, s: &str, keys: &str, main: bool, width: f32) -> Response {
         let color = if main { Color32::WHITE } else { self.ink };
         let g = ui.painter().layout_no_wrap(s.into(), self.bold_font(14.0), color);
-        let k = ui.painter().layout_no_wrap(keys.into(), self.font(12.0), color.gamma_multiply(0.75));
+        let k = ui.painter().layout_no_wrap(keys.into(), self.font(12.0), color);
         let (before, after) = (if i.is_some() { 24.0 } else { 0.0 }, if keys.is_empty() { 0.0 } else { k.size().x + 12.0 });
         let inside = before + g.size().x + after;
         let (r, resp) = ui.allocate_exact_size(vec2(width.max(inside + 32.0), 36.0), Sense::click());
@@ -214,13 +220,14 @@ impl Look {
 
     /// just words you can press
     pub fn quiet(&self, ui: &mut Ui, s: &str) -> Response {
-        let g = ui.painter().layout_no_wrap(s.into(), self.font(14.0), self.dim);
+        let g = ui.painter().layout_no_wrap(s.into(), self.font(14.0), Color32::PLACEHOLDER);
         let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 24.0, 32.0), Sense::click());
-        if resp.hovered() || resp.has_focus() {
+        let over = resp.hovered() || resp.has_focus();
+        if over {
             ui.painter().rect_filled(r, self.round(12), self.press(ui, &resp, self.high));
         }
         self.ring(ui, r, &resp, self.round(12));
-        ui.painter().galley(r.center() - g.size() / 2.0, g, self.dim);
+        ui.painter().galley(r.center() - g.size() / 2.0, g, if over { self.ink } else { self.dim });
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, s));
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
@@ -496,5 +503,47 @@ impl Steps {
         if busy || moving {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// how the web's rules count it, 1 to 21
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let light = |c: Color32| {
+            let l = |x: u8| { let x = x as f32 / 255.0; if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) } };
+            0.2126 * l(c.r()) + 0.7152 * l(c.g()) + 0.0722 * l(c.b())
+        };
+        let (a, b) = (light(a), light(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn every_button_can_be_read() {
+        assert!(contrast(Color32::BLACK, Color32::WHITE) > 20.9);
+        let mut bad = vec![];
+        for (i, (name, _)) in ACCENTS.iter().enumerate() {
+            for dark in [false, true] {
+                let l = Look::new(dark, i);
+                let mut check = |what: &str, text: Color32, back: Color32| {
+                    let c = contrast(text, back);
+                    if c < 4.5 {
+                        bad.push(format!("{name}, dark {dark}, {what}: {c:.2}"));
+                    }
+                };
+                // left alone, the mouse on it, held down
+                for t in [0.0, 0.07, 0.14] {
+                    check(&format!("main {t}"), Color32::WHITE, l.pressed(l.accent, t));
+                    check(&format!("other {t}"), l.ink, l.pressed(l.high, t));
+                    check(&format!("quiet {t}"), l.ink, l.pressed(l.high, t));
+                }
+                check("quiet on nothing", l.dim, l.bg);
+                check("quiet on a card", l.dim, l.card);
+                check("place", l.accent_text(), l.bg);
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 }
