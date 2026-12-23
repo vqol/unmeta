@@ -32,18 +32,18 @@ if how == 'circle': c.append('extern struct type t64; const struct type *const a
 else: c.append('const struct type *const args[] = {&t61, &t62}; const struct inst pair = {2, args};')
 c.append('const struct array grid = {&t61, 2};')
 c.append(f'const struct generic gen = {{{"(u64)&t0" if V >= 27 else "0"}, &pair, 0}};')
-c.append('struct type t63 = {(u64)&t3, 0x1du << 16}, t64 = {(u64)&gen, 0x15u << 16}, t65 = {0, 0x13u << 16}, t66 = {(u64)&t61, 0xfu << 16}, t67 = {0, 8u << 16 | %uu}, t69 = {(u64)&grid, 0x14u << 16}, t70 = {2, 0x1eu << 16}, t73 = {(u64)&t61, 0x1du << 16}, t75 = {0, 8u << 16 | 0x10};' % ref)
-c.append('const struct type *const all[] = {' + ','.join(f'&t{i}' for i in range(76)) + '};')
+c.append('struct type t63 = {(u64)&t3, 0x1du << 16}, t64 = {(u64)&gen, 0x15u << 16}, t65 = {0, 0x13u << 16}, t66 = {(u64)&t61, 0xfu << 16}, t67 = {0, 8u << 16 | %uu}, t69 = {(u64)&grid, 0x14u << 16}, t70 = {2, 0x1eu << 16}, t73 = {(u64)&t61, 0x1du << 16}, t75 = {0, 8u << 16 | 0x10}, t76 = {(u64)&t31, 0x1du << 16};' % ref)
+c.append('const struct type *const all[] = {' + ','.join(f'&t{i}' for i in range(77)) + '};')
 fields = share(NF, NT)
 for i in range(NT): c.append(f'const int off{i}[] = {{' + ','.join(str(x) for x in get('offsets', i, [16 + 8 * k for k in range(fields[i])])) + '};')
 c.append('const int *const offs[] = {' + ','.join(f'off{i}' for i in range(NT)) + '}; const int size[4] = {16, 16, 0, 0}; ' + ''.join(f'const int size{i}[4] = {{{n}, {n - 16}, 0, 0}}; ' for i, n in O.get('sizes', {}).items()) + 'const int *const sizes[] = {' + ','.join(f'size{i}' if str(i) in O.get('sizes', {}) else 'size' for i in range(NT)) + '};')
 c.append('struct module *mods[] = {' + ','.join(modules) + '};')
-c.append(f'const u64 code_registration[] = {{0, 0, 0, 0, {NA}, (u64)mods}}; const u64 metadata_registration[] = {{1, (u64)&gen, 1, (u64)&pair, 0, 0, 76, (u64)all, 0, 0, {NT}, (u64)offs, {NT}, (u64)sizes, 0, 0}};')
+c.append(f'const u64 code_registration[] = {{0, 0, 0, 0, {NA}, (u64)mods}}; const u64 metadata_registration[] = {{1, (u64)&gen, 1, (u64)&pair, 0, 0, 77, (u64)all, 0, 0, {NT}, (u64)offs, {NT}, (u64)sizes, 0, 0}};')
 if how == 'late': c.append('__attribute__((constructor)) static void fill(void) { for (int i = 0; i < 3; i++) mods[i]->count ^= 0x5555; }')
 src = '\n'.join(c)
 if how == 'late': src = re.sub(r'(struct module mod\d = \{"[^"]*", )(\d+)', lambda m: m[1] + str(int(m[2]) ^ 0x5555), src)
 open(out + '/game.c', 'w').write(src)
-subprocess.check_call('clang --target=aarch64-linux-android24 -fuse-ld=lld -shared -nostdlib -fPIC -ffreestanding -fno-builtin -funwind-tables -w -O1 -Wl,--eh-frame-hdr'.split() + ['-o', out + '/game.so', out + '/game.c'])
+subprocess.check_call('clang --target=aarch64-linux-android24 -fuse-ld=lld -shared -nostdlib -fPIC -ffreestanding -fno-builtin -funwind-tables -w -Wl,--eh-frame-hdr'.split() + get('flags', 'cc', '-O1').split() + ['-o', out + '/game.so', out + '/game.c'])
 at = {l.split()[2]: int(l.split()[0], 16) for l in subprocess.run(['nm', '-D', '--defined-only', out + '/game.so'], capture_output=True, text=True, check=True).stdout.splitlines()}
 owner = [t for t, n in enumerate(methods) for _ in range(n)]
 generic = {0: '<T, T>', 1: '<T, T>'}   # their names in the metadata are all T

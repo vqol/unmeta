@@ -1,0 +1,406 @@
+the loops from game.py again, how real ghidra shows them when they got compiled with -O1 and -O2. src/csharp/same.rs runs these
+m_122
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+int m_122(T_30 *this,int p_212,void *method)
+
+{
+  bool bVar1;
+  uint uVar2;
+  uint uVar3;
+  T_30 *pTVar4;
+  int iVar5;
+  T_30 *pTVar6;
+  A_5 *pAVar7;
+  uint uVar8;
+  
+  pAVar7 = this->f_154;
+  if (pAVar7 == (A_5 *)0x0) {
+                    /* WARNING: Subroutine does not return */
+    stop_39140();
+  }
+  uVar2 = pAVar7->Length;
+  pTVar6 = (T_30 *)(ulong)(uint)p_212;
+  uVar8 = 0;
+  do {
+    pTVar4 = pTVar6;
+    pTVar6 = pTVar4;
+    uVar3 = uVar8;
+    if ((int)uVar8 < (int)uVar2) {
+      if (uVar2 <= uVar8) {
+                    /* WARNING: Subroutine does not return */
+        stop_39144();
+      }
+      iVar5 = (int)pTVar4;
+      pTVar4 = this;
+      pTVar6 = (T_30 *)(ulong)(uint)(pAVar7->items[(int)uVar8] + iVar5);
+      uVar3 = uVar8 + 1;
+    }
+    bVar1 = (int)uVar8 < (int)uVar2;
+    this = pTVar4;
+    uVar8 = uVar3;
+  } while (bVar1);
+  return (int)pTVar4;
+}
+m_133
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+void m_133(T_33 *this,int p_223,void *method)
+
+{
+  A_5 *pAVar1;
+  ulong uVar2;
+  
+  pAVar1 = this->f_165;
+  if (pAVar1 != (A_5 *)0x0) {
+    uVar2 = 0;
+    do {
+      if ((long)pAVar1->Length <= (long)uVar2) {
+        return;
+      }
+      if ((uint)pAVar1->Length <= uVar2) {
+                    /* WARNING: Subroutine does not return */
+        stop_39144();
+      }
+      pAVar1->items[uVar2] = p_223;
+      pAVar1 = this->f_165;
+      uVar2 = uVar2 + 1;
+    } while (pAVar1 != (A_5 *)0x0);
+  }
+                    /* WARNING: Subroutine does not return */
+  stop_39140();
+}
+m_132
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+int m_132(T_33 *this,int p_222,void *method)
+
+{
+  bool bVar1;
+  uint uVar2;
+  A_5 *pAVar3;
+  ulong uVar4;
+  uint uVar5;
+  
+  pAVar3 = this->f_165;
+  if (pAVar3 != (A_5 *)0x0) {
+    uVar4 = 0;
+    uVar5 = (uint)*(ulong *)&pAVar3->Length;
+    do {
+      if ((uVar5 & ((int)uVar5 >> 0x1f ^ 0xffffffffU)) == uVar4) {
+        return -1;
+      }
+      if ((*(ulong *)&pAVar3->Length & 0xffffffff) == uVar4) {
+                    /* WARNING: Subroutine does not return */
+        stop_39144();
+      }
+      bVar1 = pAVar3->items[uVar4] == p_222;
+      uVar2 = (uint)uVar4;
+      if (!bVar1) {
+        uVar2 = (uint)this;
+      }
+      this = (T_33 *)(ulong)uVar2;
+      if (bVar1) {
+        return uVar2;
+      }
+      uVar4 = uVar4 + 1;
+    } while (pAVar3 != (A_5 *)0x0);
+  }
+                    /* WARNING: Subroutine does not return */
+  stop_39140();
+}
+m_135
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+void m_135(T_33 *this,int p_225,void *method)
+
+{
+  uint uVar1;
+  A_c31 *pAVar2;
+  ulong uVar3;
+  
+  pAVar2 = this->f_166;
+  if (pAVar2 != (A_c31 *)0x0) {
+    uVar3 = 0;
+    do {
+      if ((long)pAVar2->Length <= (long)uVar3) {
+        return;
+      }
+      if ((uint)pAVar2->Length <= uVar3) {
+                    /* WARNING: Subroutine does not return */
+        stop_39144(this);
+      }
+      if (pAVar2->items[uVar3] == (T_31 *)0x0) break;
+      uVar1 = m_124(pAVar2->items[uVar3],p_225,method);
+      this = (T_33 *)(ulong)uVar1;
+      uVar3 = uVar3 + 1;
+    } while (pAVar2 != (A_c31 *)0x0);
+  }
+                    /* WARNING: Subroutine does not return */
+  stop_39140();
+}
+m_140
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+int m_140(T_35 *this,int p_230,void *method)
+
+{
+  int iVar1;
+  A_c31 *pAVar2;
+  ulong uVar3;
+  uint uVar4;
+  ulong uVar5;
+  T_31 **ppTVar6;
+  T_31 *pTVar7;
+  
+  pAVar2 = this->f_176;
+  if (pAVar2 != (A_c31 *)0x0) {
+    iVar1 = 0;
+    ppTVar6 = pAVar2->items;
+    uVar4 = (uint)*(ulong *)&pAVar2->Length;
+    uVar3 = (ulong)(uVar4 & ((int)uVar4 >> 0x1f ^ 0xffffffffU));
+    uVar5 = *(ulong *)&pAVar2->Length & 0xffffffff;
+    do {
+      if (uVar3 == 0) {
+        return iVar1;
+      }
+      if (uVar5 == 0) {
+                    /* WARNING: Subroutine does not return */
+        stop_39144();
+      }
+      pTVar7 = *ppTVar6;
+      if (pTVar7 == (T_31 *)0x0) {
+        uVar4 = 4;
+      }
+      else if (p_230 < pTVar7->f_156) {
+        uVar4 = 5;
+      }
+      else {
+        uVar4 = 0;
+        iVar1 = pTVar7->f_155 + iVar1;
+      }
+      if ((uVar4 | 4) != 4) {
+        return iVar1;
+      }
+      uVar5 = uVar5 - 1;
+      uVar3 = uVar3 - 1;
+      ppTVar6 = ppTVar6 + 1;
+    } while (pAVar2 != (A_c31 *)0x0);
+  }
+                    /* WARNING: Subroutine does not return */
+  stop_39140();
+}
+m_143
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+int m_143(T_35 *this,int p_233,void *method)
+
+{
+  bool bVar1;
+  uint uVar2;
+  A_5 *pAVar3;
+  ulong uVar4;
+  
+  pAVar3 = this->f_175;
+  if (pAVar3 == (A_5 *)0x0) {
+                    /* WARNING: Subroutine does not return */
+    stop_39140();
+  }
+  uVar4 = *(ulong *)&pAVar3->Length & 0xffffffff;
+  while( true ) {
+    if ((int)uVar4 < 1) {
+      return -1;
+    }
+    uVar4 = uVar4 - 1;
+    uVar2 = (uint)uVar4;
+    if ((uint)*(ulong *)&pAVar3->Length <= uVar2) break;
+    bVar1 = pAVar3->items[uVar4 & 0xffffffff] != p_233;
+    if (bVar1) {
+      uVar2 = (uint)this;
+    }
+    this = (T_35 *)(ulong)uVar2;
+    if (!bVar1) {
+      return uVar2;
+    }
+  }
+                    /* WARNING: Subroutine does not return */
+  stop_39144();
+}
+m_122
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+int m_122(T_30 *this,int p_212,void *method)
+
+{
+  int *piVar1;
+  uint uVar2;
+  int *piVar3;
+  int *piVar4;
+  A_5 *pAVar5;
+  long lVar6;
+  ulong uVar7;
+  int *piVar8;
+  ulong uVar9;
+  ulong uVar10;
+  int iVar11;
+  int iVar12;
+  int iVar13;
+  int iVar14;
+  int iVar15;
+  int iVar16;
+  int iVar17;
+  undefined8 uVar18;
+  
+  pAVar5 = this->f_154;
+  if (pAVar5 == (A_5 *)0x0) {
+                    /* WARNING: Subroutine does not return */
+    stop_39140();
+  }
+  uVar2 = pAVar5->Length;
+  if (0 < (int)uVar2) {
+    uVar7 = (ulong)(uVar2 & ((int)uVar2 >> 0x1f ^ 0xffffffffU));
+    if ((int)uVar2 < 8) {
+      uVar9 = 0;
+    }
+    else {
+      iVar12 = 0;
+      iVar13 = 0;
+      iVar14 = 0;
+      iVar15 = 0;
+      iVar16 = 0;
+      iVar17 = 0;
+      uVar9 = uVar7 & 0x7ffffff8;
+      piVar8 = pAVar5->items + 4;
+      iVar11 = 0;
+      uVar10 = uVar9;
+      do {
+        piVar1 = piVar8 + -4;
+        piVar3 = piVar8 + -2;
+        piVar4 = piVar8 + 2;
+        uVar18 = *(undefined8 *)piVar8;
+        uVar10 = uVar10 - 8;
+        piVar8 = piVar8 + 8;
+        p_212 = (int)*(undefined8 *)piVar1 + p_212;
+        iVar11 = (int)((ulong)*(undefined8 *)piVar1 >> 0x20) + iVar11;
+        iVar12 = (int)*(undefined8 *)piVar3 + iVar12;
+        iVar13 = (int)((ulong)*(undefined8 *)piVar3 >> 0x20) + iVar13;
+        iVar14 = (int)uVar18 + iVar14;
+        iVar15 = (int)((ulong)uVar18 >> 0x20) + iVar15;
+        iVar16 = (int)*(undefined8 *)piVar4 + iVar16;
+        iVar17 = (int)((ulong)*(undefined8 *)piVar4 >> 0x20) + iVar17;
+      } while (uVar10 != 0);
+      p_212 = iVar14 + p_212 + iVar15 + iVar11 + iVar16 + iVar12 + iVar17 + iVar13;
+      if (uVar9 == uVar7) {
+        return p_212;
+      }
+    }
+    lVar6 = uVar7 - uVar9;
+    piVar8 = pAVar5->items + uVar9;
+    do {
+      lVar6 = lVar6 + -1;
+      p_212 = *piVar8 + p_212;
+      piVar8 = piVar8 + 1;
+    } while (lVar6 != 0);
+  }
+  return p_212;
+}
+m_132
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+int m_132(T_33 *this,int p_222,void *method)
+
+{
+  uint uVar1;
+  ulong uVar2;
+  A_5 *pAVar3;
+  
+  pAVar3 = this->f_165;
+  if (pAVar3 == (A_5 *)0x0) {
+                    /* WARNING: Subroutine does not return */
+    stop_39140();
+  }
+  uVar1 = pAVar3->Length;
+  if (0 < (int)uVar1) {
+    uVar2 = 0;
+    do {
+      if (pAVar3->items[uVar2] == p_222) goto code_r0x0010a110;
+      uVar2 = uVar2 + 1;
+    } while ((uVar1 & ((int)uVar1 >> 0x1f ^ 0xffffffffU)) != uVar2);
+  }
+  uVar2 = 0xffffffff;
+code_r0x0010a110:
+  return (int)uVar2;
+}
+m_135
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+void m_135(T_33 *this,int p_225,void *method)
+
+{
+  A_c31 *pAVar1;
+  long lVar2;
+  
+  pAVar1 = this->f_166;
+  if (pAVar1 != (A_c31 *)0x0) {
+    if (0 < pAVar1->Length) {
+      lVar2 = 0;
+      do {
+        if (pAVar1->items[lVar2] == (T_31 *)0x0) goto code_r0x0010a1f4;
+        m_124(pAVar1->items[lVar2],p_225,method);
+        lVar2 = lVar2 + 1;
+      } while (lVar2 < pAVar1->Length);
+    }
+    return;
+  }
+code_r0x0010a1f4:
+                    /* WARNING: Subroutine does not return */
+  stop_39140();
+}
+m_140
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+int m_140(T_35 *this,int p_230,void *method)
+
+{
+  uint uVar1;
+  int iVar2;
+  ulong uVar3;
+  A_c31 *pAVar4;
+  T_31 **ppTVar5;
+  T_31 *pTVar6;
+  
+  pAVar4 = this->f_176;
+  if (pAVar4 == (A_c31 *)0x0) {
+                    /* WARNING: Subroutine does not return */
+    stop_39140();
+  }
+  uVar1 = pAVar4->Length;
+  if (0 < (int)uVar1) {
+    uVar3 = (ulong)(uVar1 & ((int)uVar1 >> 0x1f ^ 0xffffffffU));
+    iVar2 = 0;
+    ppTVar5 = pAVar4->items;
+    do {
+      pTVar6 = *ppTVar5;
+      if (pTVar6 != (T_31 *)0x0) {
+        if (p_230 < pTVar6->f_156) {
+          return iVar2;
+        }
+        iVar2 = pTVar6->f_155 + iVar2;
+      }
+      uVar3 = uVar3 - 1;
+      ppTVar5 = ppTVar5 + 1;
+    } while (uVar3 != 0);
+    return iVar2;
+  }
+  return 0;
+}

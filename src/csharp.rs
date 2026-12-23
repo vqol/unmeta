@@ -3,6 +3,10 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
+mod loops;
+#[cfg(test)]
+mod same;
+
 /// where the names come from
 pub trait Names {
     /// (name, its type as a letter, class it's in, static)
@@ -46,6 +50,8 @@ enum S {
     While(X, Vec<S>),
     Until(Vec<S>, X),
     For(Option<X>, Option<X>, Option<X>, Vec<S>),
+    /// foreach: the variable, the list
+    Each(X, X, Vec<S>),
     Switch(X, Vec<S>),
     Case(Option<X>),
     Return(Option<X>),
@@ -456,6 +462,11 @@ fn each(b: &[S], f: &mut dyn FnMut(&X)) {
                 [a, b, c].into_iter().flatten().for_each(|x| each_x(x, f));
                 each(d, f);
             }
+            S::Each(a, l, b) => {
+                each_x(a, f);
+                each_x(l, f);
+                each(b, f);
+            }
             _ => {}
         }
     }
@@ -482,6 +493,11 @@ fn change(b: &mut [S], f: &mut dyn FnMut(&mut X)) {
                 [a, b, c].into_iter().flatten().for_each(|x| change_x(x, f));
                 change(d, f);
             }
+            S::Each(a, l, b) => {
+                change_x(a, f);
+                change_x(l, f);
+                change(b, f);
+            }
             _ => {}
         }
     }
@@ -495,11 +511,26 @@ fn lists(b: &mut Vec<S>, f: &mut dyn FnMut(&mut Vec<S>)) {
                 lists(a, f);
                 lists(b, f);
             }
-            S::While(_, b) | S::Switch(_, b) | S::Until(b, _) | S::For(_, _, _, b) => lists(b, f),
+            S::While(_, b) | S::Switch(_, b) | S::Until(b, _) | S::For(_, _, _, b) | S::Each(_, _, b) => lists(b, f),
             _ => {}
         }
     }
     f(b);
+}
+
+/// every line
+fn lists_ref(b: &[S], f: &mut dyn FnMut(&S)) {
+    for s in b {
+        f(s);
+        match s {
+            S::If(_, a, b) => {
+                lists_ref(a, f);
+                lists_ref(b, f);
+            }
+            S::While(_, b) | S::Switch(_, b) | S::Until(b, _) | S::For(_, _, _, b) | S::Each(_, _, b) => lists_ref(b, f),
+            _ => {}
+        }
+    }
 }
 
 fn name(x: &X) -> Option<&str> {
@@ -558,12 +589,10 @@ pub struct Done {
     pub odd: Vec<&'static str>,
 }
 
-/// None = this isn't c it can read
-pub fn translate(c: &str, class: u32, n: &dyn Names) -> Option<Done> {
-    // nobody wrote a method that long
-    if c.len() > 300_000 {
-        return None;
-    }
+/// the lines, what every variable is, and which ones the method gets
+type Parts = (Vec<S>, HashMap<String, String>, HashSet<String>);
+
+fn read(c: &str) -> Option<Parts> {
     let t = cut(c)?;
     let open = t.iter().position(|x| *x == T::One('{'))?;
     let mut r = Read { t, at: 0, deep: 0 };
@@ -581,7 +610,7 @@ pub fn translate(c: &str, class: u32, n: &dyn Names) -> Option<Done> {
         r.at += 1;
         r.one(',');
     }
-    let given = kinds.keys().cloned().collect();
+    let given: HashSet<String> = kinds.keys().cloned().collect();
     r.at = open + 1;
     // variables are all at the top
     loop {
@@ -606,10 +635,20 @@ pub fn translate(c: &str, class: u32, n: &dyn Names) -> Option<Done> {
     }
     r.at -= 1;
     r.t[r.at] = T::One('{');
-    let mut b = r.body()?;
+    let b = r.body()?;
     if r.at != r.t.len() {
         return None;
     }
+    Some((b, kinds, given))
+}
+
+/// None = this isn't c it can read
+pub fn translate(c: &str, class: u32, n: &dyn Names) -> Option<Done> {
+    // nobody wrote a method that long
+    if c.len() > 300_000 {
+        return None;
+    }
+    let (mut b, kinds, given) = read(c)?;
     let mut w = Work { n, kinds, odd: BTreeSet::new(), taken: HashSet::new(), class, given };
     w.clean(&mut b);
     let names = w.names(&mut b);
@@ -643,6 +682,7 @@ impl Work<'_> {
             b.retain(|s| !matches!(s, S::Label(l) if !left.contains(l)));
             b.retain(|s| !set_up(s));
         });
+        change(b, &mut simpler);
         self.points(b);
         self.copies(b);
         lists(b, &mut |b| b.retain(|s| !set_up(s)));
@@ -675,6 +715,10 @@ impl Work<'_> {
                 }
                 i += 1;
             }
+        });
+        change(b, &mut simpler);
+        self.loops(b, false);
+        lists(b, &mut |b| {
             // c# checks these by itself, but only drop the check when what's behind it really uses the thing
             let mut i = 0;
             while i < b.len() {
@@ -685,7 +729,7 @@ impl Work<'_> {
                 if gone { drop(b.remove(i)) } else { i += 1 }
             }
         });
-        change(b, &mut simpler);
+        self.loops(b, true);
         self.better_kinds(b);
         change(b, &mut |x| {
             // (int)x when x is one
@@ -847,6 +891,7 @@ impl Work<'_> {
                     }
                 }
                 // these mean something else without a sign
+                X::Cast(k, a) if k.contains("long") => raw.extend(name(a).map(String::from)),
                 X::Bin("<" | ">" | "<=" | ">=" | "/" | "%" | ">>", a, b) => raw.extend([a, b].into_iter().filter_map(|x| name(x)).map(String::from)),
                 _ => {}
             });
@@ -889,8 +934,18 @@ impl Work<'_> {
                 out.insert(v.clone(), n);
             }
         }
+        // everybody calls these i, j and k
+        let mut counts = HashSet::new();
+        lists_ref(b, &mut |s| if let S::For(Some(X::Bin("=", v, _)), _, Some(_), _) = s {
+            counts.extend(name(v).filter(|v| self.kinds.get(*v).is_some_and(|k| k == "int")).map(String::from));
+        });
         for v in &seen {
             if out.contains_key(v) || odd_name(v) {
+                continue;
+            }
+            if let Some(n) = ["i", "j", "k"].iter().find(|n| counts.contains(v) && !self.taken.contains(**n)) {
+                self.taken.insert(n.to_string());
+                out.insert(v.clone(), n.to_string());
                 continue;
             }
             let start = match &self.kinds[v][..] {
@@ -1029,6 +1084,16 @@ impl Work<'_> {
                 let (a, c, e) = (part(a), part(c), part(e));
                 let _ = writeln!(out, "{pad}for ({lead}{a}; {c}; {e}) {{");
                 inside(self, b, out);
+                let _ = writeln!(out, "{pad}}}");
+            }
+            S::Each(v, l, b) => {
+                let me = name(v).unwrap_or("?").to_string();
+                let kind = self.kinds.get(&me).cloned().unwrap_or_default();
+                let (kind, l) = (self.spell(&kind), self.x(l, 13, names));
+                let _ = writeln!(out, "{pad}foreach ({kind} {} in {l}) {{", names.get(&me).unwrap_or(&me));
+                let mut known = known.clone();
+                known.insert(me);
+                self.block(b, deep + 1, names, &mut known, out);
                 let _ = writeln!(out, "{pad}}}");
             }
             S::Switch(c, b) => {
@@ -1235,27 +1300,104 @@ fn odd_name(n: &str) -> bool {
 
 /// `if (c) throw` that c# does without being asked: x is null and x.something comes right after, or i is outside of list and there's list[i]
 fn implied(c: &X, rest: &[S]) -> bool {
-    let mut hit = false;
     match c {
-        X::Bin("==", x, z) if zero(z) => each(rest, &mut |y| match y {
-            X::Dot(a, _) => hit |= a == x,
+        X::Bin("==", x, z) if zero(z) => surely(rest, x, &|y| match y {
+            X::Dot(a, _) => a == x,
             // x.Method()
-            X::Call(f, args) => hit |= name(f).is_some_and(|n| n.starts_with("m_")) && args.first() == Some(x),
-            _ => {}
-        }),
+            X::Call(f, args) => name(f).is_some_and(|n| n.starts_with("m_")) && args.first() == Some(x),
+            _ => false,
+        }) == Sure::Yes,
         // it's written both ways around
         X::Bin("<=", n, i) | X::Bin(">=", i, n) => {
-            if let X::Dot(list, l) = bare(n) {
-                if l == "Length" {
-                    each(rest, &mut |y| if let X::At(a, k) = y {
-                        hit |= matches!(&**a, X::Dot(a, f) if a == list && f == "items") && bare(k) == bare(i);
-                    });
+            let X::Dot(list, l) = bare(n) else { return false };
+            l == "Length" && surely(rest, c, &|y| matches!(y, X::At(a, k) if matches!(&**a, X::Dot(a, f) if a == list && f == "items") && bare(k) == bare(i))) == Sure::Yes
+        }
+        _ => false,
+    }
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Sure {
+    Yes,
+    No,
+    /// not in here, but it could come after
+    Later,
+}
+
+/// does this happen on every way through, before anything else does something somebody could see?
+fn surely(b: &[S], of: &X, is: &dyn Fn(&X) -> bool) -> Sure {
+    // everything a call or a write needs comes before it
+    fn in_x(x: &X, of: &X, is: &dyn Fn(&X) -> bool) -> Sure {
+        let all = |all: &mut dyn Iterator<Item = &X>| {
+            for x in all {
+                let s = in_x(x, of, is);
+                if s != Sure::Later {
+                    return s;
                 }
             }
+            Sure::Later
+        };
+        let inside = match x {
+            // the second half doesn't always run
+            X::Bin("&&" | "||", a, _) | X::If(a, ..) => match in_x(a, of, is) {
+                Sure::Later => {
+                    let mut acts = false;
+                    each_x(x, &mut |x| acts |= matches!(x, X::Call(..)));
+                    return if acts { Sure::No } else { Sure::Later };
+                }
+                s => s,
+            },
+            X::Bin(o, a, b) if power(o) == 1 => all(&mut [&**b, &**a].into_iter()),
+            X::Bin(_, a, b) | X::At(a, b) => all(&mut [&**a, &**b].into_iter()),
+            X::Un(_, a) | X::Post(a, _) | X::Dot(a, _) | X::Cast(_, a) => in_x(a, of, is),
+            X::Call(_, args) => all(&mut args.iter()),
+            _ => Sure::Later,
+        };
+        if inside != Sure::Later {
+            return inside;
         }
-        _ => {}
+        // of = what it asks about. a new value in there is a new question
+        let new = |a: &X| name(a).is_none() || uses(&[S::Do(of.clone())], a) > 0;
+        let acts = match x {
+            X::Call(f, _) => !name(f).is_some_and(|n| n.starts_with("Math") || n.starts_with("NEON_")),
+            X::Bin(o, a, _) if power(o) == 1 => new(a),
+            X::Un("++" | "--", a) | X::Post(a, _) => new(a),
+            _ => false,
+        };
+        if is(x) { Sure::Yes } else if acts { Sure::No } else { Sure::Later }
     }
-    hit
+    for s in b {
+        let got = match s {
+            S::Do(x) => in_x(x, of, is),
+            S::If(c, yes, no) => match in_x(c, of, is) {
+                Sure::Later => match (surely(yes, of, is), surely(no, of, is)) {
+                    (Sure::Yes, Sure::Yes) => Sure::Yes,
+                    (Sure::No, _) | (_, Sure::No) => Sure::No,
+                    // one way had it already, the other one has to find it after
+                    _ => Sure::Later,
+                },
+                s => s,
+            },
+            S::While(c, _) | S::For(None, Some(c), ..) | S::Each(_, c, _) => match in_x(c, of, is) {
+                // it's in there or it isn't, depends on if that runs
+                Sure::Later if name(c) != Some("true") => Sure::No,
+                Sure::Later => match s { S::While(_, b) => surely(b, of, is), _ => Sure::No },
+                s => s,
+            },
+            S::For(Some(a), Some(c), ..) => match in_x(a, of, is) {
+                Sure::Later => match in_x(c, of, is) { Sure::Later => Sure::No, s => s },
+                s => s,
+            },
+            S::Until(b, _) => surely(b, of, is),
+            S::Return(Some(x)) => match in_x(x, of, is) { Sure::Yes => Sure::Yes, _ => Sure::No },
+            S::Label(_) => Sure::Later,
+            _ => Sure::No,
+        };
+        if got != Sure::Later {
+            return got;
+        }
+    }
+    Sure::Later
 }
 
 fn bare(x: &X) -> &X {
@@ -1268,12 +1410,29 @@ fn bare(x: &X) -> &X {
 /// same thing, but how a person says it
 fn simpler(x: &mut X) {
     let new = match x {
+        X::Bin("&", a, m) if matches!(&**a, X::Dot(_, l) if l == "Length") && matches!(&**m, X::Num(n) if n == "0xffffffff") => (**a).clone(),
         // x & ~(x >> 31) is what "not below 0" ends up as
         X::Bin("&", a, b) => match &**b {
             X::Bin("^", s, all) if matches!(&**all, X::Num(n) if n.eq_ignore_ascii_case("0xffffffffu") || n.eq_ignore_ascii_case("0xffffffff")) => match &**s {
-                X::Bin(">>", s, n) if bare(s) == bare(a) && **n == X::Num("0x1f".into()) => X::Call(Box::new(X::Name("Math.Max".into())), vec![bare(a).clone(), X::Num("0".into())]),
+                X::Bin(">>", s, n) if bare(s) == bare(a) && **n == X::Num("0x1f".into()) => X::Call(Box::new(X::Name("Math.Max".into())), vec![(**s).clone(), X::Num("0".into())]),
                 _ => return,
             },
+            _ => return,
+        },
+        // the chip asks "a - b isn't 0, and b isn't more than a". that's a > b
+        X::Bin("&&", x, y) => match (&**x, &**y) {
+            (X::Bin("!=", d, z), X::Bin(o @ ("<=" | ">="), s, l)) if zero(z) => {
+                let (s, l) = if *o == "<=" { (s, l) } else { (l, s) };
+                match &**d {
+                    X::Bin("-", big, small) if big == l && small == s => X::Bin(">", big.clone(), small.clone()),
+                    _ => return,
+                }
+            }
+            _ => return,
+        },
+        // how long a list is takes 8 bytes, but it's never that long
+        X::Un("*", a) if matches!(&**a, X::Cast(k, p) if k == "ulong*" && matches!(&**p, X::Un("&", l) if matches!(&**l, X::Dot(_, l) if l == "Length"))) => match &**a {
+            X::Cast(_, p) => match &**p { X::Un(_, l) => (**l).clone(), _ => return },
             _ => return,
         },
         // 0 < x
@@ -1341,8 +1500,20 @@ fn bigger(b: &mut Vec<S>) {
 
 /// x = x + 1 is x++
 fn shorter(s: &mut S) {
+    if let S::For(_, _, Some(e), _) = s {
+        let mut one = S::Do(e.clone());
+        shorter(&mut one);
+        if let S::Do(x) = one {
+            *e = x;
+        }
+        return;
+    }
     let S::Do(X::Bin("=", a, b)) = s else { return };
     let X::Bin(o, l, r) = &**b else { return };
+    let mut effects = false;
+    each_x(b, &mut |x| effects |= matches!(x, X::Call(..)));
+    // y + x is x + y
+    let (l, r) = if matches!(*o, "+" | "*") && r == a && l != a && !effects { (r, l) } else { (l, r) };
     // nothing in there that does something twice
     let mut calls = false;
     each_x(a, &mut |x| calls |= matches!(x, X::Call(..)));
@@ -1356,6 +1527,7 @@ fn shorter(s: &mut S) {
         ("+", _) => X::Bin("+=", a.clone(), r.clone()),
         ("-", _) => X::Bin("-=", a.clone(), r.clone()),
         ("*", _) => X::Bin("*=", a.clone(), r.clone()),
+        ("/", _) => X::Bin("/=", a.clone(), r.clone()),
         _ => return,
     });
 }
@@ -1364,13 +1536,20 @@ fn shorter(s: &mut S) {
 fn waits(s: &S, me: &X) -> bool {
     let fresh = |b: &[S]| {
         let first = b.iter().find(|s| uses(std::slice::from_ref(s), me) > 0);
-        matches!(first, Some(S::Do(X::Bin("=", a, to))) if **a == *me && uses(&[S::Do((**to).clone())], me) == 0)
+        match first {
+            Some(S::Do(X::Bin("=", a, to))) => **a == *me && uses(&[S::Do((**to).clone())], me) == 0,
+            Some(S::For(Some(X::Bin("=", a, to)), ..)) => **a == *me && uses(&[S::Do((**to).clone())], me) == 0 && b.iter().filter(|s| uses(std::slice::from_ref(s), me) > 0).count() == 1,
+            Some(S::Each(x, ..)) => x == me,
+            _ => false,
+        }
     };
     let in_x = |x: &X| uses(&[S::Do(x.clone())], me) > 0;
     match s {
         // `} else if (` has no room for it
         S::If(c, a, b) => !in_x(c) && (uses(a, me) == 0 || uses(b, me) == 0) && !matches!(&b[..], [S::If(..)] if uses(b, me) > 0),
         S::While(c, b) => !in_x(c) && fresh(b),
+        S::Each(x, l, b) => x == me || !in_x(l) && fresh(b),
+        S::For(a, c, e, b) => ![a, c, e].into_iter().flatten().any(in_x) && fresh(b),
         _ => false,
     }
 }

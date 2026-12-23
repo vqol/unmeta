@@ -697,65 +697,8 @@ fn names_for_the_code() {
     }
 }
 
-/// what tests/fake/game.py has to come out as. not word for word what's in WANT there, but it does the same
-const PLAYER: &str = r#"// put back together from the machine code. it does the same, but comments and the names of variables were gone
-namespace Fake.Space;
-
-public class Player : Type0<T, T>
-{
-    int health; // 0x10
-    float speed; // 0x14
-    string name; // 0x18
-    Enemy target; // 0x20
-    int[] scores; // 0x28
-
-    public int TakeDamage(int amount)
-    {
-        int num = health - amount;
-        num = Math.Max(num, 0);
-        health = num;
-        return num;
-    }
-
-    public void Attack(int power)
-    {
-        target.Hit(power * 2);
-    }
-"#;
-const ENEMY: &str = r#"
-    public int Hit(int damage)
-    {
-        int amount = damage - armor;
-        if (damage > armor) {
-            owner.TakeDamage(amount);
-            hits++;
-        }
-        return armor;
-    }
-
-    public string Title(int n)
-    {
-        string text = "the \"big\" boss";
-        if (n < 10) {
-            text = "boss";
-        }
-        return text;
-    }
-
-    public void Move(float by)
-    {
-        x = by * 0.5f + x;
-        Counter.count++;
-    }
-
-    public int Power(int n)
-    {
-        return n + stats.dex * stats.str;
-    }
-}
-"#;
-
-/// c# out of machine code. real ghidra only when it's here (GHIDRA_INSTALL_DIR), everybody else gets what it said about the same lib
+/// c# out of machine code. real ghidra only when it's here (GHIDRA_INSTALL_DIR), everybody else gets what it said about the same lib.
+/// what tests/fake/game.py has to come out as is in tests/fake/csharp. not word for word what's in WANT there, but it does the same
 #[cfg(unix)]
 #[test]
 fn code_through_ghidra() {
@@ -776,12 +719,11 @@ fn code_through_ghidra() {
     };
     let good = |to: &str, said: String| {
         assert!(said.contains("--source: 20 c# files") && said.contains(" 0 didn't work"), "{said}");
-        let (player, enemy) = (read(to, "Player.cs"), read(to, "Enemy.cs"));
-        assert!(player.starts_with(PLAYER), "{player}");
-        assert!(player.ends_with("    public static bool IsAlive(Player p)\n    {\n        return p.health > 0;\n    }\n}\n"), "{player}");
-        // this loop is too tangled for it, so it has to say so
-        assert!(player.contains("public int Total(int start)\n    {\n        // not all c# yet: "), "{player}");
-        assert!(enemy.ends_with(ENEMY), "{enemy}");
+        for f in fs::read_dir(format!("{SRC}/fake/csharp")).unwrap() {
+            let f = f.unwrap();
+            let got = read(to, f.file_name().to_str().unwrap());
+            assert!(got == fs::read_to_string(f.path()).unwrap(), "{got}");
+        }
         assert!(!d.join(to).join("source/csharp/mscorlib").exists() && !d.join(to).join("source/csharp/UnityEngine.CoreModule").exists());
     };
     let pretend = |name: &str, code: &str| {
