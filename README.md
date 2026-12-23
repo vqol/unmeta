@@ -4,12 +4,12 @@
 
 </div>
 
-**unmeta opens android apps. any of them, not just games.** give it an apk and you get a folder with what's inside: the code, and the files the
-app keeps encrypted, unlocked. it finds the key by itself.
+**unmeta opens android apps. any of them, not just games.** give it an apk and you get a folder with what's inside: the code, the manifest,
+layouts, texts and styles as normal xml, and the files the app keeps encrypted, unlocked. it finds the key by itself.
 
 | your app is | what you get |
 |---|---|
-| a normal app (java or kotlin) | its code as `.java`, and its encrypted files when the key is somewhere in the app |
+| a normal app (java or kotlin) | its code as `.java`, all of its xml readable again, and its encrypted files when the key is somewhere in the app |
 | react native, flutter, .net, anything with scripts in it | the same, plus its scripts, bundles and libraries |
 | made with unity | the encrypted metadata, every class and method with where its code is, and `.cs` files |
 | made with cocos or godot | its encrypted scripts and packs |
@@ -72,8 +72,8 @@ there's a **phone app** too. `android/build.sh` makes an app that lists what you
 ## one promise
 
 > [!IMPORTANT]
-> it never hands you a file that might be wrong. if a check fails, two answers fit equally well, or it ran out of time, it saves
-> nothing and tells you why.
+> it never hands you a file that might be wrong. if a check fails, two answers fit equally well, or it ran out of time, that file
+> doesn't get saved and it tells you why.
 
 ## in the terminal
 
@@ -129,14 +129,20 @@ saying every file has a password. all tested with fake apks that `cargo test` bu
 
 ```mermaid
 flowchart LR
-    A[your apk] --> B{{made with?}}
-    B -->|unity| C[run the game's own unlock code<br>in a fake phone]
-    B -->|anything else| D[try everything in the app<br>that could be a key]
+    A[your apk] --> U[unpack the code, manifest,<br>layouts, texts and styles]
+    U --> B{{anything still locked?}}
+    B -->|no| F
+    B -->|yes, unity| C[run the game's own unlock code<br>in a fake phone]
+    B -->|yes, anything else| D[try everything in the app<br>that could be a key]
     C --> E{{does every<br>check fit?}}
     D --> E
     E -->|yes| F[normal files]
-    E -->|no| G[nothing saved,<br>and it says why]
+    E -->|no| G[that one isn't saved,<br>and it says why]
 ```
+
+**unpacking comes first, for every app.** android squashes the manifest, every layout and all texts, colors and styles into its own binary formats.
+unmeta turns those back into the xml people wrote, with the real names, also in apps where the store gave every file a two letter one. the
+emulator is only for what's still locked after that. if it can't do it, you still get everything else.
 
 **why unity is different:** most unity games on android and quest encrypt `global-metadata.dat`, so Il2CppDumper chokes on it, and every other tool wants a
 hand-written decryptor per game. for those unmeta doesn't crack anything, it lets the game decrypt its own file and copies the result.
@@ -172,6 +178,8 @@ checksum fits or all of it reads right, everything else stays locked and it tell
 <summary><b>what it was tested on</b></summary>
 <br>
 
+- **unpacking**, on 8 real apps (f-droid, newpipe, antennapod, aegis, aurora store, breezy weather, fossify gallery, kde connect) → unpacked, packed
+  again with google's own tool, and both have the same 540,000 lines of names and values in them. about 40 xml files of each compared too, also the same
 - **one real protected game** (unity 2022.3, metadata v31) → byte-exact
 - a **made-up protection** built to share nothing with that game, across 3 compiler settings → byte-exact
 - **16 more made-up loaders** → byte-exact. files read with open/read/mmap/stdio/AAsset, packed
@@ -239,3 +247,7 @@ app's terms, that part's on you. please don't put app files in issues, the `-v` 
 
 the code in this repo is mit. the emulator it's built on ([unicorn](https://github.com/unicorn-engine/unicorn)) is
 gpl-2, so the downloads as a whole are gpl-2. every release comes with the full source of everything in it.
+
+## thanks
+
+the unpacking part is there because of [apktool](https://github.com/iBotPeaches/Apktool). the idea is theirs, the code in here is our own.
