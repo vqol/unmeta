@@ -219,6 +219,30 @@ fn unity_assets() {
     }
 }
 
+/// lots of pictures get made at the same time. names, order and what's left out have to be like it was one by one
+#[test]
+fn same_assets_with_more_cores() {
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("many_assets");
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    let o = Command::new("python3").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake/unity.py")).arg("many").arg(d.join("app.apk")).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let go = |cores: &str| {
+        let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).env("UNMETA_THREADS", cores).arg(d.join("app.apk")).arg(d.join(cores)).arg("--assets").output().unwrap();
+        let said = String::from_utf8_lossy(&o.stdout).into_owned();
+        assert!(o.status.success() && said.contains("assets: stopped early") && o.stderr.is_empty(), "{o:?}");
+        files(&d.join(cores))
+    };
+    let one = go("1");
+    // 90 times two pictures and a text, 13 pictures are broken. and the .dex
+    assert_eq!(one.len(), 90 * 3 - 13 + 1);
+    assert!(one.keys().any(|n| n.ends_with("hero_face (167).png")) && one["unity assets/texts/story (9).txt"].ends_with(b"\n8"));
+    assert!(one["unity assets/pictures/hero_face.png"] != one["unity assets/pictures/hero_face (2).png"]);
+    for cores in ["2", "6"] {
+        assert!(go(cores) == one, "not the same with {cores} threads");
+    }
+}
+
 /// jadx itself is only tried when it's here: JADX=/where/it/is. everybody else gets a pretend one
 #[cfg(unix)]
 #[test]

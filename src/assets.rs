@@ -2,8 +2,8 @@
 //! most apps just have them lying around, those get copied. unity packs them: a bundle (compressed, sometimes) has "serialized
 //! files" in it, those have objects, and every kind of object has its own row of fields that's a bit different in every version.
 //! an object only gets saved when that row ends exactly where the object ends and the sizes in it fit each other
-use crate::{apk, code::Folder};
-use std::{borrow::Cow, cell::RefCell, collections::{BTreeMap, HashMap, HashSet}, fmt::Write, ops::Deref, rc::Rc};
+use crate::{apk, code::Folder, threads};
+use std::{borrow::Cow, cell::{Cell, RefCell}, collections::{BTreeMap, HashMap, HashSet}, fmt::Write, ops::Deref, rc::Rc, sync::atomic::{AtomicUsize, Ordering::Relaxed}};
 
 /// (year, minor). unity 6 is 6000
 type Version = (u32, u32);
@@ -411,7 +411,17 @@ fn block(format: u32) -> Option<(usize, usize, usize)> {
     })
 }
 
+thread_local! {
+    /// a panic on this thread is fine right now, nobody has to hear about it
+    static HUSH: Cell<bool> = const { Cell::new(false) };
+}
+
 impl Texture<'_> {
+    /// how much memory it takes to make a png out of it, about
+    fn cost(&self) -> usize {
+        self.data.len() + self.w * self.h * 8
+    }
+
     fn png(&self) -> Result<Vec<u8>, Why> {
         let (w, h, d) = (self.w, self.h, &self.data[..]);
         if matches!(self.format, 28 | 29 | 64 | 65) {
@@ -461,10 +471,9 @@ impl Texture<'_> {
             _ => Err(OTHER),
         };
         // that crate wasn't made for files somebody broke on purpose, and one bad picture shouldn't end everything
-        let hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(|_| {}));
+        HUSH.set(true);
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut go));
-        std::panic::set_hook(hook);
+        HUSH.set(false);
         r.map_err(|_| BROKEN)?.map_err(|_| BROKEN)?;
         Ok(png(&px, w, h))
     }
@@ -749,13 +758,66 @@ const KINDS: [&str; 4] = ["pictures", "models", "sounds", "texts"];
 
 #[derive(Default)]
 struct Out {
+    /// found but not saved yet, in order. pictures take the longest, so those wait til there's a few to do at once
+    todo: Vec<Todo>,
+    /// what making those takes
+    cost: usize,
+    pictures: usize,
     names: HashSet<String>,
     got: BTreeMap<&'static str, usize>,
     /// what, and why not
     missed: BTreeMap<(&'static str, Why), usize>,
 }
 
+type Made = Result<(String, &'static str, Vec<u8>), Why>;
+
+enum Todo {
+    Done(usize, Made),
+    Picture(String, Texture<'static>),
+}
+
+/// they're all in memory at once, and a big one alone is over 100 MB
+const MAX_COST: usize = if cfg!(target_os = "android") { 128 << 20 } else { 512 << 20 };
+
 impl Out {
+    fn later(&mut self, x: Todo, to: &mut Folder) -> Result<(), String> {
+        let cost = match &x {
+            Todo::Done(_, r) => r.as_ref().map_or(0, |r| r.2.len()),
+            Todo::Picture(_, t) => t.cost(),
+        };
+        if self.cost + cost > MAX_COST {
+            self.flush(to)?;
+        }
+        self.cost += cost;
+        self.todo.push(x);
+        // more at once isn't any faster
+        if self.todo.len() >= threads::workers() * 8 { self.flush(to) } else { Ok(()) }
+    }
+
+    /// makes all the pictures that waited, then saves everything in the order it was found
+    fn flush(&mut self, to: &mut Folder) -> Result<(), String> {
+        let todo = std::mem::take(&mut self.todo);
+        self.cost = 0;
+        let pictures: Vec<&Texture> = todo.iter().filter_map(|x| if let Todo::Picture(_, t) = x { Some(t) } else { None }).collect();
+        let nth = AtomicUsize::new(self.pictures);
+        let mut made = threads::each(&pictures, |t| {
+            crate::also(format_args!("assets, making picture {}", nth.fetch_add(1, Relaxed) + 1));
+            t.png()
+        }).into_iter();
+        self.pictures = nth.into_inner();
+        for x in todo {
+            let (kind, r) = match x {
+                Todo::Done(kind, r) => (kind, r),
+                Todo::Picture(name, _) => (0, made.next().unwrap().map(|b| (name, ".png", b))),
+            };
+            match r {
+                Ok((name, ext, b)) => self.save(to, KINDS[kind], &name, ext, &b)?,
+                Err(why) => *self.missed.entry((KINDS[kind], why)).or_default() += 1,
+            }
+        }
+        Ok(())
+    }
+
     fn save(&mut self, to: &mut Folder, kind: &'static str, name: &str, ext: &str, b: &[u8]) -> Result<(), String> {
         let name = if name.trim().is_empty() { "no name" } else { name }.replace(['/', '\\'], "_");
         // half the things in a game have the same name
@@ -781,11 +843,16 @@ impl Out {
                     49 => 3,
                     _ => continue,
                 };
-                let r = if v < (2017, 1) {
-                    Err("are from a unity that's too old")
-                } else {
-                    f.get(o.at, o.len).ok_or(BROKEN).and_then(|b| Ok(match kind {
-                        0 => texture(&b, v, big, files).and_then(|(n, t)| Ok((n, ".png", t.png()?)))?,
+                let read = || {
+                    if v < (2017, 1) {
+                        return Err("are from a unity that's too old");
+                    }
+                    let b = f.get(o.at, o.len).ok_or(BROKEN)?;
+                    let (name, ext, b) = match kind {
+                        0 => {
+                            let (name, t) = texture(&b, v, big, files)?;
+                            return Ok(Todo::Picture(name, Texture { data: Cow::Owned(t.data.into_owned()), ..t }));
+                        }
                         1 => mesh(&b, v, big, files).map(|(n, o)| (n, ".obj", o.into_bytes()))?,
                         2 => sound(&b, v, big, files).map(|(n, b)| (n, ".fsb", b))?,
                         _ => text(&b, big).map(|(n, b)| {
@@ -793,12 +860,10 @@ impl Out {
                             let e = if !apk::ext(&n).is_empty() { "" } else if apk::is_text(b) { ".txt" } else { ".bytes" };
                             (n, e, b.to_vec())
                         })?,
-                    }))
+                    };
+                    Ok(Todo::Done(kind, Ok((name, ext, b))))
                 };
-                match r {
-                    Ok((name, ext, b)) => self.save(to, KINDS[kind], &name, ext, &b)?,
-                    Err(why) => *self.missed.entry((KINDS[kind], why)).or_default() += 1,
-                }
+                self.later(read().unwrap_or_else(|why| Todo::Done(kind, Err(why))), to)?;
             }
         }
         Ok(())
@@ -839,6 +904,8 @@ fn split(name: &str) -> Option<(&str, usize)> {
 /// step = which one saving is, for the progress squares
 pub fn save(apks: &[impl Deref<Target = [u8]>], to: &mut Folder, step: usize) -> Result<(), String> {
     let mut out = Out::default();
+    let loud = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |p| if !HUSH.get() { loud(p) }));
     let data = |n: &str| n.contains("assets/bin/Data/") && !n.contains("/Managed/");
     // locked ones went through the unlocking already
     let plain = |n: &str, size: usize, head: &dyn Fn() -> Vec<u8>| is_asset(n) && crate::unlock::locked_kind(n, size, head).is_none();
@@ -853,7 +920,7 @@ pub fn save(apks: &[impl Deref<Target = [u8]>], to: &mut Folder, step: usize) ->
     }, &mut |_, _| Ok(()))?;
     let (mut nth, mut copied) = (0, 0);
     let (mut files, mut parts) = (Files::new(), BTreeMap::<String, BTreeMap<usize, Vec<u8>>>::new());
-    apk::each(apks, &mut |n, size, head| pick(n, size, head), &mut |n, b| {
+    let r = apk::each(apks, &mut |n, size, head| pick(n, size, head), &mut |n, b| {
         crate::at(step, nth as f32 / total as f32, format_args!("assets, file {} of {total}", nth + 1));
         nth += 1;
         if is_bundle(&b) {
@@ -873,7 +940,12 @@ pub fn save(apks: &[impl Deref<Target = [u8]>], to: &mut Folder, step: usize) ->
             }
         }
         Ok(())
-    })?;
+    });
+    if r.is_err() {
+        // something in there is damaged, but what it found before that is fine
+        out.flush(to)?;
+    }
+    r?;
     for (name, p) in parts {
         // one missing in the middle = everything after it would be in the wrong place
         if p.keys().copied().eq(0..p.len()) {
@@ -882,6 +954,7 @@ pub fn save(apks: &[impl Deref<Target = [u8]>], to: &mut Folder, step: usize) ->
         }
     }
     out.unity(&files, "", to)?;
+    out.flush(to)?;
     let mut said: Vec<_> = out.got.iter().map(|(k, n)| format!("{n} {}", if *n == 1 { &k[..k.len() - 1] } else { k })).collect();
     if copied > 0 {
         said.push(format!("{copied} normal file{}", if copied == 1 { "" } else { "s" }));

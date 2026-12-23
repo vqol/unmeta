@@ -115,6 +115,19 @@ def make(out, version, how):
         else:
             for n, b in files: z.writestr('assets/bin/Data/' + n, b)
 
+# lots of pictures that share names, with other things and broken ones in between. each is a bundle on its own, the last file in the apk is damaged
+def many(out):
+    v = (2021, 3); t, _ = texture(v, False); fmt = t.index(i(4, 1) + pack('????', True, False, False, True))
+    with zipfile.ZipFile(out, 'w', zipfile.ZIP_STORED) as z:
+        z.writestr('classes.dex', b'dex\n035\0' + bytes(100))
+        for k in range(90):
+            pic = bytearray(t); pic[-60 - k] ^= 85  # every one a bit different
+            if k % 7 == 3: pic[fmt] = 25  # not that many bytes in one of those
+            story = s(b'story') + s(TEXT + b'%d' % k)
+            z.writestr('assets/aa/%d.bundle' % k, bundle(v, [('x', serialized(v, [(28, bytes(pic)), (49, story), (28, t)], True))], 'plain'))
+        z.writestr('assets/last.png', b'\x89PNG damaged')
+    b = open(out, 'rb').read(); open(out, 'wb').write(b.replace(b'PNG damaged', b'PNG DAMAGED'))
+
 def pixels(b):
     assert b[:8] == b'\x89PNG\r\n\x1a\n'; at = 8; d = b''
     while at < len(b):
@@ -139,4 +152,4 @@ def check(d):
     assert r(u + 'sounds/boom.fsb') == SOUND and r(u + 'texts/story.txt') == TEXT
     assert r('res/icon.png') == b'\x89PNG\r\n\x1a\nnormal'
 
-if __name__ == '__main__': {'make': make, 'check': check}[sys.argv[1]](*sys.argv[2:])
+if __name__ == '__main__': {'make': make, 'many': many, 'check': check}[sys.argv[1]](*sys.argv[2:])
