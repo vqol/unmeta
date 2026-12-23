@@ -336,7 +336,7 @@ enum J {
     Num(f64),
     Str(String),
     List(Vec<J>),
-    Map(Vec<(String, J)>),
+    Map(HashMap<String, J>),
     /// true, false and null, nothing in here needs them
     Other,
 }
@@ -344,7 +344,7 @@ enum J {
 impl J {
     fn get(&self, k: &str) -> Option<&J> {
         match self {
-            J::Map(m) => m.iter().find(|x| x.0 == k).map(|x| &x.1),
+            J::Map(m) => m.get(k),
             _ => None,
         }
     }
@@ -401,7 +401,7 @@ fn json(b: &[u8], at: &mut usize, deep: usize) -> Option<J> {
     match first {
         b'"' => text(b, at).map(J::Str),
         b'[' | b'{' => {
-            let (end, mut list, mut map) = (first + 2, vec![], vec![]);
+            let (end, mut list, mut map) = (first + 2, vec![], HashMap::new());
             *at += 1;
             if skip(b, at)? == end {
                 *at += 1;
@@ -416,7 +416,8 @@ fn json(b: &[u8], at: &mut usize, deep: usize) -> Option<J> {
                             return None;
                         }
                         *at += 1;
-                        map.push((k, json(b, at, deep - 1)?));
+                        let v = json(b, at, deep - 1)?;
+                        map.entry(k).or_insert(v);
                     } else {
                         list.push(json(b, at, deep - 1)?);
                     }
@@ -475,6 +476,8 @@ fn matrix(n: &J) -> Res<M> {
 struct Glb<'a> {
     j: J,
     bin: &'a [u8],
+    /// pieces it went through so far. the same ones can be in there a million times, with nothing to draw in them
+    pieces: std::cell::Cell<usize>,
 }
 
 impl Glb<'_> {
@@ -512,18 +515,19 @@ impl Glb<'_> {
         Ok((b, step, n, kind))
     }
 
-    fn points(&self, i: usize) -> Res<Vec<V>> {
+    /// how many, and a way to get each. a thousand pieces can share one big list, so nobody copies it
+    fn points(&self, i: usize) -> Res<(usize, impl Fn(usize) -> V + '_)> {
         let (b, step, n, kind) = self.numbers(i, "VEC3")?;
         if kind != 5126 {
             return Err("it's packed in a way unmeta can't read yet");
         }
-        Ok((0..n).map(|i| [0, 4, 8].map(|k| f32::from_le_bytes(b[i * step + k..][..4].try_into().unwrap()))).collect())
+        Ok((n, move |i| [0, 4, 8].map(|k| f32::from_le_bytes(b[i * step + k..][..4].try_into().unwrap()))))
     }
 
     /// where every corner is on the picture
-    fn spots(&self, i: usize) -> Res<Vec<Uv>> {
+    fn spots(&self, i: usize) -> Res<(usize, impl Fn(usize) -> Uv + '_)> {
         let (b, step, n, kind) = self.numbers(i, "VEC2")?;
-        Ok((0..n).map(|i| [0, 1].map(|k| {
+        Ok((n, move |i| [0, 1].map(|k| {
             let b = &b[i * step..];
             match kind {
                 5121 => b[k] as f32 / 255.0,
@@ -531,7 +535,7 @@ impl Glb<'_> {
                 5125 => f32::NAN, // not allowed, gets refused later
                 _ => f32::from_le_bytes(b[k * 4..][..4].try_into().unwrap()),
             }
-        })).collect())
+        })))
     }
 
     /// what's in the picture of this texture
@@ -581,51 +585,55 @@ impl Glb<'_> {
         // normals of something that got stretched need this one instead
         let side = [cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]), [0.0; 3]];
         for p in self.j.list("meshes").get(i).ok_or(BROKEN)?.list("primitives") {
+            self.pieces.set(self.pieces.get() + 1);
+            if self.pieces.get() > MOST {
+                return Err("it's too big");
+            }
             let mode = p.num("mode", 4)?;
             // lines and points
             if mode < 4 {
                 continue;
             }
             let a = p.get("attributes").ok_or(BROKEN)?;
-            let at = self.points(a.get("POSITION").and_then(J::whole).ok_or(BROKEN)?)?;
+            let (count, at) = self.points(a.get("POSITION").and_then(J::whole).ok_or(BROKEN)?)?;
             let look = a.get("NORMAL").map(|n| self.points(n.whole().ok_or(BROKEN)?)).transpose()?;
-            if look.as_ref().is_some_and(|l| l.len() != at.len()) {
+            if look.as_ref().is_some_and(|l| l.0 != count) {
                 return Err(BROKEN);
             }
             let of = p.get("material").and_then(J::whole).filter(|i| *i < stuff.len());
             let spot = match of.and_then(|i| Some((a.get(&format!("TEXCOORD_{}", stuff[i].0))?, stuff[i].1))) {
-                Some((t, f)) => {
-                    let t = self.spots(t.whole().ok_or(BROKEN)?)?;
-                    if t.len() != at.len() {
-                        return Err(BROKEN);
-                    }
-                    t.into_iter().map(|[u, v]| [f[0] * u + f[1] * v + f[4], f[2] * u + f[3] * v + f[5]]).collect()
-                }
-                None => vec![[0.0; 2]; at.len()],
+                Some((t, f)) => Some((self.spots(t.whole().ok_or(BROKEN)?)?, f)),
+                None => None,
             };
-            let order: Vec<usize> = match p.get("indices") {
-                None => (0..at.len()).collect(),
-                Some(i) => {
-                    let (b, step, n, kind) = self.numbers(i.whole().ok_or(BROKEN)?, "SCALAR")?;
-                    (0..n).map(|i| &b[i * step..]).map(|b| match kind {
-                        5121 => b[0] as usize,
-                        5123 => u16::from_le_bytes([b[0], b[1]]) as usize,
-                        _ => u32::from_le_bytes(b[..4].try_into().unwrap()) as usize,
-                    }).collect()
+            if spot.as_ref().is_some_and(|s| s.0.0 != count) {
+                return Err(BROKEN);
+            }
+            let spot = |k: usize| spot.as_ref().map_or([0.0; 2], |((_, t), f)| {
+                let [u, v] = t(k);
+                [f[0] * u + f[1] * v + f[4], f[2] * u + f[3] * v + f[5]]
+            });
+            let order = p.get("indices").map(|i| self.numbers(i.whole().ok_or(BROKEN)?, "SCALAR")).transpose()?;
+            let many = order.map_or(count, |o| o.2);
+            let order = |i: usize| order.map_or(i, |(b, step, _, kind)| {
+                let b = &b[i * step..];
+                match kind {
+                    5121 => b[0] as usize,
+                    5123 => u16::from_le_bytes([b[0], b[1]]) as usize,
+                    _ => u32::from_le_bytes(b[..4].try_into().unwrap()) as usize,
                 }
-            };
-            for i in 0..if mode == 4 { order.len() / 3 } else { order.len().saturating_sub(2) } {
+            });
+            for i in 0..if mode == 4 { many / 3 } else { many.saturating_sub(2) } {
                 let t = match mode {
                     4 => [i * 3, i * 3 + 1, i * 3 + 2],
                     // a strip: every second one is the other way around
                     5 => [i + i % 2, i + 1 - i % 2, i + 2],
                     6 => [0, i + 1, i + 2],
                     _ => return Err(BROKEN),
-                }.map(|k| order[k]);
-                if t.iter().any(|k| *k >= at.len()) {
+                }.map(order);
+                if t.iter().any(|k| *k >= count) {
                     return Err(BROKEN);
                 }
-                put(out, t.map(|k| place(m, at[k])), look.as_ref().map(|l| t.map(|k| turn(&side, l[k]))), t.map(|k| spot[k]), of.map(|i| i as u32))?;
+                put(out, t.map(|k| place(m, at(k))), look.as_ref().map(|l| t.map(|k| turn(&side, l.1(k)))), t.map(spot), of.map(|i| i as u32))?;
             }
         }
         Ok(())
@@ -643,7 +651,7 @@ fn glb(b: &[u8], beside: Beside) -> Res<Solid> {
         return Err("it's too big");
     }
     let bin = if b.len() > 28 + n && word(24 + n)? == 0x004e_4942 { b.get(28 + n..28 + n + word(20 + n)?).ok_or(BROKEN)? } else { &[] };
-    let g = Glb { j: json(head, &mut 0, 64).ok_or(BROKEN)?, bin };
+    let g = Glb { j: json(head, &mut 0, 64).ok_or(BROKEN)?, bin, pieces: Default::default() };
     // what it can't be read without. these only change colors
     let fine = |e: &J| matches!(e, J::Str(s) if s.starts_with("KHR_materials_") || s.starts_with("KHR_texture_") || s == "EXT_texture_webp");
     if !g.j.list("extensionsRequired").iter().all(fine) {
@@ -1153,5 +1161,23 @@ mod tests {
         let (_, w, h) = draw(&m.s, Cam { zoom: 40.0, ..START }, 1800, 1200, Color32::WHITE);
         assert!(w < 40 && h < 40, "{w} {h}");
         assert!(t.elapsed().as_secs() < 20);
+    }
+
+    /// lots of pieces that share one big list of corners, and lots of things in there twice
+    #[test]
+    fn a_few_bytes_cant_keep_it_busy() {
+        let corners = 200_000;
+        let mut bin: Vec<u8> = [0u16, 1, 2, 0].iter().flat_map(|n| n.to_le_bytes()).collect();
+        bin.extend((0..corners * 3).flat_map(|n| ((n % 7) as f32).to_le_bytes()));
+        let make = |pieces: usize, nodes: usize, index: usize| {
+            let piece = format!(r#"{{"attributes":{{"POSITION":1,"NORMAL":1}},"indices":{index}}}"#);
+            make_glb(&format!(r#"{{"nodes":[{}],"meshes":[{{"primitives":[{}]}}],"accessors":[{{"bufferView":0,"componentType":5123,"count":3,"type":"SCALAR"}},
+                {{"bufferView":1,"componentType":5126,"count":{corners},"type":"VEC3"}},{{"bufferView":0,"componentType":5123,"count":0,"type":"SCALAR"}}],
+                "bufferViews":[{{"byteLength":8}},{{"byteOffset":8,"byteLength":{}}}]}}"#, vec![r#"{"mesh":0}"#; nodes].join(","), vec![&piece[..]; pieces].join(","), corners * 12), &bin)
+        };
+        let t = std::time::Instant::now();
+        assert_eq!(super::read("a.glb", &make(20_000, 1, 0), &|_| None).unwrap().unwrap().tris.len(), 20_000);
+        assert!(super::read("a.glb", &make(20_000, 20_000, 2), &|_| None).unwrap().is_err());
+        assert!(t.elapsed().as_secs() < 10, "{:?}", t.elapsed());
     }
 }
