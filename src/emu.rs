@@ -13,6 +13,8 @@ const STACK: u64 = 0x6000_0000_0000;
 const STACK_SZ: u64 = 0x40_0000;
 const TLS: u64 = 0x6100_0000_0000;
 const ARGS: u64 = 0x6200_0000_0000;
+/// what getters can write to. looks like a huge number when a func only takes the lower half, so it's never the 0th of something
+const ROOM: u64 = 0x6200_7000_0000;
 const META: u64 = 0x6300_0000_0000;
 const HEAP: u64 = 0x6400_0000_0000;
 const DONE: u64 = 0x6f00_0000_0000;
@@ -32,6 +34,8 @@ const SAVED: [R; 13] = [R::X19, R::X20, R::X21, R::X22, R::X23, R::X24, R::X25, 
 const LOADER_BLOCKS: u64 = 200_000;
 /// and when we only want to know what it passes on
 const KEY_BLOCKS: u64 = 3000;
+/// and for a getter to touch the file, it might make its key first. every byte it reads gets it 1000 more
+const GETTER_BLOCKS: u64 = 20_000;
 /// same but shared by all constructors, big games have hundreds
 const INIT_BLOCKS: u64 = 20_000_000;
 
@@ -46,6 +50,7 @@ fn per_try_micros(meta_len: usize, watch: bool, remaining: u64) -> u64 {
 }
 
 /// a buffer holding part of the file
+#[derive(Clone)]
 struct Copy {
     dst: u64,
     /// where in the file
@@ -67,6 +72,23 @@ struct Stream {
 const STREAMS: usize = 16;
 /// shorter than this is noise
 const MIN_STREAM: u64 = 64;
+
+/// what one call to a getter opened. stricter than the streams above: a byte only counts when it was also read
+struct Bits {
+    /// which call read this byte of the file last
+    seen: Vec<u32>,
+    call: u32,
+    /// how many different ones this call read
+    fresh: u64,
+    /// the last bytes it read in a row, from where to where in the file
+    run: (u64, u64),
+    /// nothing was read since the last write
+    wrote: bool,
+    outs: Vec<Stream>,
+}
+
+/// how many of those we follow at once
+const OUTS: usize = 64;
 
 struct Unzip {
     z: Box<InflateState>,
@@ -94,6 +116,8 @@ pub struct State {
     inner: Option<(u64, u64)>,
     copies: Vec<Copy>,
     streams: Vec<Stream>,
+    /// only while calling getters
+    bits: Option<Bits>,
     /// lowest file offset read since the last write
     read_at: Option<u64>,
     wrote: bool,
@@ -172,6 +196,51 @@ impl State {
             self.streams.swap_remove(i);
         }
         self.streams.push(Stream { dst: at, off, len: n });
+    }
+
+    fn bit_read(&mut self, at: u64, n: u64) {
+        let origin = self.origin(at);
+        let Some(b) = &mut self.bits else { return };
+        // reading what it just wrote counts too, for a second layer on top
+        let origin = origin.or_else(|| b.outs.iter().find(|o| (o.dst..o.dst + o.len).contains(&at)).map(|o| (o.off + at - o.dst, o.dst + o.len - at)));
+        let Some((off, left)) = origin else { return };
+        let end = off + n.min(left);
+        for x in b.seen.get_mut(off as usize..end as usize).unwrap_or(&mut []) {
+            b.fresh += (*x != b.call) as u64;
+            *x = b.call;
+        }
+        b.run = if b.wrote || off != b.run.1 { (off, end) } else { (b.run.0, end) };
+        b.wrote = false;
+        // whoever reads the file gets more time
+        self.asked.get_or_insert_default();
+    }
+
+    fn bit_write(&mut self, at: u64, n: u64) {
+        let origin = self.origin(at);
+        let Some(b) = &mut self.bits else { return };
+        let new = !std::mem::replace(&mut b.wrote, true);
+        let all = b.seen.len() as u64;
+        // the last block can go over the end
+        let read = |off: u64| b.seen.get(off as usize..(off + n).min(all) as usize).is_some_and(|s| !s.is_empty() && s.iter().all(|x| *x == b.call));
+        // a buffer can get reused for another part of the file, then what was just read is from somewhere else
+        let same = |off: u64| read(off) && (!new || (b.run.0..b.run.1).contains(&off));
+        if let Some(i) = b.outs.iter().position(|o| at >= o.dst && at - o.dst <= o.len && same(o.off + at - o.dst)) {
+            b.outs[i].len = b.outs[i].len.max(at + n - b.outs[i].dst);
+            if i > 0 {
+                b.outs.swap(i, i - 1);
+            }
+            return;
+        }
+        let off = origin.map_or(b.run.0, |o| o.0);
+        let fine = new && read(off);
+        b.outs.retain(|o| !(o.dst..o.dst + o.len).contains(&at));
+        if fine {
+            if b.outs.len() == OUTS {
+                let small = (0..OUTS).min_by_key(|i| b.outs[*i].len).unwrap();
+                b.outs.swap_remove(small);
+            }
+            b.outs.push(Stream { dst: at, off, len: n });
+        }
     }
 
     fn open(&mut self, name: &[u8]) -> Option<u64> {
@@ -703,6 +772,11 @@ pub struct Emu<'a> {
     saved: HashMap<u64, Vec<u8>>,
     heap: u64,
     imports: Vec<String>,
+    /// where the loader left the file, for calling getters after it
+    copies: Vec<Copy>,
+    files: Vec<u64>,
+    /// and what it opened already
+    opened: Vec<Stream>,
 }
 
 fn er(x: unicorn_engine::uc_error) -> String {
@@ -724,6 +798,7 @@ fn machine<'a>(e: &Elf, meta: &[u8]) -> Result<Unicorn<'a, State>, String> {
         copies: vec![],
         files: vec![],
         streams: vec![],
+        bits: None,
         read_at: None,
         wrote: false,
         sizes: HashMap::new(),
@@ -775,7 +850,7 @@ impl<'a> Emu<'a> {
             .map_err(er)?;
         scout.get_data_mut().libs = e.libs.iter().map(|l| (l.name.clone(), l.exports.clone())).collect();
         let regs = scout.context_init().map_err(er)?;
-        let mut m = Emu { scout, e, meta, regs, saved: HashMap::new(), heap: HEAP, imports: vec![] };
+        let mut m = Emu { scout, e, meta, regs, saved: HashMap::new(), heap: HEAP, imports: vec![], copies: vec![], files: vec![], opened: vec![] };
         m.boot()?;
         Ok(m)
     }
@@ -791,6 +866,13 @@ impl<'a> Emu<'a> {
                 break;
             }
         }
+        self.scout.get_data_mut().booting = false;
+        self.scout.get_data_mut().scouting = true;
+        self.save()
+    }
+
+    /// from now on every rewind goes back to right here
+    fn save(&mut self) -> Result<(), String> {
         let pages: Vec<u64> = self.scout.get_data().dirty.iter().copied().filter(|p| !(STACK..STACK + STACK_SZ).contains(&(p << 12))).collect();
         for p in pages {
             // wild writes to unmapped memory end up in here too, skip those
@@ -800,8 +882,6 @@ impl<'a> Emu<'a> {
         }
         self.heap = self.scout.get_data().heap;
         self.imports = self.scout.get_data().imports.clone();
-        self.scout.get_data_mut().booting = false;
-        self.scout.get_data_mut().scouting = true;
         self.rewind()
     }
 
@@ -828,10 +908,10 @@ impl<'a> Emu<'a> {
         s.imports.truncate(self.imports.len());
         s.asked = None;
         s.early = false;
-        s.copies.clear();
+        s.copies.clone_from(&self.copies);
         s.unzips.clear();
         s.back.clear();
-        s.files.clear();
+        s.files.clone_from(&self.files);
         let heap = s.heap;
         s.sizes.retain(|at, _| *at < heap); // constructors' buffers are still there
         s.blocks = 0;
@@ -867,6 +947,63 @@ impl<'a> Emu<'a> {
             let _ = self.scout.emu_start(LOAD_BASE + f, DONE, 200_000, 0);
         }
         Ok(self.scout.get_data_mut().passed.take().unwrap_or_default())
+    }
+
+    /// runs the loader and stays there, so its getters can be called. gives back what it already opened, as (where in the file, bytes)
+    pub fn stay(&mut self, entry: u64, shortcut: bool, deadline: Instant) -> Result<Vec<(usize, Vec<u8>)>, String> {
+        self.rewind()?;
+        let s = self.scout.get_data_mut();
+        (s.scouting, s.shortcut) = (false, shortcut);
+        s.bits = Some(Bits { seen: vec![0; self.meta.len()], call: 1, fresh: 0, run: (0, 0), wrote: true, outs: vec![] });
+        self.scout.add_mem_hook(HookType::MEM_WRITE, 1, 0, |uc, _, at, n, _| {
+            if !(STACK..STACK + STACK_SZ).contains(&at) {
+                uc.get_data_mut().bit_write(at, n as u64);
+            }
+            true
+        }).map_err(er)?;
+        // the file, the heap, and the game's own memory. it can keep things in there too
+        for (from, to) in [(META, HEAP + MAX_HEAP), (LOAD_BASE, LOAD_BASE + self.e.image.len() as u64)] {
+            self.scout.add_mem_hook(HookType::MEM_READ, from, to, |uc, _, at, n, _| {
+                uc.get_data_mut().bit_read(at, n as u64);
+                true
+            }).map_err(er)?;
+        }
+        self.scout.mem_map(ROOM, 1 << 20, Prot::ALL).map_err(er)?;
+        let left = deadline.saturating_duration_since(Instant::now()).as_micros() as u64;
+        let _ = self.scout.emu_start(LOAD_BASE + entry, DONE, per_try_micros(self.meta.len(), true, left), 0);
+        let s = self.scout.get_data_mut();
+        s.shortcut = false;
+        (self.copies, self.files) = (s.copies.iter().filter(|c| c.old.is_none()).cloned().collect(), s.files.clone());
+        self.opened = s.bits.as_mut().map_or(vec![], |b| std::mem::take(&mut b.outs));
+        let opened = self.opened.iter().filter_map(|o| Some((o.off as usize, self.scout.mem_read_as_vec(o.dst, o.len.min(self.meta.len() as u64 - o.off) as usize).ok()?))).collect();
+        self.save()?;
+        Ok(opened)
+    }
+
+    /// calls a func with a number, the other arg is room to write to. gives back what part of the file it opened, but only if that's
+    /// what it returns or what it put in that room. anything else could be half done
+    pub fn get(&mut self, entry: u64, i: u64, room_first: bool) -> Result<Option<(usize, Vec<u8>)>, String> {
+        self.rewind()?;
+        if let Some(b) = &mut self.scout.get_data_mut().bits {
+            b.call += 1;
+            (b.fresh, b.run, b.wrote) = (0, (0, 0), true);
+            b.outs.clear();
+        }
+        let (at, room) = if room_first { (R::X1, R::X0) } else { (R::X0, R::X1) };
+        self.scout.reg_write(at, i).map_err(er)?;
+        self.scout.reg_write(room, ROOM).map_err(er)?;
+        let end = self.scout.emu_start(LOAD_BASE + entry, DONE, 2_000_000 + self.meta.len() as u64, 0);
+        if end.is_err() || self.scout.reg_read(R::PC) != Ok(DONE) {
+            return Ok(None);
+        }
+        let back = self.scout.reg_read(R::X0).map_err(er)?;
+        let s = self.scout.get_data();
+        let outs = s.bits.as_ref().map_or(&[][..], |b| &b.outs);
+        let hit = [back, ROOM].into_iter().find_map(|p| {
+            let copies = s.copies[self.copies.len()..].iter().filter(|c| c.old.is_none());
+            outs.iter().chain(&self.opened).map(|o| (o.dst, o.off, o.len)).chain(copies.map(|c| (c.dst, c.off, c.len))).find(|o| (o.0..o.0 + o.2).contains(&p))
+        });
+        Ok(hit.and_then(|(dst, off, len)| Some((off as usize, self.scout.mem_read_as_vec(dst, len.min(self.meta.len() as u64 - off) as usize).ok()?))))
     }
 
     /// inner = what came out of the file on an earlier run, treat that like it's the file
@@ -1014,6 +1151,11 @@ fn hooks(uc: &mut Unicorn<State>) -> Result<(), String> {
         }
         // never asked for the file = not the loader, bail
         if s.asked.is_none() && s.blocks > if s.booting { INIT_BLOCKS } else { LOADER_BLOCKS } {
+            let _ = uc.emu_stop();
+            return;
+        }
+        // a getter that goes on forever
+        if s.bits.as_ref().is_some_and(|b| b.call > 1 && s.blocks > GETTER_BLOCKS + b.fresh * 1000) {
             let _ = uc.emu_stop();
             return;
         }

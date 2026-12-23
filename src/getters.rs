@@ -1,0 +1,166 @@
+//! games that never decrypt the whole file: the loader only keeps it, and every getter opens the bit it's asked for.
+//! so stay where the loader stopped and call every func with 0, 1, 2.. til all of it came out
+use crate::elf::Elf;
+use crate::emu::Emu;
+use crate::layout::{self, Solved};
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+/// (where in the file, bytes)
+type Bit = (usize, Vec<u8>);
+type Sections = [(&'static str, usize, usize)];
+
+/// numbers in a row that gave nothing new before we stop. more than there are sections, some of those are empty
+const MISSES: usize = 64;
+
+/// Err = how far it got, and why it isn't saving anything
+pub fn ask(e: &Elf, meta: &[u8], loader: u64, shortcut: bool, stop: Instant) -> Result<Solved, (usize, String)> {
+    let broke = |x| (0, x);
+    let slow = || (4, "the game opens its metadata bit by bit, and there wasn't enough time to get all of it. more with -t".to_string());
+    let mut emu = Emu::new(e, meta).map_err(broke)?;
+    let mut bits = emu.stay(loader, shortcut, stop).map_err(broke)?;
+    let mut getters = vec![];
+    for &(f, _) in &e.funcs {
+        if Instant::now() > stop {
+            return Err((if getters.is_empty() { 0 } else { 4 }, slow().1));
+        }
+        // some start counting at 1, and not every number has something
+        for (i, room_first) in [1, 0, 3].into_iter().flat_map(|i| [(i, false), (i, true)]) {
+            if emu.get(f, i, room_first).map_err(broke)?.is_some() {
+                getters.push((f, room_first));
+                break;
+            }
+        }
+    }
+    let header = |bits: &[Bit]| {
+        let all = bits.iter().filter(|b| b.0 == 0).map(|b| &b.1[..]);
+        [meta].into_iter().chain(all).find_map(|b| Some((layout::sections(b, meta.len())?, b.to_vec())))
+    };
+    let mut top = header(&bits);
+    if top.is_none() {
+        // maybe there's a getter for that too
+        for &g in &getters {
+            bits.extend(walk(&mut emu, g, &[], meta.len(), stop).map_err(broke)?.ok_or_else(slow)?);
+        }
+        top = header(&bits);
+    }
+    let (secs, top) = top.ok_or((0, "no getter opens the header".to_string()))?;
+    for &g in &getters {
+        bits.extend(walk(&mut emu, g, &secs, meta.len(), stop).map_err(broke)?.ok_or_else(slow)?);
+    }
+
+    // what every section is, and how many bytes at its end nobody opened
+    let mut have: Vec<Option<(&[u8], usize)>> = vec![None; secs.len()];
+    let edge = |end: usize| secs.iter().any(|s| (s.1 + s.2..(s.1 + s.2).next_multiple_of(4) + 1).contains(&end));
+    for (at, b) in &bits {
+        let end = at + b.len();
+        for (&(name, o, n), have) in secs.iter().zip(&mut have).filter(|x| x.0 .2 > 0) {
+            // padding at the end of a section can be part of its size, no getter ever goes there
+            let short = if *at == o && end < o + n && end + 4 > o + n { o + n - end } else { 0 };
+            // has to start and end where sections do. else it's something that ran on into the next one with the wrong key
+            let whole = *at <= o && end >= o + n && (*at == 0 || secs.iter().any(|s| s.1 == *at && s.2 > 0) && edge(end));
+            if !whole && short == 0 {
+                continue;
+            }
+            let part = &b[o - at..o - at + n - short];
+            // only copied, that says nothing
+            if meta[o..].starts_with(part) {
+                continue;
+            }
+            match have {
+                Some((x, _)) if !x.iter().zip(part).all(|(x, y)| x == y) => return Err((4, format!("two of the game's own funcs say different things about {name}, so I won't guess"))),
+                Some((_, s)) if *s <= short => {}
+                x => *x = Some((part, short)),
+            }
+        }
+    }
+    let missing: Vec<&str> = secs.iter().zip(&have).filter(|x| x.0 .2 > 0 && x.1.is_none()).map(|x| x.0 .0).collect();
+    if !missing.is_empty() {
+        let got = have.iter().any(|h| h.is_some());
+        return Err((if got { 4 } else { 0 }, format!("the game opens its metadata bit by bit, but nothing in the game opens this: {}", missing.join(", "))));
+    }
+    let end = secs.iter().filter(|s| s.2 > 0).map(|s| s.1 + s.2).max().unwrap_or(0);
+    // between sections there's nothing, so that stays 0
+    let mut file = vec![0; end.next_multiple_of(4)];
+    let first = crate::elf::u32at(&top, 8) as usize;
+    file[..first].copy_from_slice(&top[..first]);
+    for (&(_, o, _), (b, _)) in secs.iter().zip(&have).filter_map(|(s, h)| Some((s, h.as_ref()?))) {
+        file[o..o + b.len()].copy_from_slice(b);
+    }
+    let s = layout::solve(&file, Some(&[]), &[], None).map_err(|x| (4, x))?;
+    let mut failed = s.failed.clone();
+    if secs.iter().zip(&have).any(|(s2, h)| h.is_some_and(|h| h.1 > s.unused(s2.0))) {
+        failed.push("every byte came out");
+    }
+    // the only check there is for what's in those
+    if !(0..s.literal_count()).all(|i| std::str::from_utf8(s.literal(i)).is_ok()) {
+        failed.push("string literals are text");
+    }
+    if !failed.is_empty() {
+        return Err((4, format!("opened everything bit by bit, but {} of {} checks failed: {}", failed.len(), s.checks + 2, failed.join(", "))));
+    }
+    Ok(s)
+}
+
+/// everything one getter opens. None = ran out of time
+fn walk(emu: &mut Emu, (f, room_first): (u64, bool), secs: &Sections, len: usize, stop: Instant) -> Result<Option<Vec<Bit>>, String> {
+    let mut got: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+    // opens one section (or the whole file) in small steps: where that starts, how far we are, where it ends
+    let mut home: Option<(usize, usize, usize)> = None;
+    let mut last: Option<(usize, usize)> = None;
+    let (mut i, mut missed, mut jumped) = (0, 0, false);
+    while missed <= MISSES {
+        if Instant::now() > stop {
+            return Ok(None);
+        }
+        let hit = emu.get(f, i, room_first)?;
+        i += 1;
+        missed += 1;
+        let Some((o, b)) = hit else { continue };
+        if let Some((at, n)) = last {
+            if at < o && o < at + n {
+                // the number counts bytes, not strings, and this is the middle of the last one. go to the next
+                i += if jumped { 0 } else { n as u64 - 2 };
+                jumped = true;
+                continue;
+            }
+            if at == o {
+                break; // doesn't care about the number
+            }
+        } else if o == 0 {
+            home = Some((0, 0, len));
+        } else if secs.is_empty() {
+            break;
+        } else {
+            home = secs.iter().find(|s| s.1 == o && s.2 > b.len()).map(|s| (o, o, o + s.2));
+        }
+        jumped = false;
+        last = Some((o, b.len()));
+        match got.get(&o) {
+            Some(x) if *x != b => return Ok(Some(vec![])), // can't trust that one
+            Some(_) => continue,
+            None => got.insert(o, b),
+        };
+        let Some((_, at, end)) = &mut home else {
+            missed = if secs.iter().any(|s| s.1 == o && s.2 > 0) { 0 } else { missed };
+            continue;
+        };
+        while let Some(x) = got.get(at) {
+            *at += x.len();
+            missed = 0;
+        }
+        if at >= end {
+            break;
+        }
+    }
+    Ok(Some(match home {
+        Some((from, to, _)) => {
+            let mut b = vec![];
+            while from + b.len() < to {
+                b.extend(&got[&(from + b.len())]);
+            }
+            vec![(from, b)]
+        }
+        None => got.into_iter().collect(),
+    }))
+}

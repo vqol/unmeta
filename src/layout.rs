@@ -665,6 +665,16 @@ impl Solved {
         (0..self.literal_count()).flat_map(|i| self.literal(i).iter().copied().chain([0])).collect()
     }
 
+    /// bytes at the end of a section that nothing points at, just padding
+    pub fn unused(&self, name: &str) -> usize {
+        let last = match name {
+            "stringLiteralData" => self.rows("stringLiteral", ["data", "length"]).last().map(|[at, n]| at as usize + if self.wide() { n as usize } else { 0 }),
+            "attributeData" => self.rows("attributeDataRange", ["start"]).last().map(|[at]| at as usize),
+            _ => None,
+        };
+        last.map_or(0, |x| self.sec(name).len().saturating_sub(x))
+    }
+
     /// `new byte[] {1, 2, 3}` in c# ends up in here, with every other constant
     pub fn constants(&self) -> &[u8] {
         self.sec("defaultValueData")
@@ -695,6 +705,24 @@ fn read_header(b: &[u8], t: &Schema) -> Option<Layout> {
         };
         (ok && o + n <= b.len() && (n == 0 || o >= t.header_len())).then_some((o, n))
     }).collect()
+}
+
+/// where a readable header says everything is, for a file this long. only when it's all back to back
+pub fn sections(b: &[u8], len: usize) -> Option<Vec<(&'static str, usize, usize)>> {
+    if u32at(b, 0) != MAGIC {
+        return None;
+    }
+    schema::all().filter(|t| t.ver == u32at(b, 4) && t.header_len() == u32at(b, 8) as usize && t.header_len() <= b.len()).find_map(|t| {
+        let mut end = t.header_len();
+        t.secs.iter().enumerate().map(|(i, s)| {
+            let at = 8 + i * if t.counts { 12 } else { 8 };
+            let (o, n) = (u32at(b, at) as usize, u32at(b, at + 4) as usize);
+            // some start on an 8 byte boundary
+            let ok = n == 0 || o >= align(end) && o <= align(end) + 4 && o + n <= len;
+            end = if n == 0 { end } else { o + n };
+            ok.then_some((s.name, o, n))
+        }).collect()
+    })
 }
 
 /// readable header for a version we don't know. two sections in a row where they should be = not encrypted

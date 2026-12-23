@@ -165,6 +165,74 @@ cipher! {
     cipher_run_once: "ONCE";
 }
 
+/// locks a file so that only the getters in getters.c can open it, and every one of those only does a bit of it
+fn getters(name: &str, version: &str, opt: &str, flags: &[&str]) -> (Result<Vec<u8>, String>, Vec<u8>) {
+    let d = dir(&format!("getters_{name}"));
+    let p = |n: &str| d.join(n).display().to_string();
+    let (from, want) = made_up(&d, version);
+    let hdr = u32::from_le_bytes(want[8..12].try_into().unwrap());
+    let step = if version.parse::<f32>().unwrap() < 38.0 { 2 } else { 3 };
+    let all = [format!("-DHDR={hdr}"), format!("-DSTEP={step}"), format!("-DSIZE={}", want.len())];
+    let all: Vec<&str> = all.iter().map(|x| &x[..]).chain(flags.iter().copied()).collect();
+    let host = ["-O1", "-w", "-DHOST"].iter().chain(&all).map(|x| x.to_string());
+    sh("clang", &host.chain([format!("{SRC}/loaders/getters.c"), "-o".into(), p("hide")]).collect::<Vec<_>>());
+    sh(&p("hide"), &[from, p("hidden.dat")]);
+    let flags: Vec<&str> = [opt].into_iter().chain(all).collect();
+    (build(&format!("getters_{name}_so"), "getters", &flags, &fs::read(p("hidden.dat")).unwrap()), want)
+}
+
+macro_rules! getters {
+    ($($test:ident: $($version:literal)* => $($flag:literal)*;)*) => {$(
+        #[test]
+        fn $test() {
+            for (v, opt) in [$($version),*].into_iter().flat_map(|v| ["-O2", "-Os", "-O0"].map(|o| (v, o))) {
+                let (got, want) = getters(concat!(stringify!($test)), v, opt, &[$($flag),*]);
+                exact(got.map_err(|e| format!("v{v} {opt}: {e}")), &want);
+            }
+        }
+    )*};
+}
+getters! {
+    getter_per_section: "24.0" "24.4" "31" "39" "108" =>;
+    getter_in_place: "31" "108" => "-DLAZY";
+    getter_own_copy: "31" => "-DREAD";
+    getter_reads_the_file: "31" => "-DPREAD";
+    getter_only_for_strings: "31" "108" => "-DEAGER";
+    getter_per_string_and_row: "31" => "-DSMALL";
+    getter_per_chunk: "31" "108" => "-DCHUNKS";
+}
+
+/// a section that no getter opens = no file, whichever one it is. nothing in most of them could tell that it's junk
+#[test]
+fn getter_missing() {
+    std::thread::scope(|s| {
+        for t in 0..4 {
+            s.spawn(move || {
+                // 28 and 29 are empty, those are only on windows
+                for k in (0..31).filter(|k| !matches!(k, 28 | 29)).skip(t).step_by(4) {
+                    let (got, _) = getters(&format!("missing{t}"), "31", "-O2", &[&format!("-DHIDE={k}")]);
+                    let said = got.expect_err(&format!("section {k} is missing and it saved a file"));
+                    assert!(said.contains("nothing in the game opens"), "{k}: {said}");
+                }
+            });
+        }
+    });
+    // same with small steps, those could run on into it
+    for k in [1, 3, 6, 8, 9, 24] {
+        let said = getters("missing_small", "31", "-O2", &["-DSMALL", &format!("-DHIDE={k}")]).0.expect_err(&format!("section {k} is missing and it saved a file"));
+        assert!(said.contains("nothing in the game opens"), "{k}: {said}");
+    }
+}
+
+/// one getter opens it halfway, another one the rest. can't know which of the two is right
+#[test]
+fn getters_that_disagree() {
+    for opt in ["-O2", "-O0"] {
+        let said = getters("half", "31", opt, &["-DHALF"]).0.unwrap_err();
+        assert!(said.contains("say different things"), "{said}");
+    }
+}
+
 /// unity's own code asks for a folder called Metadata on the way. that's not the file
 #[test]
 fn folder_is_not_the_file() {

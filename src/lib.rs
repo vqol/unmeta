@@ -8,6 +8,7 @@ mod code;
 mod elf;
 mod emu;
 mod find;
+mod getters;
 mod godot;
 mod keys;
 mod layout;
@@ -431,6 +432,8 @@ pub fn run(mut args: Vec<String>) {
     let mut game = Some(elf::Elf::load(&so).unwrap_or_else(|e| die(e)));
     // first go: only the good guesses, only the game itself
     let mut alone = true;
+    // every loader that asked for the file, and if it got it early
+    let mut askers = vec![];
     while let Some(e) = game.take() {
         at(2, 0.0, format_args!("reading its {} functions", e.funcs.len()));
         let (c, good) = find::candidates(&e, 400);
@@ -468,6 +471,9 @@ pub fn run(mut args: Vec<String>) {
                 continue;
             };
             early = r.early;
+            if !how.watch {
+                askers.push((f, how.shortcut));
+            }
             if verbose || how.shortcut && !how.watch {
                 println!("loader at {f:#x} (guess #{}), it opened \"{}\"", rank + 1, r.asked);
             }
@@ -505,9 +511,29 @@ pub fn run(mut args: Vec<String>) {
             let linked = elf::Elf::link(&all).unwrap_or_else(|e| die(e));
             let n = linked.libs.len() - 1;
             if n > 0 {
+                askers.clear();
                 println!("none of those worked, trying again with {n} more of its libraries");
             }
             game = Some(linked);
+        } else if gave_up.is_empty() {
+            // nobody ever has the whole file. then the game has to open it bit by bit, and we can ask for every bit
+            for &(f, shortcut) in &askers {
+                at(3, 0.0, "asking the game for every part on its own");
+                match getters::ask(&e, &meta, f, shortcut, stop) {
+                    Ok(s) => {
+                        println!("v{}, opened bit by bit with the game's own funcs", s.version);
+                        let more = save(out, &s, &s.bytes, &so, &apks, stop, verbose);
+                        println!("ok, {} checks passed{more} in {:.2}s -> {}", s.checks, t0.elapsed().as_secs_f32(), out);
+                        return;
+                    }
+                    Err((rank, x)) => {
+                        if verbose {
+                            println!("  asking for every part after {f:#x}: {x}");
+                        }
+                        note(rank, x)
+                    }
+                }
+            }
         }
     }
     let last = last.1;
