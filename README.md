@@ -235,7 +235,7 @@ no game files needed, it makes its own clean metadata, hides it a bunch of ways,
   you to grab the runtime-unpacked metadata (frida dump, or the app's data dir) instead of fighting the apk
 - v23 and older, v110 and newer
 - 32-bit games
-- loaders that decrypt on demand. ones in a separate .so work on made-up games, no real one yet
+- some games that only decrypt a bit at a time, when something asks for it. unmeta calls the game's own funcs til it has all of it. works on made-up games, no real one yet. same for loaders in a separate .so
 - keys from the device, app signature, or a server
 
 ## what it's for
