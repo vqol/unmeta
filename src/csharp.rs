@@ -33,6 +33,8 @@ pub struct Method {
     pub back: String,
     /// a child can have its own one of these
     pub open: bool,
+    /// the property it belongs to, and if it's the one that sets it
+    pub prop: Option<(String, bool)>,
 }
 
 impl Method {
@@ -1381,10 +1383,18 @@ impl Work<'_> {
                     },
                     Some(x) => self.x(x, TOP, names) + ".",
                 };
-                match (m.name.strip_prefix("get_"), m.name.strip_prefix("set_"), args) {
-                    (Some(p), _, []) => format!("{to}{p}"),
-                    (_, Some(p), [v]) => {
-                        let s = format!("{to}{p} = {}", self.x(v, 1, names));
+                match (&m.prop, args) {
+                    (Some((p, false)), []) if to.is_empty() => self.mine(p.clone()),
+                    (Some((p, false)), []) => format!("{to}{p}"),
+                    (Some((p, true)), [v]) => {
+                        let p = if to.is_empty() { self.mine(p.clone()) } else { format!("{to}{p}") };
+                        let s = format!("{p} = {}", self.x(v, 1, names));
+                        if outer > 0 { format!("({s})") } else { s }
+                    }
+                    // one that takes something is `this[..]`
+                    (Some((_, false)), [_, ..]) => format!("{}[{}]", if to.is_empty() { "this" } else { to.trim_end_matches('.') }, self.list(args, names)),
+                    (Some((_, true)), [i @ .., v]) => {
+                        let s = format!("{}[{}] = {}", if to.is_empty() { "this" } else { to.trim_end_matches('.') }, self.list(i, names), self.x(v, 1, names));
                         if outer > 0 { format!("({s})") } else { s }
                     }
                     _ => format!("{to}{}({})", m.name, self.list(args, names)),

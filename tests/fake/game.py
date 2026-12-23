@@ -52,14 +52,13 @@ for (int i = coins.Length - 1; i >= 0; i--) if (coins[i] == want) return i; retu
 
 class Coin { int worth; Coin next; public bool Rare { get; } int[] marks; float weight = 1.5f;
 Coin(int worth) { this.worth = worth; }
-int Worth { get { return worth * 2; } get { return worth * 2; } set { worth = value + 1; } }
+int Worth { get { return worth * 2; } set { worth = value + 1; } }
 
 class Purse : Coin { Coin[] coins; Coin best; string note = "boss"; int full;
 Purse(int size) : base(size) { coins = new Coin[size]; }
 void Add(int worth) { Coin c = new Coin(worth); c.Worth = 3; best = c; }
 int Both(Coin c) { return c.Worth + get_Lucky(3); }
 int get_Lucky(int n) { return full * n; }   // not a property, somebody just called it that
-bool Rich(Coin c) { return c.Rare && best.Rare; }
 '''
 VOID, INT, STR, BOOL, FLOAT, INTS, LONG, SINT, ENEMIES, COINS = 60, 61, 62, 71, 72, 73, 74, 75, 76, 77
 OBJECT, PLAYER, ENEMY, BAG, STATS, SHOP, COIN, PURSE = 2, 30, 31, 33, 34, 35, 36, 37   # every 5th type is a struct

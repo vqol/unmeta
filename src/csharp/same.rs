@@ -49,7 +49,7 @@ impl Names for Fake {
         Some((format!("field{i}"), of.into(), 33, false))
     }
     fn method(&self, i: u32) -> Option<Method> {
-        Some(Method { name: format!("Method{i}"), owner: 30, fixed: false, takes: 1, kinds: vec![], back: "5".into(), open: false })
+        Some(Method { name: format!("Method{i}"), owner: 30, fixed: false, takes: 1, kinds: vec![], back: "5".into(), open: false, prop: None })
     }
     fn param(&self, i: u32) -> Option<(String, String)> {
         Some((format!("param{i}"), "5".into()))

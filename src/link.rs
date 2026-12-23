@@ -22,6 +22,8 @@ pub struct Linked<'a> {
     outer: HashMap<u32, u32>,
     /// field -> its class
     field_owner: Vec<u32>,
+    /// method -> its property, and if it's the one that sets it
+    props: HashMap<u32, (String, bool)>,
 }
 
 /// il2cpp's own list of types. fields and methods only say "number 1234 in there"
@@ -94,7 +96,24 @@ pub fn link<'a>(e: &'a Elf, b: &'a [u8], s: &'a Solved) -> Result<Linked<'a>, St
     for (i, [first, n]) in s.rows("typeDefinitions", ["fields", "fieldCount"]).enumerate() {
         field_owner.iter_mut().skip(first as usize).take(n as usize).for_each(|o| *o = i as u32);
     }
-    Ok(Linked { e, b, s, methods, types: types_table(b, s), outer, field_owner })
+    let mut props = HashMap::new();
+    let all: Vec<[u32; 3]> = s.rows("properties", ["name", "get", "set"]).collect();
+    for [first, n, m0, mn] in s.rows("typeDefinitions", ["properties", "propertyCount", "methods", "methodCount"]).filter(|r| r[0] != NONE && r[2] != NONE) {
+        for p in all.iter().skip(first as usize).take(n as usize) {
+            let name = s.string(p[0]);
+            // Thing.Name is for one interface only, nobody can write x.Thing.Name
+            if name.is_empty() || name.contains('.') {
+                continue;
+            }
+            for (m, sets) in [(p[1], false), (p[2], true)] {
+                // counts from the type's first method
+                if let Some(at) = m0.checked_add(m).filter(|at| m < mn && (*at as usize) < methods.len()) {
+                    props.insert(at, (name.clone(), sets));
+                }
+            }
+        }
+    }
+    Ok(Linked { e, b, s, methods, types: types_table(b, s), outer, field_owner, props })
 }
 
 /// two lists in a row have one entry for every type definition, and somewhere before those is the one with all types.
@@ -140,12 +159,12 @@ impl csharp::Names for Linked<'_> {
         let [name, of] = self.s.row("fields", i, ["name", "type"])?;
         // fields don't say whose they are, but they're in order
         let owner = *self.field_owner.get(i as usize)?;
-        Some((self.s.string(name), self.letter(of), owner, self.bits(of) & 0x10 != 0))
+        Some((self.own_name(&self.s.string(name)), self.letter(of), owner, self.bits(of) & 0x10 != 0))
     }
     fn method(&self, i: u32) -> Option<csharp::Method> {
         let [name, owner, flags, takes, back, p0] = self.s.row("methods", i, ["name", "owner", "flags", "paramCount", "return", "params"])?;
         let kinds = (0..takes).map_while(|k| self.s.row("parameters", p0.checked_add(k)?, ["type"])).map(|r| self.letter(r[0])).collect();
-        Some(csharp::Method { name: self.s.string(name), owner, fixed: flags & 0x10 != 0, takes: takes as usize, kinds, back: self.letter(back), open: flags & 0x40 != 0 })
+        Some(csharp::Method { name: self.s.string(name), owner, fixed: flags & 0x10 != 0, takes: takes as usize, kinds, back: self.letter(back), open: flags & 0x40 != 0, prop: self.props.get(&i).cloned() })
     }
     fn param(&self, i: u32) -> Option<(String, String)> {
         let [name, of] = self.s.row("parameters", i, ["name", "type"])?;
@@ -187,6 +206,11 @@ impl csharp::Names for Linked<'_> {
 }
 
 impl Linked<'_> {
+    /// `int Lives { get; set; }` keeps it in a field nobody can write the name of
+    fn own_name(&self, n: &str) -> String {
+        n.strip_prefix('<').and_then(|n| n.strip_suffix(">k__BackingField")).filter(|n| !n.contains('.')).unwrap_or(n).into()
+    }
+
     /// Space.Outer.Inner<T>
     fn type_name(&self, i: u32) -> String {
         let (mut parts, mut at) = (vec![], i);
@@ -330,6 +354,9 @@ impl Linked<'_> {
         let empty = HashMap::new();
         let code = code.unwrap_or(&empty);
         let methods: Vec<u32> = (0..mn).map_while(|k| m0.checked_add(k)).collect();
+        // `get { return Lives; }` for Lives itself is what `get;` turns into
+        let auto = |m: u32| code.get(&m).zip(self.props.get(&m)).is_some_and(|(c, (p, sets))| c.body == if *sets { format!("{p} = value;\n") } else { format!("return {p};\n") });
+        let hidden: HashSet<&str> = methods.iter().filter(|m| auto(**m)).map(|m| &self.props[m].0[..]).collect();
         let starts: HashMap<u32, &str> = code.values().flat_map(|c| &c.starts).map(|(f, x)| (*f, &x[..])).collect();
         for k in 0..fn_ {
             let Some((f, [name, of])) = f0.checked_add(k).and_then(|f| Some((f, s.row("fields", f, ["name", "type"])?))) else { break };
@@ -340,9 +367,13 @@ impl Linked<'_> {
                 _ => "",
             };
             let name = s.string(name);
+            if near && self.own_name(&name) != name && hidden.contains(&self.own_name(&name)[..]) && !starts.contains_key(&f) {
+                continue;
+            }
             let start = starts.get(&f).map_or(String::new(), |x| format!(" = {x}"));
             let _ = writeln!(out, "    {}{} {name}{start};{}", if what == "enum" { "" } else { kind }, say(self.type_at(of)), at.map_or(String::new(), |a| format!(" // {a:#x}")));
         }
+        let mut done = HashSet::new();
         for m in methods.iter().copied() {
             let Some([name, back, p0, pn, flags, container]) = s.row("methods", m, ["name", "return", "params", "paramCount", "flags", "container"]) else { break };
             let args: Vec<String> = (0..pn).map_while(|k| s.row("parameters", p0.checked_add(k)?, ["name", "type"])).map(|p| format!("{} {}", say(self.type_at(p[1])), s.string(p[0]))).collect();
@@ -351,6 +382,33 @@ impl Linked<'_> {
             let name = s.string(name);
             let mut head = format!("    {}{kind}{} {name}{}({})", access(flags & 7, false), say(self.type_at(back)), self.generics(container), args.join(", "));
             if near {
+                if let Some((p, sets)) = self.props.get(&m) {
+                    if done.contains(&p) {
+                        continue;
+                    }
+                    done.insert(p);
+                    let both: Vec<u32> = methods.iter().copied().filter(|m| self.props.get(m).is_some_and(|x| x.0 == *p)).collect();
+                    // the setter gets it last, the getter gives it back
+                    let (of, takes) = if *sets { args.split_last().map(|(v, rest)| (v.rsplit_once(' ').map_or("?", |v| v.0).to_string(), rest)).unwrap_or(("?".into(), &[])) } else { (say(self.type_at(back)), &args[..]) };
+                    let head = format!("    {}{kind}{of} {}", access(flags & 7, false), if takes.is_empty() { p.clone() } else { format!("this[{}]", takes.join(", ")) });
+                    let part = |m: u32| if self.props[&m].1 { "set" } else { "get" };
+                    let less = |m: u32| s.row("methods", m, ["flags"]).filter(|f| f[0] & 7 != flags & 7).map_or("", |f| access(f[0] & 7, false));
+                    if both.iter().all(|m| auto(*m) || self.methods[*m as usize].is_none()) {
+                        let all: Vec<String> = both.iter().map(|m| format!("{}{};", less(*m), part(*m))).collect();
+                        let _ = writeln!(out, "{}{head} {{ {} }}", if self.methods[m as usize].is_some() { "\n" } else { "" }, all.join(" "));
+                        continue;
+                    }
+                    let _ = writeln!(out, "\n{head}\n    {{");
+                    for m in both {
+                        let at = self.methods[m as usize].map_or("no code".into(), |a| format!("{a:#x}"));
+                        let _ = match code.get(&m) {
+                            Some(c) => writeln!(out, "        {}{} // {at}\n        {{\n{}        }}", less(m), part(m), indent(&c.body, 12)),
+                            None => writeln!(out, "        {}{}; // {at}", less(m), part(m)),
+                        };
+                    }
+                    out.push_str("    }\n");
+                    continue;
+                }
                 let class = short(&self.type_name(i));
                 let class = class.split('<').next().unwrap_or("");
                 match &name[..] {

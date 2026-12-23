@@ -1,23 +1,3 @@
-m_82
-
-/* WARNING: Unknown calling convention -- yet parameter storage is locked */
-
-T_10 * m_82(T_20 *this,void *p_164,void *p_165,void *method)
-
-{
-  return (T_10 *)(ulong)(uint)((int)this * 0x55);
-}
-
-m_80
-
-/* WARNING: Unknown calling convention -- yet parameter storage is locked */
-
-T_8 * m_80(T_20 *this,void *p_160,void *p_161,void *method)
-
-{
-  return (T_8 *)(ulong)(uint)((int)this * 0x53);
-}
-
 m_81
 
 /* WARNING: Unknown calling convention -- yet parameter storage is locked */
@@ -26,6 +6,16 @@ T_9 * m_81(T_20 *this,void *p_162,void *p_163,void *method)
 
 {
   return (T_9 *)(ulong)(uint)((int)this * 0x54);
+}
+
+m_82
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+T_10 * m_82(T_20 *this,void *p_164,void *p_165,void *method)
+
+{
+  return (T_10 *)(ulong)(uint)((int)this * 0x55);
 }
 
 m_83
@@ -38,24 +28,14 @@ T_11 * m_83(T_20 *this,void *p_166,void *p_167,void *method)
   return (T_11 *)(ulong)(uint)((int)this * 0x56);
 }
 
-m_85
+m_80
 
 /* WARNING: Unknown calling convention -- yet parameter storage is locked */
 
-T_13 * m_85(T_21 *this,void *p_170,void *p_171,void *method)
+T_8 * m_80(T_20 *this,void *p_160,void *p_161,void *method)
 
 {
-  return (T_13 *)(ulong)(uint)((int)this * 0x58);
-}
-
-m_84
-
-/* WARNING: Unknown calling convention -- yet parameter storage is locked */
-
-T_12 * m_84(T_21 *this,void *p_168,void *p_169,void *method)
-
-{
-  return (T_12 *)(ulong)(uint)((int)this * 0x57);
+  return (T_8 *)(ulong)(uint)((int)this * 0x53);
 }
 
 m_87
@@ -68,6 +48,16 @@ T_15 * m_87(T_21 *this,void *p_174,void *p_175,void *method)
   return (T_15 *)(ulong)(uint)((int)this * 0x5a);
 }
 
+m_84
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+T_12 * m_84(T_21 *this,void *p_168,void *p_169,void *method)
+
+{
+  return (T_12 *)(ulong)(uint)((int)this * 0x57);
+}
+
 m_86
 
 /* WARNING: Unknown calling convention -- yet parameter storage is locked */
@@ -78,34 +68,14 @@ T_14 * m_86(T_21 *this,void *p_172,void *p_173,void *method)
   return (T_14 *)(ulong)(uint)((int)this * 0x59);
 }
 
-m_88
+m_85
 
 /* WARNING: Unknown calling convention -- yet parameter storage is locked */
 
-T_16 * m_88(T_22 *this,void *p_176,void *p_177,void *method)
+T_13 * m_85(T_21 *this,void *p_170,void *p_171,void *method)
 
 {
-  return (T_16 *)(ulong)(uint)((int)this * 0x5b);
-}
-
-m_91
-
-/* WARNING: Unknown calling convention -- yet parameter storage is locked */
-
-T_19 * m_91(T_22 *this,void *p_181,void *method)
-
-{
-  return (T_19 *)(ulong)(uint)((int)this * 0x5e);
-}
-
-m_90
-
-/* WARNING: Unknown calling convention -- yet parameter storage is locked */
-
-T_18 * m_90(T_22 *this,void *p_180,void *method)
-
-{
-  return (T_18 *)(ulong)(uint)((int)this * 0x5d);
+  return (T_13 *)(ulong)(uint)((int)this * 0x58);
 }
 
 m_89
@@ -118,24 +88,14 @@ T_17 * m_89(T_22 *this,void *p_178,void *p_179,void *method)
   return (T_17 *)(ulong)(uint)((int)this * 0x5c);
 }
 
-m_95
+m_90
 
 /* WARNING: Unknown calling convention -- yet parameter storage is locked */
 
-T_23 * m_95(T_23 *this,void *p_185,void *method)
+T_18 * m_90(T_22 *this,void *p_180,void *method)
 
 {
-  return (T_23 *)(ulong)(uint)((int)this * 0x62);
-}
-
-m_94
-
-/* WARNING: Unknown calling convention -- yet parameter storage is locked */
-
-T_22 * m_94(T_23 *this,void *p_184,void *method)
-
-{
-  return (T_22 *)(ulong)(uint)((int)this * 0x61);
+  return (T_18 *)(ulong)(uint)((int)this * 0x5d);
 }
 
 m_92
@@ -148,6 +108,16 @@ T_20 * m_92(T_23 *this,void *p_182,void *method)
   return (T_20 *)(ulong)(uint)((int)this * 0x5f);
 }
 
+m_91
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+T_19 * m_91(T_22 *this,void *p_181,void *method)
+
+{
+  return (T_19 *)(ulong)(uint)((int)this * 0x5e);
+}
+
 m_93
 
 /* WARNING: Unknown calling convention -- yet parameter storage is locked */
@@ -158,14 +128,24 @@ T_21 * m_93(T_23 *this,void *p_183,void *method)
   return (T_21 *)(ulong)(uint)((int)this * 0x60);
 }
 
-m_98
+m_88
 
 /* WARNING: Unknown calling convention -- yet parameter storage is locked */
 
-T_26 * m_98(T_24 *this,void *p_188,void *method)
+T_16 * m_88(T_22 *this,void *p_176,void *p_177,void *method)
 
 {
-  return (T_26 *)(ulong)(uint)((int)this * 0x65);
+  return (T_16 *)(ulong)(uint)((int)this * 0x5b);
+}
+
+m_94
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+T_22 * m_94(T_23 *this,void *p_184,void *method)
+
+{
+  return (T_22 *)(ulong)(uint)((int)this * 0x61);
 }
 
 m_96
@@ -178,6 +158,16 @@ T_24 * m_96(T_24 *this,void *p_186,void *method)
   return (T_24 *)(ulong)(uint)((int)this * 99);
 }
 
+m_95
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+T_23 * m_95(T_23 *this,void *p_185,void *method)
+
+{
+  return (T_23 *)(ulong)(uint)((int)this * 0x62);
+}
+
 m_97
 
 /* WARNING: Unknown calling convention -- yet parameter storage is locked */
@@ -188,24 +178,14 @@ T_25 * m_97(T_24 *this,void *p_187,void *method)
   return (T_25 *)(ulong)(uint)((int)this * 100);
 }
 
-m_99
+m_98
 
 /* WARNING: Unknown calling convention -- yet parameter storage is locked */
 
-T_27 * m_99(T_24 *this,void *p_189,void *method)
+T_26 * m_98(T_24 *this,void *p_188,void *method)
 
 {
-  return (T_27 *)(ulong)(uint)((int)this * 0x66);
-}
-
-m_101
-
-/* WARNING: Unknown calling convention -- yet parameter storage is locked */
-
-T_29 * m_101(T_25 *this,void *p_191,void *method)
-
-{
-  return (T_29 *)(ulong)(uint)((int)this * 0x68);
+  return (T_26 *)(ulong)(uint)((int)this * 0x65);
 }
 
 m_100
@@ -218,6 +198,26 @@ T_28 * m_100(T_25 *this,void *p_190,void *method)
   return (T_28 *)(ulong)(uint)((int)this * 0x67);
 }
 
+m_103
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+T_31 * m_103(T_25 *this,void *p_193,void *method)
+
+{
+  return (T_31 *)(ulong)(uint)((int)this * 0x6a);
+}
+
+m_101
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+T_29 * m_101(T_25 *this,void *p_191,void *method)
+
+{
+  return (T_29 *)(ulong)(uint)((int)this * 0x68);
+}
+
 m_102
 
 /* WARNING: Unknown calling convention -- yet parameter storage is locked */
@@ -228,14 +228,14 @@ T_30 * m_102(T_25 *this,void *p_192,void *method)
   return (T_30 *)(ulong)(uint)((int)this * 0x69);
 }
 
-m_103
+m_99
 
 /* WARNING: Unknown calling convention -- yet parameter storage is locked */
 
-T_31 * m_103(T_25 *this,void *p_193,void *method)
+T_27 * m_99(T_24 *this,void *p_189,void *method)
 
 {
-  return (T_31 *)(ulong)(uint)((int)this * 0x6a);
+  return (T_27 *)(ulong)(uint)((int)this * 0x66);
 }
 
 m_104
@@ -248,26 +248,6 @@ T_32 * m_104(T_26 *this,void *p_194,void *method)
   return (T_32 *)(ulong)(uint)((int)this * 0x6b);
 }
 
-m_105
-
-/* WARNING: Unknown calling convention -- yet parameter storage is locked */
-
-T_33 * m_105(T_26 *this,void *p_195,void *method)
-
-{
-  return (T_33 *)(ulong)(uint)((int)this * 0x6c);
-}
-
-m_106
-
-/* WARNING: Unknown calling convention -- yet parameter storage is locked */
-
-void m_106(T_34 *__return_storage_ptr__,T_26 *this,void *p_196,void *method)
-
-{
-  return;
-}
-
 m_107
 
 /* WARNING: Unknown calling convention -- yet parameter storage is locked */
@@ -276,6 +256,16 @@ T_35 * m_107(T_26 *this,void *p_197,void *method)
 
 {
   return (T_35 *)(ulong)(uint)((int)this * 0x6e);
+}
+
+m_105
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+T_33 * m_105(T_26 *this,void *p_195,void *method)
+
+{
+  return (T_33 *)(ulong)(uint)((int)this * 0x6c);
 }
 
 m_108
@@ -298,6 +288,16 @@ T_37 * m_109(T_27 *this,void *p_199,void *method)
   return (T_37 *)(ulong)(uint)((int)this * 0x70);
 }
 
+m_106
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+void m_106(T_34 *__return_storage_ptr__,T_26 *this,void *p_196,void *method)
+
+{
+  return;
+}
+
 m_110
 
 /* WARNING: Unknown calling convention -- yet parameter storage is locked */
@@ -316,16 +316,6 @@ T_39 * m_111(T_27 *this,void *p_201,void *method)
 
 {
   return (T_39 *)(ulong)(uint)((int)this * 0x72);
-}
-
-m_112
-
-/* WARNING: Unknown calling convention -- yet parameter storage is locked */
-
-T_40 * m_112(T_28 *this,void *p_202,void *method)
-
-{
-  return (T_40 *)(ulong)(uint)((int)this * 0x73);
 }
 
 m_113
@@ -358,6 +348,16 @@ T_43 * m_115(T_28 *this,void *p_205,void *method)
   return (T_43 *)(ulong)(uint)((int)this * 0x76);
 }
 
+m_112
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+T_40 * m_112(T_28 *this,void *p_202,void *method)
+
+{
+  return (T_40 *)(ulong)(uint)((int)this * 0x73);
+}
+
 m_116
 
 /* WARNING: Unknown calling convention -- yet parameter storage is locked */
@@ -366,6 +366,16 @@ T_44 * m_116(T_29 *this,void *p_206,void *method)
 
 {
   return (T_44 *)(ulong)(uint)((int)this * 0x77);
+}
+
+m_119
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+T_47 * m_119(T_29 *this,void *p_209,void *method)
+
+{
+  return (T_47 *)(ulong)(uint)((int)this * 0x7a);
 }
 
 m_117
@@ -386,16 +396,6 @@ T_46 * m_118(T_29 *this,void *p_208,void *method)
 
 {
   return (T_46 *)(ulong)(uint)((int)this * 0x79);
-}
-
-m_119
-
-/* WARNING: Unknown calling convention -- yet parameter storage is locked */
-
-T_47 * m_119(T_29 *this,void *p_209,void *method)
-
-{
-  return (T_47 *)(ulong)(uint)((int)this * 0x7a);
 }
 
 m_120
@@ -482,16 +482,6 @@ int m_127(T_31 *this,int p_217,void *method)
   return p_217 + (this->f_158).f_171 * (this->f_158).f_170;
 }
 
-m_128
-
-/* WARNING: Unknown calling convention -- yet parameter storage is locked */
-
-T_56 * m_128(T_32 *this,void *p_218,void *method)
-
-{
-  return (T_56 *)(ulong)(uint)((int)this * 0x83);
-}
-
 m_124
 
 /* WARNING: Unknown calling convention -- yet parameter storage is locked */
@@ -524,6 +514,16 @@ T_57 * m_129(T_32 *this,void *p_219,void *method)
   return (T_57 *)(ulong)(uint)((int)this * 0x84);
 }
 
+m_128
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+T_56 * m_128(T_32 *this,void *p_218,void *method)
+
+{
+  return (T_56 *)(ulong)(uint)((int)this * 0x83);
+}
+
 m_130
 
 /* WARNING: Unknown calling convention -- yet parameter storage is locked */
@@ -532,6 +532,16 @@ T_58 * m_130(T_32 *this,void *p_220,void *method)
 
 {
   return (T_58 *)(ulong)(uint)((int)this * 0x85);
+}
+
+m_131
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+T_59 * m_131(T_32 *this,void *p_221,void *method)
+
+{
+  return (T_59 *)(ulong)(uint)((int)this * 0x86);
 }
 
 m_125
@@ -553,16 +563,6 @@ STR * m_125(T_31 *this,int p_215,void *method)
     ppSVar1 = &str_4;
   }
   return *ppSVar1;
-}
-
-m_131
-
-/* WARNING: Unknown calling convention -- yet parameter storage is locked */
-
-T_59 * m_131(T_32 *this,void *p_221,void *method)
-
-{
-  return (T_59 *)(ulong)(uint)((int)this * 0x86);
 }
 
 m_126
@@ -591,31 +591,52 @@ void m_126(T_31 *this,float p_216,void *method)
   return;
 }
 
-m_135
+m_133
 
 /* WARNING: Unknown calling convention -- yet parameter storage is locked */
 
-void m_135(T_33 *this,int p_225,void *method)
+void m_133(T_33 *this,int p_223,void *method)
 
 {
-  A_c31 *pAVar1;
+  A_5 *pAVar1;
   long lVar2;
   
-  pAVar1 = this->f_166;
-  if (pAVar1 != (A_c31 *)0x0) {
-    if (0 < pAVar1->Length) {
-      lVar2 = 0;
-      do {
-        if (pAVar1->items[lVar2] == (T_31 *)0x0) goto code_r0x0010a440;
-        m_124(pAVar1->items[lVar2],p_225,method);
-        lVar2 = lVar2 + 1;
-      } while (lVar2 < pAVar1->Length);
-    }
-    return;
+  pAVar1 = this->f_165;
+  if (pAVar1 != (A_5 *)0x0) {
+    lVar2 = 0;
+    do {
+      if (pAVar1->Length <= lVar2) {
+        return;
+      }
+      pAVar1->items[lVar2] = p_223;
+      pAVar1 = this->f_165;
+      lVar2 = lVar2 + 1;
+    } while (pAVar1 != (A_5 *)0x0);
   }
-code_r0x0010a440:
                     /* WARNING: Subroutine does not return */
   stop_39812();
+}
+
+m_134
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+int m_134(T_33 *this,int p_224,void *method)
+
+{
+  bool bVar1;
+  int iVar2;
+  
+  if (0 < p_224) {
+    iVar2 = 0;
+    do {
+      iVar2 = iVar2 + 1;
+      bVar1 = 9 < (uint)p_224;
+      p_224 = (uint)p_224 / 10;
+    } while (bVar1);
+    return iVar2;
+  }
+  return 0;
 }
 
 m_132
@@ -647,70 +668,12 @@ code_r0x0010a35c:
   return (int)uVar2;
 }
 
-m_134
-
-/* WARNING: Unknown calling convention -- yet parameter storage is locked */
-
-int m_134(T_33 *this,int p_224,void *method)
-
-{
-  bool bVar1;
-  int iVar2;
-  
-  if (0 < p_224) {
-    iVar2 = 0;
-    do {
-      iVar2 = iVar2 + 1;
-      bVar1 = 9 < (uint)p_224;
-      p_224 = (uint)p_224 / 10;
-    } while (bVar1);
-    return iVar2;
-  }
-  return 0;
-}
-
-m_133
-
-/* WARNING: Unknown calling convention -- yet parameter storage is locked */
-
-void m_133(T_33 *this,int p_223,void *method)
-
-{
-  A_5 *pAVar1;
-  long lVar2;
-  
-  pAVar1 = this->f_165;
-  if (pAVar1 != (A_5 *)0x0) {
-    lVar2 = 0;
-    do {
-      if (pAVar1->Length <= lVar2) {
-        return;
-      }
-      pAVar1->items[lVar2] = p_223;
-      pAVar1 = this->f_165;
-      lVar2 = lVar2 + 1;
-    } while (pAVar1 != (A_5 *)0x0);
-  }
-                    /* WARNING: Subroutine does not return */
-  stop_39812();
-}
-
 m_137
 
 int m_137(int param_1)
 
 {
   return param_1 * 0x8c;
-}
-
-m_136
-
-/* WARNING: Unknown calling convention -- yet parameter storage is locked */
-
-void * m_136(T_34 *this,void *p_226,void *method)
-
-{
-  return (void *)(ulong)(uint)((int)this * 0x8b);
 }
 
 m_138
@@ -723,6 +686,16 @@ int * m_138(T_34 *this,void *p_228,void *method)
   return (int *)(ulong)(uint)((int)this * 0x8d);
 }
 
+m_136
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+void * m_136(T_34 *this,void *p_226,void *method)
+
+{
+  return (void *)(ulong)(uint)((int)this * 0x8b);
+}
+
 m_139
 
 /* WARNING: Unknown calling convention -- yet parameter storage is locked */
@@ -731,6 +704,33 @@ int * m_139(T_34 *this,void *p_229,void *method)
 
 {
   return (int *)(ulong)(uint)((int)this * 0x8e);
+}
+
+m_135
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+void m_135(T_33 *this,int p_225,void *method)
+
+{
+  A_c31 *pAVar1;
+  long lVar2;
+  
+  pAVar1 = this->f_166;
+  if (pAVar1 != (A_c31 *)0x0) {
+    if (0 < pAVar1->Length) {
+      lVar2 = 0;
+      do {
+        if (pAVar1->items[lVar2] == (T_31 *)0x0) goto code_r0x0010a440;
+        m_124(pAVar1->items[lVar2],p_225,method);
+        lVar2 = lVar2 + 1;
+      } while (lVar2 < pAVar1->Length);
+    }
+    return;
+  }
+code_r0x0010a440:
+                    /* WARNING: Subroutine does not return */
+  stop_39812();
 }
 
 m_142
@@ -748,36 +748,6 @@ int m_142(T_35 *this,int p_232,void *method)
     p_232 = m_120(this->f_177,p_232,method);
   } while (5 < p_232);
   return p_232;
-}
-
-m_141
-
-/* WARNING: Unknown calling convention -- yet parameter storage is locked */
-
-void m_141(T_35 *this,int p_231,void *method)
-
-{
-  int p_210;
-  int iVar1;
-  
-  if (0 < p_231) {
-    iVar1 = 0;
-    do {
-      if (iVar1 != 0) {
-        p_210 = 0;
-        do {
-          if (this->f_177 == (T_30 *)0x0) {
-                    /* WARNING: Subroutine does not return */
-            stop_39812();
-          }
-          m_120(this->f_177,p_210,method);
-          p_210 = p_210 + 1;
-        } while (iVar1 != p_210);
-      }
-      iVar1 = iVar1 + 1;
-    } while (iVar1 != p_231);
-  }
-  return;
 }
 
 m_140
@@ -822,6 +792,57 @@ int m_140(T_35 *this,int p_230,void *method)
   return iVar2;
 }
 
+m_141
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+void m_141(T_35 *this,int p_231,void *method)
+
+{
+  int p_210;
+  int iVar1;
+  
+  if (0 < p_231) {
+    iVar1 = 0;
+    do {
+      if (iVar1 != 0) {
+        p_210 = 0;
+        do {
+          if (this->f_177 == (T_30 *)0x0) {
+                    /* WARNING: Subroutine does not return */
+            stop_39812();
+          }
+          m_120(this->f_177,p_210,method);
+          p_210 = p_210 + 1;
+        } while (iVar1 != p_210);
+      }
+      iVar1 = iVar1 + 1;
+    } while (iVar1 != p_231);
+  }
+  return;
+}
+
+m_145
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+int m_145(T_36 *this,void *method)
+
+{
+  return this->f_180 << 1;
+}
+
+m_146
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+void m_146(T_36 *this,int p_236,void *method)
+
+{
+  this->f_180 = p_236 + 1;
+  return;
+}
+
 m_144
 
 /* WARNING: Unknown calling convention -- yet parameter storage is locked */
@@ -835,14 +856,14 @@ void m_144(T_36 *this,int p_234,void *method)
   return;
 }
 
-m_145
+m_147
 
 /* WARNING: Unknown calling convention -- yet parameter storage is locked */
 
-int m_145(T_36 *this,void *method)
+bool m_147(T_36 *this,void *method)
 
 {
-  return this->f_180 << 1;
+  return this->f_182;
 }
 
 m_143
@@ -884,27 +905,6 @@ int m_143(T_35 *this,int p_233,void *method)
   stop_39816();
 }
 
-m_146
-
-/* WARNING: Unknown calling convention -- yet parameter storage is locked */
-
-void m_146(T_36 *this,int p_236,void *method)
-
-{
-  this->f_180 = p_236 + 1;
-  return;
-}
-
-m_147
-
-/* WARNING: Unknown calling convention -- yet parameter storage is locked */
-
-bool m_147(T_36 *this,void *method)
-
-{
-  return this->f_182;
-}
-
 m_151
 
 /* WARNING: Unknown calling convention -- yet parameter storage is locked */
@@ -923,6 +923,16 @@ T_8 * m_152(T_38 *this,void *p_242,void *method)
 
 {
   return (T_8 *)(ulong)(uint)((int)this * 0x9b);
+}
+
+m_153
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+T_9 * m_153(T_38 *this,void *p_243,void *method)
+
+{
+  return (T_9 *)(ulong)(uint)((int)this * 0x9c);
 }
 
 m_150
@@ -944,46 +954,6 @@ int m_150(T_37 *this,T_36 *p_240,void *method)
   stop_39812();
 }
 
-m_153
-
-/* WARNING: Unknown calling convention -- yet parameter storage is locked */
-
-T_9 * m_153(T_38 *this,void *p_243,void *method)
-
-{
-  return (T_9 *)(ulong)(uint)((int)this * 0x9c);
-}
-
-m_154
-
-/* WARNING: Unknown calling convention -- yet parameter storage is locked */
-
-T_10 * m_154(T_38 *this,void *p_244,void *method)
-
-{
-  return (T_10 *)(ulong)(uint)((int)this * 0x9d);
-}
-
-m_155
-
-/* WARNING: Unknown calling convention -- yet parameter storage is locked */
-
-T_11 * m_155(T_38 *this,void *p_245,void *method)
-
-{
-  return (T_11 *)(ulong)(uint)((int)this * 0x9e);
-}
-
-m_156
-
-/* WARNING: Unknown calling convention -- yet parameter storage is locked */
-
-T_12 * m_156(T_39 *this,void *p_246,void *method)
-
-{
-  return (T_12 *)(ulong)(uint)((int)this * 0x9f);
-}
-
 m_148
 
 /* WARNING: Unknown calling convention -- yet parameter storage is locked */
@@ -1003,16 +973,6 @@ void m_148(T_37 *this,int p_238,void *method)
   pAVar1 = (A_c36 *)make_list(arr_ac36,p_238);
   this->f_185 = pAVar1;
   return;
-}
-
-m_159
-
-/* WARNING: Unknown calling convention -- yet parameter storage is locked */
-
-T_15 * m_159(T_39 *this,void *p_249,void *method)
-
-{
-  return (T_15 *)(ulong)(uint)((int)this * 0xa2);
 }
 
 m_149
@@ -1039,14 +999,34 @@ void m_149(T_37 *this,int p_239,void *method)
   stop_39812();
 }
 
-m_157
+m_156
 
 /* WARNING: Unknown calling convention -- yet parameter storage is locked */
 
-T_13 * m_157(T_39 *this,void *p_247,void *method)
+T_12 * m_156(T_39 *this,void *p_246,void *method)
 
 {
-  return (T_13 *)(ulong)(uint)((int)this * 0xa0);
+  return (T_12 *)(ulong)(uint)((int)this * 0x9f);
+}
+
+m_155
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+T_11 * m_155(T_38 *this,void *p_245,void *method)
+
+{
+  return (T_11 *)(ulong)(uint)((int)this * 0x9e);
+}
+
+m_159
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+T_15 * m_159(T_39 *this,void *p_249,void *method)
+
+{
+  return (T_15 *)(ulong)(uint)((int)this * 0xa2);
 }
 
 m_158
@@ -1057,6 +1037,26 @@ T_14 * m_158(T_39 *this,void *p_248,void *method)
 
 {
   return (T_14 *)(ulong)(uint)((int)this * 0xa1);
+}
+
+m_154
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+T_10 * m_154(T_38 *this,void *p_244,void *method)
+
+{
+  return (T_10 *)(ulong)(uint)((int)this * 0x9d);
+}
+
+m_157
+
+/* WARNING: Unknown calling convention -- yet parameter storage is locked */
+
+T_13 * m_157(T_39 *this,void *p_247,void *method)
+
+{
+  return (T_13 *)(ulong)(uint)((int)this * 0xa0);
 }
 
 end 80 80
