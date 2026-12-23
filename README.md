@@ -90,6 +90,10 @@ unmeta app.apk folder --source
 # same, plus its pictures, 3d models, sounds and texts
 unmeta app.apk folder --assets
 
+# java code as smali, that's text you can change. then back to code android can run
+unmeta app.apk folder --smali
+unmeta build folder/smali classes.dex
+
 # only the files it unlocked, in a zip
 unmeta app.apk out.zip
 
@@ -191,9 +195,13 @@ checksum fits or all of it reads right, everything else stays locked and it tell
 - **made-up normal apps**, 5 ciphers and a bunch of places to hide the key → byte-exact. no real one yet
 - **`--readable` on unity** (`script.json`, `dump.cs`) → every address right, on a made-up game. no real one yet
 - **`--source`** → java: a real app of ours, through jadx. c#: a made-up game where we know what the code was, 7 of its 8 methods come back as clean c#
-  that does the same, the 8th says it's not done. unity 2020.2 to 2022.3 (metadata v27 to v31), others get less. no real game yet
+  that does the same, the 8th says it's not done. loops, `new`, properties and constructors come back too, but not lists or casts yet. metadata
+  v24 to v108, besides v106: that one gets less. no real game yet
+- **`--smali` and back** → 17 `.dex` files of 9 real open source apps. google's `dexdump` says the code is the same before and after. there's
+  no packing it into an apk yet, and nothing that was changed ran on a phone yet
 - **`--assets` on unity** (2017.1 to 6000.7) → pictures, models, sounds and texts out of made-up files come out exact. no real game yet. pictures
-  come out as png, models as obj without bones, sounds as `.fsb` ([vgmstream](https://github.com/vgmstream/vgmstream) plays those). "crunched" pictures
+  come out as png, models as obj without bones but with
+  their pictures and colors when the game says clearly which ones (`.mtl`), sounds as `.fsb` ([vgmstream](https://github.com/vgmstream/vgmstream) plays those). "crunched" pictures
   and squeezed models don't work yet, it says how many it had to leave out
 - **made-up cocos apps**, js and lua, 7 ways to hide the key → byte-exact. not tried on a real one yet
 
