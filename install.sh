@@ -601,10 +601,27 @@ extras() {
     fi
     if [ ! $own_jadx ] && ! { asset skylot/jadx $jadx 'jadx-[0-9.]+\.zip' && fetch jadx $jadx 280 400; }; then notes+=("couldn't get jadx, so no .java files $again"); fi
     if [ ! $own_ghidra ]; then
-        if [ "$os-$(uname -m)" = Linux-aarch64 ]; then notes+=("ghidra has nothing ready for this kind of chip, so no .cs files")
-        elif ! { asset NationalSecurityAgency/ghidra $ghidra 'ghidra_.*_PUBLIC_.*\.zip' && fetch ghidra $ghidra 400 1000; }; then notes+=("couldn't get ghidra, so no .cs files $again"); fi
+        if ! { asset NationalSecurityAgency/ghidra $ghidra 'ghidra_.*_PUBLIC_.*\.zip' && fetch ghidra $ghidra 400 1000; }; then notes+=("couldn't get ghidra, so no .cs files $again"); fi
     fi
+    ghidra_part || notes+=("couldn't build ghidra's part for this kind of chip, so no .cs files $again")
     rm -rf "${have:?}/.new"
+}
+
+# ghidra only comes ready for intel and amd, and not for macs at all. everybody else builds that part themselves, it has a script for it
+ghidra_part() {
+    local chip g="$have/ghidra"
+    case "$os-$(uname -m)" in
+        Darwin-arm64) chip=mac_arm_64 ;;
+        Darwin-*) chip=mac_x86_64 ;;
+        Linux-aarch64) chip=linux_arm_64 ;;
+        *) return 0 ;;
+    esac
+    [ -d "$g" ] || return 0
+    [ -n "$(find "$g/" -path "*/os/$chip/decompile" 2>/dev/null)" ] && return 0
+    # somebody else's isn't ours to change
+    [ ! -L "$g" ] && find_java || return 1
+    wait_for "building ghidra's part for this chip, a few minutes" env JAVA_HOME="$home" GRADLE_USER_HOME="$have/.new/gradle" \
+        sh -c 'cd "$1/support/gradle" && sh ./gradlew --no-daemon buildNatives' - "$g" && [ -n "$(find "$g/" -path "*/os/$chip/decompile")" ]
 }
 
 # so plain `unmeta` works. one line in the shell's own settings, and only when it isn't there yet
