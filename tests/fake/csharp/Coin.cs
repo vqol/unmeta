@@ -15,11 +15,11 @@ public class Coin
 
     public int Worth
     {
-        get // 0xa608
+        get
         {
             return worth * 2;
         }
-        set // 0xa614
+        set
         {
             worth = value + 1;
         }

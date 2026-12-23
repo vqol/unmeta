@@ -109,7 +109,13 @@ public class unmeta_ghidra extends GhidraScript {
             Structure s = l[0].equals("F") ? made.get("T_" + l[1]) : t == null ? null : struct("S_" + l[1], statics.get(l[1]));
             if (t != null && s != null) put(s, Integer.parseInt(l[2]), t, "f_" + l[4]);
         }
+        int where = 0xb8, started = 0xe0;
         for (String[] l : feed) {
+            // K where in a class it says where its statics are, and if it's set up
+            if (l[0].equals("K")) {
+                where = Integer.parseInt(l[1]);
+                started = Integer.parseInt(l[2]);
+            }
             if (!l[0].equals("L")) continue;
             Address at = base.add(Long.parseLong(l[1]));
             DataType t = pointer(VoidDataType.dataType);
@@ -119,9 +125,9 @@ public class unmeta_ghidra extends GhidraScript {
                 // il2cpp's own thing about a class: where its statics are, and if it's set up
                 String of = l[2].substring(4);
                 Structure k = struct("K_" + of, 0x140);
-                if (made.containsKey("S_" + of)) put(k, 0xb8, pointer(made.get("S_" + of)), "statics");
-                put(k, 0xe0, IntegerDataType.dataType, "started");
-                put(k, 0xe4, IntegerDataType.dataType, "started2");
+                if (made.containsKey("S_" + of)) put(k, where, pointer(made.get("S_" + of)), "statics");
+                put(k, started, IntegerDataType.dataType, "started");
+                if (started == 0xe0) put(k, 0xe4, IntegerDataType.dataType, "started2");
                 t = pointer(k);
             }
             clearListing(at, at.add(7));

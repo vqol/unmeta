@@ -89,7 +89,7 @@ names['Type32'] = 'Counter'
 before = '''
 #undef E
 #define E __attribute__((visibility("default"), noinline))
-typedef struct Class { char a[0xb8]; void *statics; char b[0x20]; int started; } Class;
+typedef struct Class { char a[STATICS]; void *statics; char b[STARTED - STATICS - 8]; int started; char c[0x127 - STARTED - 4]; char bits; } Class;
 #define HEAD Class *klass; void *monitor;
 typedef struct { HEAD int length; unsigned short chars[1]; } String;
 typedef struct { HEAD void *bounds; u64 max; int items[1]; } Ints;
@@ -97,8 +97,7 @@ typedef struct Enemy Enemy; typedef struct { int str, dex, wis, luck, sum; } Sta
 typedef struct { HEAD int health; float speed; String *name; Enemy *target; Ints *scores; } Player;
 struct Enemy { HEAD int armor, hits; Player *owner; Stats stats; float x; };
 typedef struct { HEAD void *bounds; u64 max; Enemy *items[1]; } Enemies; typedef struct { HEAD Ints *coins; Enemies *enemies; Player *owner; int left; char open; } Bag;
-#define SLOT(kind, i) (void *)((u64)kind << 29 | i << 1 | 1)
-void *volatile text3 = SLOT(5, 3), *volatile text4 = SLOT(5, 4); Class *volatile counter_class = SLOT(1, 32);
+extern void *volatile text3, *volatile text4; extern Class *volatile counter_class, *volatile coin_class, *volatile coins_class;
 __attribute__((noinline)) void set_up(void *slot) { __asm__ volatile("" :: "r"(slot) : "memory"); }
 __attribute__((noinline)) void start_class(Class *k) { __asm__ volatile("" :: "r"(k) : "memory"); }
 __attribute__((noinline, noreturn)) void null_error(void) { __asm__ volatile("brk 1"); __builtin_unreachable(); }
@@ -107,13 +106,24 @@ static inline void check(void *p) { if (!p) null_error(); }
 static inline void inside(int i, u64 max) { if ((unsigned)i >= (unsigned)max) range_error(); }
 typedef struct Coin { HEAD int worth; struct Coin *next; char rare; Ints *marks; float weight; } Coin;
 typedef struct { HEAD void *bounds; u64 max; Coin *items[1]; } Coins; typedef struct { Coin up; Coins *coins; Coin *best; String *note; int full, empty; } Purse;
-Class *volatile coin_class = SLOT(1, 36), *volatile coins_class = SLOT(1, 77);
 __attribute__((noinline)) void *make_object(Class *k) { void *o; __asm__ volatile("mov %0, %1" : "=r"(o) : "r"(k) : "memory"); return o; }
 __attribute__((noinline)) void *make_list(Class *k, unsigned n) { void *o; __asm__ volatile("add %0, %1, %w2, uxtw" : "=r"(o) : "r"(k), "r"(n) : "memory"); return o; }
 #define SETUP(...) static char ready; if (!ready) { __VA_ARGS__; ready = 1; }
 E void m8(void *this, void *method); E void m144(Coin *this, int worth, void *method); E int m145(Coin *this, void *method); E void m146(Coin *this, int value, void *method); E int m151(Purse *this, int n, void *method);
 E int m124(Enemy *this, int damage, void *method); E int m120(Player *this, int amount, void *method);
 '''
+# the globals the code gets its strings and classes from: what kind, its number, and what the feed has to call it
+slots = {'text3': (5, 3, 'str_3'), 'text4': (5, 4, 'str_4'), 'counter_class': (1, 32, 'cls_32'), 'coin_class': (1, 36, 'cls_36'), 'coins_class': (1, 77, 'arr_ac36')}
+def inside_class(ver):
+    # il2cpp's class got two pointers more in 24.1, and one more in 24.2
+    a, b = {'24.0': (0xa0, 0xbc), '24.1': (0xb8, 0xd8)}.get(ver, (0xb8, 0xe0))
+    return f'\n#define STATICS {a}\n#define STARTED {b}\n'
+def filled(ver):
+    # til 26 they start empty and a list in the metadata says what goes in, after that the lib has it
+    V = float(ver)
+    c = ''.join(f'{"Class" if k == 1 else "void"} *volatile {n} = (void *){0 if V < 27 else f"{k << 29 | i << 1 | 1}ul"};' for n, (k, i, _) in slots.items())
+    # the older ones also ask if there's anything to set up
+    return c + '\n#define HAS_START(k) ' + ('(k->bits & 2)' if V < 27 else '1') + '\n'
 code = {
  P: 'E int m120(Player *this, int amount, void *method) { int h = this->health; this->health = h - amount; if (this->health < 0) this->health = 0; return this->health; }',
  P + 1: 'E void m121(Player *this, int power, void *method) { Enemy *t = this->target; check(t); m124(t, power * 2, 0); }',
@@ -121,7 +131,7 @@ code = {
  P + 3: 'E char m123(Player *p, void *method) { check(p); return p->health > 0; }',
  E: 'E int m124(Enemy *this, int damage, void *method) { if (damage - this->armor > 0) { Player *o = this->owner; check(o); m120(o, damage - this->armor, 0); this->hits = this->hits + 1; } return this->armor; }',
  E + 1: 'E String *m125(Enemy *this, int n, void *method) { static char ready; if (!ready) { set_up(&text3); set_up(&text4); ready = 1; } if (n > 9) return text3; return text4; }',
- E + 2: 'E void m126(Enemy *this, float by, void *method) { static char ready; if (!ready) { set_up(&counter_class); ready = 1; } this->x = this->x + by * 0.5f; Class *k = counter_class; if (!k->started) start_class(k); int *n = k->statics; *n = *n + 1; }',
+ E + 2: 'E void m126(Enemy *this, float by, void *method) { static char ready; if (!ready) { set_up(&counter_class); ready = 1; } this->x = this->x + by * 0.5f; Class *k = counter_class; if (HAS_START(k) && !k->started) start_class(k); int *n = k->statics; *n = *n + 1; }',
  E + 3: 'E int m127(Enemy *this, int n, void *method) { return this->stats.str * this->stats.dex + n; }',
  # loops the way il2cpp writes them: jump to the check, and everything gets read again every time
  B: 'E int m132(Bag *this, int want, void *method) { int i = 0; goto check; body: { Ints *a = this->coins; check(a); inside(i, a->max); if (a->items[i] != want) goto next; return i; } next: i = i + 1; check: { Ints *a = this->coins; check(a); if (i < (int)a->max) goto body; } return -1; }',
@@ -144,6 +154,6 @@ code = {
 }
 if __name__ == '__main__':
     out, ver = sys.argv[1:3]; here = os.path.dirname(os.path.abspath(__file__)); how = out + '/game.json'
-    json.dump(dict(names=names, returns=returns, params=params, fields=fields, flags={**flags, 'cc': '-Os -fno-strict-aliasing'}, takes=takes, props={COIN: 2, 0: 29}, getters={29: 1, 30: 3}, setters={29: 2}, parents={COIN: 68, PURSE: COIN}, kinds={OBJECT: 0x1c}, bits={STATS: 1}, text={3: 'the "big" boss', 4: 'boss'}, before=before, code=code,
+    json.dump(dict(names=names, returns=returns, params=params, fields=fields, flags={**flags, 'cc': '-Os -fno-strict-aliasing'}, takes=takes, props={COIN: 2, 0: 29}, getters={29: 1, 30: 3}, setters={29: 2}, parents={COIN: 68, PURSE: COIN}, kinds={OBJECT: 0x1c}, bits={STATS: 1}, text={3: 'the "big" boss', 4: 'boss'}, before=inside_class(ver) + before + filled(ver), code=code, slots=[(n, s[2]) for n, s in slots.items()], usages=[k << 29 | i for k, i, _ in slots.values()],
         offsets={PLAYER: [16, 20, 24, 32, 40], ENEMY: [16, 20, 24, 32, 52], STATS: [16, 20, 24, 28, 32], 32: [0, 16, 24, 32, 40], BAG: [16, 24, 32, 40, 44], SHOP: [16, 24, 32, 40, 44], COIN: [16, 24, 32, 40, 48], PURSE: [56, 64, 72, 80, 84]}, sizes={STATS: 36, PLAYER: 48, ENEMY: 56, BAG: 48, SHOP: 48, COIN: 56, PURSE: 88}), open(how, 'w'))
     subprocess.check_call([sys.executable, here + '/clean.py', out + '/game.dat', ver, how]); subprocess.check_call([sys.executable, here + '/link.py', out, ver, how])

@@ -712,11 +712,7 @@ fn code_through_ghidra() {
         assert!(!d.join(to).join("ghidra.tmp").exists());
         String::from_utf8_lossy(&o.stdout).into_owned()
     };
-    let read = |to: &str, n: &str| {
-        let s = fs::read_to_string(d.join(to).join("source/csharp/Assembly-CSharp/Fake/Space").join(n)).unwrap();
-        // where a method is depends on the compiler
-        s.lines().map(|l| if l.contains('(') { l.split(" // 0x").next().unwrap() } else { l }.to_string() + "\n").collect::<String>()
-    };
+    let read = |to: &str, n: &str| plain(&d.join(to).join("source/csharp/Assembly-CSharp/Fake/Space").join(n));
     let good = |to: &str, said: String| {
         assert!(said.contains("--source: 20 c# files") && said.contains(" 0 didn't work"), "{said}");
         for f in fs::read_dir(format!("{SRC}/fake/csharp")).unwrap() {
@@ -750,6 +746,42 @@ fn code_through_ghidra() {
     if let Ok(home) = std::env::var("GHIDRA_INSTALL_DIR") {
         good("real", save(&home, "real"));
     }
+}
+
+/// where the code gets its strings and classes from is somewhere else in the older ones, and it has to come out the same
+#[cfg(unix)]
+#[test]
+fn slots_of_every_version() {
+    use std::os::unix::fs::PermissionsExt;
+    for version in ["24.0", "24.1", "24.2", "24.4", "27", "29", "31"] {
+        let d = dir(&format!("slots{version}"));
+        let p = |n: &str| d.join(n).display().to_string();
+        sh("python3", &[format!("{SRC}/fake/game.py"), p(""), version.into()]);
+        fs::create_dir_all(d.join("ghidra/support")).unwrap();
+        let f = d.join("ghidra/support/analyzeHeadless");
+        fs::write(&f, format!("#!/bin/sh\nshift 9\ncp $1 {}\ncat {SRC}/fake/ghidra.txt > $2", p("feed.txt"))).unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut homes = vec![p("ghidra")];
+        homes.extend(std::env::var("GHIDRA_INSTALL_DIR"));
+        for (i, home) in homes.iter().enumerate() {
+            let to = format!("all{i}");
+            let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).args([p("game.so"), p("game.dat"), p(&to), "--source".into()]).env("GHIDRA_INSTALL_DIR", home).output().unwrap();
+            assert!(o.status.success(), "{version} {o:?}");
+            for f in fs::read_dir(format!("{SRC}/fake/csharp")).unwrap() {
+                let f = f.unwrap();
+                let got = plain(&d.join(&to).join("source/csharp/Assembly-CSharp/Fake/Space").join(f.file_name()));
+                assert!(got == fs::read_to_string(f.path()).unwrap(), "{version} {home}: {got}\n{o:?}");
+            }
+        }
+        let py = "import json,sys; a=[l.rstrip().split('\\t') for l in open(sys.argv[1])]; a={l[1]: l[2] for l in a if l[0]=='L'}; b=json.load(open(sys.argv[2])); assert a==b, (a, b)";
+        sh("python3", &["-c".into(), py.into(), p("feed.txt"), p("slots.json")]);
+    }
+}
+
+/// a .cs file without where every method is, that depends on the compiler
+fn plain(f: &std::path::Path) -> String {
+    let s = fs::read_to_string(f).unwrap();
+    s.lines().map(|l| if l.contains(" // 0x") && !l.contains("; // 0x") { l.split(" // 0x").next().unwrap() } else { l }.to_string() + "\n").collect()
 }
 
 /// the metadata isn't always the only locked thing

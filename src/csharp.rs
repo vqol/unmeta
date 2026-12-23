@@ -1410,13 +1410,30 @@ fn set_up(s: &S) -> bool {
     if !no.is_empty() || yes.is_empty() {
         return false;
     }
+    // older ones ask if there's anything to set up first: `if ((Thing.bits & 2) != 0 && Thing.started == 0)`
+    let (bits, c) = match c {
+        X::Bin("&&", a, b) => match &**a {
+            X::Bin("!=", bit, z) if zero(z) && matches!(&**bit, X::Bin("&", _, n) if matches!(**n, X::Num(_))) => (Some(bit), &**b),
+            _ => return false,
+        },
+        c => (None, c),
+    };
     let X::Bin("==", flag, z) = c else { return false };
     if !zero(z) {
         return false;
     }
     if let X::Dot(k, f) = &**flag {
         let of = |s: &S| matches!(s, S::Do(x) if helper(x) && matches!(x, X::Call(_, a) if a.first() == Some(k)));
-        return f.starts_with("started") && name(k).is_some_and(|n| n.starts_with("cls_")) && yes.len() == 1 && of(&yes[0]);
+        // nothing but the class itself in there
+        let own = bits.is_none_or(|x| {
+            let mut fine = true;
+            each_x(x, &mut |x| fine &= !matches!(x, X::Call(..)) && name(x).is_none_or(|_| *x == **k));
+            fine
+        });
+        return own && f.starts_with("started") && name(k).is_some_and(|n| n.starts_with("cls_")) && yes.len() == 1 && of(&yes[0]);
+    }
+    if bits.is_some() {
+        return false;
     }
     let flag = match &**flag {
         X::Bin("&", a, one) if matches!(&**one, X::Num(n) if n == "1") => a,

@@ -75,7 +75,8 @@ S['assemblies'] = rows(NA, lambda i: [(i, 4), (0x20000001, 4, V >= 24.1), (1, 4,
     (0, 4), (-1, 4, V <= 24.2), (0, 4), (0, 4), (0, 4), (0, 4), (1, 4), (0, 4), (0, 4), (0, 4), (0, 8)])
 if FILE == 24:
     S['ulists'] = rows(8, lambda i: [(i * 3, 4), (3, 4)])
-    S['upairs'] = rows(24, lambda i: [(i, 4), (0x20000001 + i, 4)])
+    use = O.get('usages') or [0x20000001 + i for i in range(24)]   # which global gets what: kind << 29 | number
+    S['upairs'] = rows(24, lambda i: [(i % len(use), 4), (use[i % len(use)], 4)])
 S['frefs'] = rows(NFR, lambda i: [(i, TY), (0, FI)])
 S['refs'] = b''.join(row((x, 4)) for x in (0, 1, 0, 2))
 if V < 29:

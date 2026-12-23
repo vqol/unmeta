@@ -38,6 +38,8 @@ struct Types {
     by_ref: u32,
     /// generic types point at the real one. before v27 it's a number
     pointers: bool,
+    /// the globals that get something from the metadata: where the list of them is, and how many. only before v27
+    globals: Option<(u64, u64)>,
 }
 
 /// a pointer in the lib that points into the lib
@@ -145,7 +147,7 @@ fn types_table(b: &[u8], s: &Solved) -> Option<Types> {
             }
             // newer ones use the top bit for "it's a struct", and that pushed "ref" down
             let new = own.iter().any(|r| get(r[0]).is_some_and(|t| t.1 >> 16 & 0xff == 0x11 && t.1 >> 31 == 1));
-            let t = Types { at: list, count, offsets, sizes, by_ref: if new { 1 << 29 } else { 1 << 30 }, pointers: s.number() >= 27 };
+            let t = Types { at: list, count, offsets, sizes, by_ref: if new { 1 << 29 } else { 1 << 30 }, pointers: s.number() >= 27, globals: follow(b, at + 40).map(|p| (p, word(at + 32))) };
             if hit.replace(t).is_some_and(|old: Types| old.at != list) {
                 return None;
             }
@@ -535,6 +537,13 @@ impl Linked<'_> {
                 let _ = writeln!(out, "G\t{i}\t{at}\t{of}\t{f}");
             }
         }
+        // il2cpp's own thing about a class: where it says where the statics are, and if it's set up. it grew twice in v24
+        let (statics, started) = match s.version {
+            "24.0" => (0xa0, 0xbc),
+            v if v.starts_with("24.1") => (0xb8, 0xd8),
+            _ => (0xb8, 0xe0),
+        };
+        let _ = writeln!(out, "K\t{statics}\t{started}");
         for (at, what) in self.slots() {
             let _ = writeln!(out, "L\t{at}\t{what}");
         }
@@ -666,19 +675,10 @@ impl Linked<'_> {
         (stops, stubs)
     }
 
-    /// newer games keep "which string is this" in the lib til they need it: what kind, and its number
+    /// what the script should call them
     fn slots(&self) -> Vec<(u64, String)> {
-        // nobody checked how a real one above 31 does it. same for where a class has its statics, that comes from these too
-        if !(27..=31).contains(&self.s.number()) {
-            return vec![];
-        }
         let (strings, methods) = (self.s.literal_count(), self.methods.len());
-        (0..self.b.len() as u64 / 8).filter_map(|i| {
-            let v = u64at(self.b, i as usize * 8);
-            let (kind, n) = (v >> 29, (v as u32 & 0x1fff_ffff) >> 1);
-            if v & 1 == 0 || !(1..=6).contains(&kind) {
-                return None;
-            }
+        self.filled().into_iter().filter_map(|(at, kind, n)| {
             let what = match kind {
                 1 => match self.class_of(n) {
                     Some(c) => format!("cls_{c}"),
@@ -688,8 +688,43 @@ impl Linked<'_> {
                 5 if (n as usize) < strings => format!("str_{n}"),
                 _ => return None,
             };
-            Some((i * 8, what))
+            Some((at, what))
         }).collect()
+    }
+
+    /// every global that gets something from the metadata: where, what kind, its number.
+    /// 1 = a class, 2 = a type, 3 = a method, 4 = a field, 5 = a string, 6 = a method with its <T>s filled in
+    fn filled(&self) -> Vec<(u64, u32, u32)> {
+        match self.s.number() {
+            // nobody checked how a real one above 31 does it. same for where a class has its statics, that comes from these too
+            27..=31 => (0..self.b.len() as u64 / 8).filter_map(|i| {
+                let v = u64at(self.b, i as usize * 8);
+                let kind = v >> 29;
+                (v & 1 == 1 && (1..=6).contains(&kind)).then_some((i * 8, kind as u32, (v as u32 & 0x1fff_ffff) >> 1))
+            }).collect(),
+            ..27 => self.old_globals().unwrap_or_default(),
+            _ => vec![],
+        }
+    }
+
+    /// til v26 the lib has a list with all of them, and the metadata says "number 5 in there is string 3"
+    fn old_globals(&self) -> Option<Vec<(u64, u32, u32)>> {
+        let (list, n) = self.types.as_ref()?.globals?;
+        let mut gets: HashMap<u32, u32> = HashMap::new();
+        for [slot, what] in self.s.rows("metadataUsagePairs", ["slot", "source"]) {
+            // a lot of methods want the same one, but it's always the same thing
+            if slot as u64 >= n || !matches!(what >> 29, 1..=6) || gets.insert(slot, what).is_some_and(|old| old != what) {
+                return None;
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut out = vec![];
+        for (slot, what) in gets {
+            let at = follow(self.b, list.checked_add(slot as u64 * 8)?).filter(|at| at % 8 == 0 && seen.insert(*at))?;
+            out.push((at, what >> 29, what & 0x1fff_ffff));
+        }
+        out.sort_unstable();
+        Some(out)
     }
 
     /// type number -> class number, when it's just a class
