@@ -32,6 +32,8 @@ pub struct Viewer {
     best: Vec<usize>,
     /// it's a game and its own code stayed locked
     no_code: bool,
+    /// which tab got scrolled to, counted from 1
+    shown: usize,
     /// tabs that are still being read
     coming: Vec<(String, Receiver<Doc>)>,
     /// the ones that were locked
@@ -483,7 +485,7 @@ impl Viewer {
     pub fn new(root: PathBuf, all: Vec<(String, u64)>, got: &[String], no_code: bool, ctx: &egui::Context) -> Viewer {
         // "global-metadata.dat v31" is just the file
         let got: HashSet<String> = got.iter().map(|g| if g.starts_with("global-metadata.dat v") { "global-metadata.dat".into() } else { g.clone() }).collect();
-        let mut v = Viewer { root, got, tree: tree(all.iter().enumerate().map(|(i, f)| (i, &f.0[..]))), all: Arc::new(all), best: vec![], no_code, coming: vec![], open: HashSet::new(), filter: String::new(), rows: vec![], tabs: vec![], on: 0, find: String::new(), show_it: false, search: false };
+        let mut v = Viewer { root, got, tree: tree(all.iter().enumerate().map(|(i, f)| (i, &f.0[..]))), all: Arc::new(all), best: vec![], no_code, shown: 0, coming: vec![], open: HashSet::new(), filter: String::new(), rows: vec![], tabs: vec![], on: 0, find: String::new(), show_it: false, search: false };
         // start with something worth looking at
         let first = v.all.iter().position(|f| f.0 == "dump.cs").or_else(|| v.all.iter().position(|f| v.unlocked(&f.0)));
         if let Some(i) = first {
@@ -793,14 +795,24 @@ impl Viewer {
         }
         ui.spacing_mut().item_spacing.y = 0.0;
         let (mut close, high) = (None, 36.0);
+        // a lot of them get smaller first, like in a browser. after that it scrolls, always to the one that's open
+        let most = ((ui.available_width() - 6.0) / self.tabs.len() as f32 - 4.0).clamp(160.0, 260.0);
+        let go = self.shown != self.on + 1;
+        self.shown = self.on + 1;
+        ui.style_mut().always_scroll_the_only_direction = true;
         egui::ScrollArea::horizontal().id_salt("tabs").auto_shrink([false, true]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.add_space(6.0);
                 for (i, t) in self.tabs.iter().enumerate() {
                     let on = i == self.on;
-                    let g = ui.painter().layout_no_wrap(t.name.rsplit('/').next().unwrap_or("").into(), l.font(13.0), if on { l.ink } else { l.dim });
+                    let mut job = egui::text::LayoutJob::simple_singleline(t.name.rsplit('/').next().unwrap_or("").into(), l.font(13.0), if on { l.ink } else { l.dim });
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(most - 70.0);
+                    let g = ui.fonts(|f| f.layout_job(job));
                     let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 70.0, high), Sense::click());
+                    if on && go {
+                        ui.scroll_to_rect(r, None);
+                    }
                     let x = Rect::from_center_size(pos2(r.right() - 18.0, r.center().y), vec2(20.0, 20.0));
                     let shut = ui.interact(x, resp.id.with("close"), Sense::click()).on_hover_text("Close");
                     let over = resp.hovered() || resp.has_focus() || shut.hovered() || shut.has_focus();
