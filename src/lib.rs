@@ -518,7 +518,6 @@ pub fn run(mut args: Vec<String>) {
         } else if gave_up.is_empty() {
             // nobody ever has the whole file. then the game has to open it bit by bit, and we can ask for every bit
             for &(f, shortcut) in &askers {
-                at(3, 0.0, "asking the game for every part on its own");
                 match getters::ask(&e, &meta, f, shortcut, stop) {
                     Ok(s) => {
                         println!("v{}, opened bit by bit with the game's own funcs", s.version);

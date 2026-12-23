@@ -69,6 +69,20 @@ NI int method(u8 *out, u32 r) { u8 *b = g + AT(5) + r * 36; for (u32 i = 0; i < 
 #ifdef HALF   // two layers, and the inner one can be called on its own
 NI u8 *half(u32 k) { if (k >= COUNT || !LEN(k)) return 0; u32 n = LEN(k); u8 *o = malloc(n), *b = g + AT(k); for (u32 i = 0; i < n; i++) o[i] = b[i] ^ (u8)(i * 3 + 1); return o; }
 #endif
+#ifdef BEHIND   // the outer layer of the HIDEth section needs more than a number, so nobody can ask for that one
+NI u8 *inner(void) { u32 n = LEN(HIDE); u8 *o = malloc(n), *b = g + AT(HIDE); for (u32 i = 0; i < n; i++) o[i] = b[i] ^ (u8)(i * 3 + 1); return o; }
+NI void undo(u8 *o, int n) { for (int i = 0; i < n; i++) o[i] ^= K(HIDE, i); }
+NI u8 *outer(int a, int b, int c, u32 *how) { u8 *o = inner(); int n = how[7];
+#if BEHIND == 2
+  undo(o, n);
+#else
+  for (int i = 0; i < n; i++) o[i] ^= K(HIDE, i);
+#endif
+  return o; }
+#endif
+#ifdef WRONG   // same but with a key for something else
+NI u8 *wrong(u32 k) { if (k >= COUNT || !LEN(k)) return 0; u32 n = LEN(k); u8 *o = malloc(n), *b = g + AT(k); for (u32 i = 0; i < n; i++) o[i] = b[i] ^ (u8)(i * 3 + 1); return o; }
+#endif
 NI u8 *section(u32 k) { if (k >= COUNT || HIDDEN(k) || !LEN(k)) return 0; if (made[k]) return made[k]; u32 n = LEN(k); u8 *b = g + AT(k);
 #ifdef HALF
   u8 *o = b = half(k);

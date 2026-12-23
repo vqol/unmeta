@@ -20,7 +20,8 @@ pub fn ask(e: &Elf, meta: &[u8], loader: u64, shortcut: bool, stop: Instant) -> 
     let mut emu = Emu::new(e, meta).map_err(broke)?;
     let mut bits = emu.stay(loader, shortcut, stop).map_err(broke)?;
     let mut getters = vec![];
-    for &(f, _) in &e.funcs {
+    for (n, &(f, _)) in e.funcs.iter().enumerate() {
+        crate::at(3, n as f32 / e.funcs.len() as f32, format_args!("asking function {} of {} for its part", n + 1, e.funcs.len()));
         if Instant::now() > stop {
             return Err((if getters.is_empty() { 0 } else { 4 }, slow().1));
         }
@@ -32,6 +33,8 @@ pub fn ask(e: &Elf, meta: &[u8], loader: u64, shortcut: bool, stop: Instant) -> 
             }
         }
     }
+    let half = crate::find::halfway(e, &getters.iter().map(|g| g.0).collect::<Vec<_>>());
+    let (half, getters): (Vec<_>, Vec<_>) = getters.into_iter().partition(|g| half.contains(&g.0));
     let header = |bits: &[Bit]| {
         let all = bits.iter().filter(|b| b.0 == 0).map(|b| &b.1[..]);
         [meta].into_iter().chain(all).find_map(|b| Some((layout::sections(b, meta.len())?, b.to_vec())))
@@ -45,9 +48,17 @@ pub fn ask(e: &Elf, meta: &[u8], loader: u64, shortcut: bool, stop: Instant) -> 
         top = header(&bits);
     }
     let (secs, top) = top.ok_or((0, "no getter opens the header".to_string()))?;
-    for &g in &getters {
-        bits.extend(walk(&mut emu, g, &secs, meta.len(), stop).map_err(broke)?.ok_or_else(slow)?);
-    }
+    let mut all = |getters: &[(u64, bool)]| -> Result<Vec<Bit>, (usize, String)> {
+        let mut v = vec![];
+        for &g in getters {
+            v.extend(walk(&mut emu, g, &secs, meta.len(), stop).map_err(broke)?.ok_or_else(slow)?);
+        }
+        Ok(v)
+    };
+    bits.extend(all(&getters)?);
+    // still locked: the file itself, and what somebody would decrypt some more
+    let mut locked = all(&half)?;
+    locked.push((0, meta.to_vec()));
 
     // what every section is, and how many bytes at its end nobody opened
     let mut have: Vec<Option<(&[u8], usize)>> = vec![None; secs.len()];
@@ -63,8 +74,8 @@ pub fn ask(e: &Elf, meta: &[u8], loader: u64, shortcut: bool, stop: Instant) -> 
                 continue;
             }
             let part = &b[o - at..o - at + n - short];
-            // only copied, that says nothing
-            if meta[o..].starts_with(part) {
+            // only passed on, that says nothing
+            if locked.iter().any(|(at, b)| o.checked_sub(*at).and_then(|i| b.get(i..)).is_some_and(|b| b.starts_with(part))) {
                 continue;
             }
             match have {

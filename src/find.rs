@@ -1,6 +1,7 @@
 //! scores funcs that look like "read a file then decrypt chunks of it", plus whoever calls them
 use crate::elf::{bl_target, u32at, u64at, Elf, LOAD_BASE};
 use std::cmp::Reverse;
+use std::collections::HashSet;
 
 struct Func {
     /// loops that load, mix and store
@@ -8,6 +9,8 @@ struct Func {
     /// same without the mix
     copies: usize,
     calls: Vec<usize>,
+    /// calls and loops that mix, in the order they're in. None = a loop
+    steps: Vec<Option<usize>>,
 }
 
 /// best guesses first, then every other func that calls anything. also says how many are real guesses.
@@ -52,8 +55,27 @@ pub fn candidates(e: &Elf, max: usize) -> (Vec<u64>, usize) {
     (out, good)
 }
 
+/// getters that somebody calls and then decrypts some more, so what they give out is only halfway
+pub fn halfway(e: &Elf, getters: &[u64]) -> HashSet<u64> {
+    let fs: Vec<Func> = e.funcs.iter().map(|&(s, end)| look(e, s, end)).collect();
+    let getter = |i: usize| e.funcs.get(i).map(|f| f.0).filter(|f| getters.contains(f));
+    let mut out = HashSet::new();
+    for (me, f) in fs.iter().enumerate() {
+        // from the back, so we know what comes after a call. asking the next getter for something isn't decrypting some more
+        let mut more = false;
+        for s in f.steps.iter().rev() {
+            match *s {
+                Some(i) if getter(i).is_some() => out.extend(getter(i).filter(|_| more && i != me)),
+                Some(i) => more |= fs.get(i).is_some_and(|f| f.loops > 0),
+                None => more = true,
+            }
+        }
+    }
+    out
+}
+
 fn look(e: &Elf, s: u64, end: u64) -> Func {
-    let mut f = Func { loops: 0, copies: 0, calls: vec![] };
+    let mut f = Func { loops: 0, copies: 0, calls: vec![], steps: vec![] };
     if end - s < 16 || end - s > 0x10000 {
         return f;
     }
@@ -66,6 +88,7 @@ fn look(e: &Elf, s: u64, end: u64) -> Func {
             let t = through_plt(e, t).unwrap_or(t);
             // real imports aren't a known func, but still count as a call
             f.calls.push(e.funcs.binary_search_by_key(&t, |x| x.0).unwrap_or(usize::MAX));
+            f.steps.push(f.calls.last().copied());
         }
         // through a pointer, no telling where it goes. hooked and virtual funcs are always like that
         if i & 0xffff_fc1f == 0xd63f_0000 {
@@ -83,7 +106,10 @@ fn look(e: &Elf, s: u64, end: u64) -> Func {
             let body = &ins[k.saturating_sub((-back) as usize)..k];
             if body.iter().any(|&x| is_load(x)) && body.iter().any(|&x| is_store(x)) {
                 match body.iter().any(|&x| is_mix(x)) {
-                    true => f.loops += 1,
+                    true => {
+                        f.loops += 1;
+                        f.steps.push(None);
+                    }
                     false => f.copies += 1,
                 }
             }

@@ -198,6 +198,7 @@ getters! {
     getter_own_copy: "31" => "-DREAD";
     getter_reads_the_file: "31" => "-DPREAD";
     getter_only_for_strings: "31" "108" => "-DEAGER";
+    getter_with_two_layers: "31" => "-DHALF";
     getter_per_string_and_row: "31" => "-DSMALL";
     getter_per_chunk: "31" "108" => "-DCHUNKS";
 }
@@ -224,12 +225,21 @@ fn getter_missing() {
     }
 }
 
-/// one getter opens it halfway, another one the rest. can't know which of the two is right
+/// two getters for the same thing with different answers. can't know which one is right
 #[test]
 fn getters_that_disagree() {
     for opt in ["-O2", "-O0"] {
-        let said = getters("half", "31", opt, &["-DHALF"]).0.unwrap_err();
+        let said = getters("disagree", "31", opt, &["-DWRONG"]).0.unwrap_err();
         assert!(said.contains("say different things"), "{said}");
+    }
+}
+
+/// the only getter for a section takes off one layer and leaves the other one to whoever called it. nothing in these sections could tell
+#[test]
+fn getter_opens_it_halfway() {
+    for (k, how, opt) in [8, 24].into_iter().flat_map(|k| ["-DBEHIND=1", "-DBEHIND=2"].into_iter().flat_map(move |h| ["-O2", "-Os", "-O0"].map(|o| (k, h, o)))) {
+        let said = getters("halfway", "31", opt, &[how, &format!("-DHIDE={k}")]).0.map(|b| b.len()).expect_err(&format!("section {k} {how} {opt} is half open and it saved a file"));
+        assert!(said.contains("nothing in the game opens"), "{said}");
     }
 }
 
