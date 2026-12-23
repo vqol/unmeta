@@ -249,6 +249,7 @@ type Files = HashMap<String, Src>;
 // ---- serialized files
 
 struct Object {
+    id: i64,
     kind: i32,
     at: u64,
     len: usize,
@@ -258,6 +259,8 @@ struct Serialized {
     version: Version,
     big: bool,
     objects: Vec<Object>,
+    /// other files it talks about. in here they're numbers, starting at 1
+    others: Vec<String>,
 }
 
 /// "2022.3.10f1"
@@ -316,12 +319,22 @@ fn serialized(f: &Src, fallback: &str) -> Option<Serialized> {
         // counted from the start of the file
         let pad = (from + r.at).next_multiple_of(4) - (from + r.at);
         r.take(pad)?;
-        r.u64()?; // its id
+        let id = r.u64()? as i64;
         let at = if n >= 22 { r.u64()? } else { r.u32()? as u64 };
         let (len, kind) = (r.u32()? as usize, *kinds.get(r.u32()? as usize)?);
-        objects.push(Object { kind, at: data.checked_add(at)?, len });
+        objects.push(Object { id, kind, at: data.checked_add(at)?, len });
     }
-    Some(Serialized { version, big, objects })
+    let mut others = || {
+        // scripts first, nobody needs those
+        r.list(12)?;
+        (0..r.u32()?).map(|_| {
+            r.cstr()?;
+            r.take(16 + 4)?;
+            r.cstr().map(|n| n.rsplit('/').next().unwrap().to_string())
+        }).collect::<Option<Vec<_>>>()
+    };
+    let others = others().unwrap_or_default();
+    Some(Serialized { version, big, objects, others })
 }
 
 /// data that's in the file next to it. name = "archive:/x/x.resS" or just "x.resS"
@@ -545,7 +558,7 @@ fn half(x: u16) -> f32 {
 }
 
 /// as an .obj, that's plain text and everything opens it
-fn mesh(b: &[u8], v: Version, big: bool, files: &Files) -> Result<(String, String), Why> {
+fn mesh(b: &[u8], v: Version, big: bool, files: &Files, stuff: &[Option<Rc<Stuff>>]) -> Result<(String, String), Why> {
     struct Part {
         first: usize,
         count: usize,
@@ -706,6 +719,9 @@ fn mesh(b: &[u8], v: Version, big: bool, files: &Files) -> Result<(String, Strin
             return Err(BROKEN);
         }
         let _ = writeln!(o, "g part{i}");
+        if !stuff.is_empty() {
+            let _ = writeln!(o, "usemtl {}", stuff.get(i).and_then(|s| s.as_ref()).map_or("nothing", |s| &s.name));
+        }
         for f in list.chunks_exact(corners * size) {
             o.push('f');
             for c in f.chunks_exact(size).rev() {
@@ -722,6 +738,181 @@ fn mesh(b: &[u8], v: Version, big: bool, files: &Files) -> Result<(String, Strin
         }
     }
     Ok((name, o))
+}
+
+// ---- what's on the models
+
+/// a material: its name for the .mtl, and its color and picture when there's no doubt about them
+#[derive(Debug, PartialEq)]
+struct Stuff {
+    name: String,
+    color: Option<[f32; 3]>,
+    /// which one, how often it's on there and how far it's moved
+    picture: Option<(Id, [f32; 4])>,
+}
+
+/// which file and which object in there
+type Id = (usize, usize);
+
+/// an object can point at one in another file. everything that's needed to follow that
+struct Links<'a> {
+    all: &'a [(&'a Src, Serialized)],
+    ids: Vec<HashMap<i64, usize>>,
+    /// for every file, where the ones it talks about are
+    others: Vec<Vec<Option<usize>>>,
+}
+
+impl<'a> Links<'a> {
+    fn new(names: &[&String], all: &'a [(&'a Src, Serialized)]) -> Self {
+        let at: HashMap<String, usize> = names.iter().enumerate().map(|(i, n)| (n.to_lowercase(), i)).collect();
+        Links {
+            all,
+            ids: all.iter().map(|(_, s)| s.objects.iter().enumerate().map(|(i, o)| (o.id, i)).collect()).collect(),
+            others: all.iter().map(|(_, s)| s.others.iter().map(|o| at.get(&o.to_lowercase()).copied()).collect()).collect(),
+        }
+    }
+
+    /// which object 12 bytes point at, if it's there and the right kind
+    fn to(&self, from: usize, b: &[u8], kind: i32) -> Option<Id> {
+        let mut r = Reader::new(b, self.all[from].1.big);
+        let (file, id) = (r.u32()? as usize, r.u64()? as i64);
+        let file = if file == 0 { from } else { (*self.others[from].get(file - 1)?)? };
+        let i = *self.ids[file].get(&id)?;
+        (self.all[file].1.objects[i].kind == kind).then_some((file, i))
+    }
+
+    fn read(&self, (f, i): Id) -> Option<Cow<'a, [u8]>> {
+        let (src, s) = &self.all[f];
+        src.get(s.objects[i].at, s.objects[i].len)
+    }
+
+    /// what's on every part of every model. a game says it like this: an object has something that knows the model and something
+    /// that knows the materials. the second one's row is different in every version, but a list of things that are all
+    /// materials can only be in there once
+    fn stuff(&self) -> HashMap<Id, Vec<Option<Rc<Stuff>>>> {
+        let (mut model, mut on) = (HashMap::new(), vec![]);
+        for (f, (_, s)) in self.all.iter().enumerate().filter(|a| a.1.1.version >= (2017, 1)) {
+            for (i, o) in s.objects.iter().enumerate().filter(|o| matches!(o.1.kind, 23 | 33 | 137)) {
+                // a real one's a few hundred bytes, with lots of bones a few thousand
+                if o.len > 1 << 20 {
+                    continue;
+                }
+                let Some(b) = self.read((f, i)) else { continue };
+                let Some(owner) = b.get(..12).and_then(|b| self.to(f, b, 1)) else { continue };
+                if o.kind == 33 {
+                    if let (24, Some(m)) = (b.len(), self.to(f, &b[12..], 43)) {
+                        model.insert(owner, m);
+                    }
+                    continue;
+                }
+                let Some((list, first)) = self.materials(f, &b) else { continue };
+                // its bones come right after the model: a list, how much it morphs, and the first bone. small numbers look
+                // like they point at something too, but not with all of that behind them
+                let own = || one((12..b.len()).step_by(4).filter_map(|at| {
+                    let mut r = Reader { b: &b, at, big: s.big };
+                    let m = self.to(f, r.take(12)?, 43)?;
+                    let bone = |p: &[u8]| p == [0; 12] || self.to(f, p, 4).is_some();
+                    let all = r.list(12)?.chunks_exact(12).all(bone);
+                    r.list(4)?;
+                    (all && bone(r.take(12)?)).then_some(m)
+                }));
+                if o.kind == 23 {
+                    on.push((owner, None, list, first));
+                } else if let Some(m) = own() {
+                    on.push((owner, Some(m), list, first));
+                }
+            }
+        }
+        // the same model can look different on different objects. the look most of them have wins, then the first one
+        let mut votes: BTreeMap<(Id, usize), Vec<(Id, usize)>> = BTreeMap::new();
+        for (owner, m, list, first) in on {
+            let Some(m) = m.or_else(|| model.get(&owner).copied()) else { continue };
+            for (k, l) in list.into_iter().enumerate() {
+                let Some(l) = l else { continue };
+                let v = votes.entry((m, first + k)).or_default();
+                match v.iter_mut().find(|x| x.0 == l) {
+                    Some(x) => x.1 += 1,
+                    None => v.push((l, 1)),
+                }
+            }
+        }
+        let mut made: HashMap<Id, Option<Rc<Stuff>>> = HashMap::new();
+        let mut names = HashSet::new();
+        let mut out: HashMap<Id, Vec<Option<Rc<Stuff>>>> = HashMap::new();
+        for ((m, part), v) in votes {
+            let most = v.iter().map(|x| x.1).max().unwrap();
+            let id = v.iter().find(|x| x.1 == most).unwrap().0;
+            let stuff = made.entry(id).or_insert_with(|| self.material(id, &mut names).map(Rc::new)).clone();
+            let l = out.entry(m).or_default();
+            l.resize(part, None);
+            l.push(stuff);
+        }
+        out.retain(|_, l| l.iter().flatten().any(|s| s.color.is_some() || s.picture.is_some()));
+        out
+    }
+
+    /// the list of materials in something that draws, and the first part of the model they're for
+    fn materials(&self, f: usize, b: &[u8]) -> Option<(Vec<Option<Id>>, usize)> {
+        let big = self.all[f].1.big;
+        one((12..b.len()).step_by(4).filter_map(|at| {
+            let mut r = Reader { b, at, big };
+            let l = r.list(12)?;
+            let l: Vec<_> = l.chunks_exact(12).map(|p| if p == [0; 12] { Some(None) } else { self.to(f, p, 21).map(Some) }).collect::<Option<_>>()?;
+            l.iter().any(|x| x.is_some()).then_some(())?;
+            // lots of models in one: only some parts of it are this object
+            let (first, count) = (r.u16()? as usize, r.u16()? as usize);
+            if count > 0 && first < 1 << 16 { Some((l.into_iter().take(count).collect(), first)) } else { Some((l, 0)) }
+        }))
+    }
+
+    fn material(&self, id: Id, names: &mut HashSet<String>) -> Option<Stuff> {
+        let b = self.read(id)?;
+        let big = self.all[id.0].1.big;
+        let name = Reader::new(&b, big).string()?;
+        // these have a name in front of every value, so there's no need to know the whole row
+        let after = |what: &str| {
+            let mut key = if big { (what.len() as u32).to_be_bytes() } else { (what.len() as u32).to_le_bytes() }.to_vec();
+            key.extend(what.bytes());
+            key.resize(key.len().next_multiple_of(4), 0);
+            one((0..b.len().saturating_sub(key.len())).step_by(4).filter(|i| b[*i..].starts_with(&key))).map(|i| Reader { b: &b, at: i + key.len(), big })
+        };
+        let four = |r: &mut Reader| {
+            let mut v = [0.0; 4];
+            for x in &mut v {
+                *x = f32::from_bits(r.u32()?);
+            }
+            v.iter().all(|x| x.is_finite()).then_some(v)
+        };
+        // a game's own effects can call them anything. more than one answer = none
+        let same = |v: Vec<(Id, [f32; 4])>| v.iter().all(|x| *x == v[0]).then(|| v.first().copied()).flatten();
+        let picture = same(["_BaseMap", "_BaseColorMap", "_MainTex"].iter().filter_map(|n| {
+            let mut r = after(n)?;
+            Some((self.to(id.0, r.take(12)?, 28)?, four(&mut r)?))
+        }).collect());
+        let colors: Vec<[f32; 4]> = ["_BaseColor", "_Color"].iter().filter_map(|n| four(&mut after(n)?)).filter(|c| c.iter().all(|x| (0.0..=1.0).contains(x))).collect();
+        let color = colors.first().filter(|c| colors.iter().all(|x| x == *c)).map(|c| [c[0], c[1], c[2]]);
+        let name = name.trim().replace(|c: char| c.is_control(), "_");
+        let name = if name.is_empty() { "no name".into() } else { name };
+        let name = (1..).map(|k| if k == 1 { name.clone() } else { format!("{name} ({k})") }).find(|n| n != "nothing" && names.insert(n.clone())).unwrap();
+        Some(Stuff { name, color, picture })
+    }
+}
+
+/// the only one, or nothing
+fn one<T>(mut i: impl Iterator<Item = T>) -> Option<T> {
+    let x = i.next()?;
+    i.next().is_none().then_some(x)
+}
+
+/// how to get from the folder of one file to another one
+fn way(from: &str, to: &str) -> String {
+    let (mut a, mut b): (Vec<&str>, Vec<&str>) = (from.split('/').collect(), to.split('/').collect());
+    a.pop();
+    while b.len() > 1 && a.first() == b.first() {
+        a.remove(0);
+        b.remove(0);
+    }
+    "../".repeat(a.len()) + &b.join("/")
 }
 
 // ---- sounds and texts
@@ -765,6 +956,9 @@ struct Out {
     pictures: usize,
     names: HashSet<String>,
     got: BTreeMap<&'static str, usize>,
+    /// where the pictures went, for the models that need them. every bundle counts from 0, so there's a number for which one
+    put: HashMap<(usize, Id), String>,
+    round: usize,
     /// what, and why not
     missed: BTreeMap<(&'static str, Why), usize>,
 }
@@ -773,7 +967,9 @@ type Made = Result<(String, &'static str, Vec<u8>), Why>;
 
 enum Todo {
     Done(usize, Made),
-    Picture(String, Texture<'static>),
+    Picture(String, Texture<'static>, (usize, Id)),
+    /// with something on it
+    Model(String, String, Vec<Option<Rc<Stuff>>>, usize),
 }
 
 /// they're all in memory at once, and a big one alone is over 100 MB
@@ -783,7 +979,8 @@ impl Out {
     fn later(&mut self, x: Todo, to: &mut Folder) -> Result<(), String> {
         let cost = match &x {
             Todo::Done(_, r) => r.as_ref().map_or(0, |r| r.2.len()),
-            Todo::Picture(_, t) => t.cost(),
+            Todo::Picture(_, t, _) => t.cost(),
+            Todo::Model(_, o, ..) => o.len(),
         };
         if self.cost + cost > MAX_COST {
             self.flush(to)?;
@@ -798,7 +995,7 @@ impl Out {
     fn flush(&mut self, to: &mut Folder) -> Result<(), String> {
         let todo = std::mem::take(&mut self.todo);
         self.cost = 0;
-        let pictures: Vec<&Texture> = todo.iter().filter_map(|x| if let Todo::Picture(_, t) = x { Some(t) } else { None }).collect();
+        let pictures: Vec<&Texture> = todo.iter().filter_map(|x| if let Todo::Picture(_, t, _) = x { Some(t) } else { None }).collect();
         let nth = AtomicUsize::new(self.pictures);
         let mut made = threads::each(&pictures, |t| {
             crate::also(format_args!("assets, making picture {}", nth.fetch_add(1, Relaxed) + 1));
@@ -806,24 +1003,67 @@ impl Out {
         }).into_iter();
         self.pictures = nth.into_inner();
         for x in todo {
-            let (kind, r) = match x {
-                Todo::Done(kind, r) => (kind, r),
-                Todo::Picture(name, _) => (0, made.next().unwrap().map(|b| (name, ".png", b))),
+            let (kind, r, id) = match x {
+                Todo::Done(kind, r) => (kind, r, None),
+                Todo::Picture(name, _, id) => (0, made.next().unwrap().map(|b| (name, ".png", b)), Some(id)),
+                Todo::Model(name, o, stuff, round) => {
+                    self.model(to, &name, &o, &stuff, round)?;
+                    continue;
+                }
             };
             match r {
-                Ok((name, ext, b)) => self.save(to, KINDS[kind], &name, ext, &b)?,
+                Ok((name, ext, b)) => {
+                    let n = self.save(to, KINDS[kind], &name, ext, &b)?;
+                    if let Some(id) = id {
+                        self.put.insert(id, n);
+                    }
+                }
                 Err(why) => *self.missed.entry((KINDS[kind], why)).or_default() += 1,
             }
         }
         Ok(())
     }
 
-    fn save(&mut self, to: &mut Folder, kind: &'static str, name: &str, ext: &str, b: &[u8]) -> Result<(), String> {
+    fn free(&mut self, kind: &str, name: &str, ext: &str) -> String {
         let name = if name.trim().is_empty() { "no name" } else { name }.replace(['/', '\\'], "_");
         // half the things in a game have the same name
-        let free = (1..).map(|k| if k == 1 { format!("unity assets/{kind}/{name}{ext}") } else { format!("unity assets/{kind}/{name} ({k}){ext}") }).find(|n| self.names.insert(n.to_lowercase())).unwrap();
-        to.add(&free, b).map_err(|e| format!("{free}: {e}"))?;
+        (1..).map(|k| if k == 1 { format!("unity assets/{kind}/{name}{ext}") } else { format!("unity assets/{kind}/{name} ({k}){ext}") }).find(|n| self.names.insert(n.to_lowercase())).unwrap()
+    }
+
+    fn save(&mut self, to: &mut Folder, kind: &'static str, name: &str, ext: &str, b: &[u8]) -> Result<String, String> {
+        let free = self.free(kind, name, ext);
         *self.got.entry(kind).or_default() += 1;
+        to.put(&free, b).map_err(|e| format!("{free}: {e}"))
+    }
+
+    /// an .obj, and the .mtl next to it that says what's on it
+    fn model(&mut self, to: &mut Folder, name: &str, o: &str, stuff: &[Option<Rc<Stuff>>], round: usize) -> Result<(), String> {
+        let free = self.free(KINDS[1], name, ".obj");
+        let (mut m, mut had) = (String::new(), HashSet::new());
+        for s in stuff.iter().flatten().filter(|s| had.insert(&s.name)) {
+            let _ = writeln!(m, "newmtl {}", s.name);
+            let [r, g, b] = s.color.unwrap_or([1.0; 3]);
+            let _ = writeln!(m, "Kd {r} {g} {b}");
+            match s.picture.map(|(id, fit)| (self.put.get(&(round, id)), fit)) {
+                Some((Some(n), [x, y, dx, dy])) => {
+                    m += "map_Kd ";
+                    if [x, y] != [1.0; 2] {
+                        let _ = write!(m, "-s {x} {y} 1 ");
+                    }
+                    if [dx, dy] != [0.0; 2] {
+                        let _ = write!(m, "-o {dx} {dy} 0 ");
+                    }
+                    m += &way(&free, n);
+                    m.push('\n');
+                }
+                Some((None, _)) => m += "# there's a picture on this, but it couldn't be saved\n",
+                None => {}
+            }
+        }
+        let next = format!("{}.mtl", &free[..free.len() - 4]);
+        let next = to.put(&next, m.as_bytes()).map_err(|e| format!("{next}: {e}"))?;
+        to.add(&free, format!("mtllib {}\n{o}", way(&free, &next)).as_bytes()).map_err(|e| format!("{free}: {e}"))?;
+        *self.got.entry(KINDS[1]).or_default() += 1;
         Ok(())
     }
 
@@ -831,11 +1071,16 @@ impl Out {
     fn unity(&mut self, files: &Files, fallback: &str, to: &mut Folder) -> Result<(), String> {
         let mut names: Vec<_> = files.keys().collect();
         names.sort();
-        for n in names {
-            let f = &files[n];
-            let Some(s) = serialized(f, fallback) else { continue };
+        let (names, all): (Vec<&String>, Vec<_>) = names.into_iter().filter_map(|n| Some((n, (&files[n], serialized(&files[n], fallback)?)))).unzip();
+        let links = Links::new(&names, &all);
+        let stuff = links.stuff();
+        // the ones with something on them have to wait til all the pictures have a name
+        let mut last = vec![];
+        self.round += 1;
+        let round = self.round;
+        for (nth, (f, s)) in all.iter().enumerate() {
             let (v, big) = (s.version, s.big);
-            for o in &s.objects {
+            for (i, o) in s.objects.iter().enumerate() {
                 let kind = match o.kind {
                     28 => 0,
                     43 => 1,
@@ -851,9 +1096,16 @@ impl Out {
                     let (name, ext, b) = match kind {
                         0 => {
                             let (name, t) = texture(&b, v, big, files)?;
-                            return Ok(Todo::Picture(name, Texture { data: Cow::Owned(t.data.into_owned()), ..t }));
+                            return Ok(Todo::Picture(name, Texture { data: Cow::Owned(t.data.into_owned()), ..t }, (round, (nth, i))));
                         }
-                        1 => mesh(&b, v, big, files).map(|(n, o)| (n, ".obj", o.into_bytes()))?,
+                        1 => {
+                            let on = stuff.get(&(nth, i)).map_or(&[][..], |s| s);
+                            let (n, o) = mesh(&b, v, big, files, on)?;
+                            if !on.is_empty() {
+                                return Ok(Todo::Model(n, o, on.to_vec(), round));
+                            }
+                            (n, ".obj", o.into_bytes())
+                        }
                         2 => sound(&b, v, big, files).map(|(n, b)| (n, ".fsb", b))?,
                         _ => text(&b, big).map(|(n, b)| {
                             // lots of them have an ending in the name already
@@ -863,9 +1115,19 @@ impl Out {
                     };
                     Ok(Todo::Done(kind, Ok((name, ext, b))))
                 };
-                self.later(read().unwrap_or_else(|why| Todo::Done(kind, Err(why))), to)?;
+                match read().unwrap_or_else(|why| Todo::Done(kind, Err(why))) {
+                    x @ Todo::Model(..) => last.push(x),
+                    x => self.later(x, to)?,
+                }
             }
         }
+        if !last.is_empty() {
+            for x in last {
+                self.later(x, to)?;
+            }
+            self.flush(to)?;
+        }
+        self.put.clear();
         Ok(())
     }
 

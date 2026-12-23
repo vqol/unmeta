@@ -31,8 +31,9 @@ def texture(v, far):
     b += s(b'' if far else px) + (pack('<Q', 32) if v >= (2020, 1) else i(32))
     return b + (i(len(px)) + s(b'archive:/CAB-1/game.assets.resS') if far else i(0) + s(b'')), bytes(32) + px
 
-def mesh(v):
-    six = pack('<6f', *range(6)); b = s(b'house') + i(1) + i(0, 6, 0) + (i(0) if v >= (2017, 3) else b'') + i(0, 4) + six
+def mesh(v, name=b'house', parts=((0, 6),)):
+    six = pack('<6f', *range(6)); b = s(name) + i(len(parts))
+    for at, n in parts: b += i(at * 2, n, 0) + (i(0) if v >= (2017, 3) else b'') + i(0, 4) + six
     b += i(1) + bytes(40) + i(1) + i(0, 1) + pack('??2x', True, False) + i(1) + s(b'smile') + i(9, 0, 1) + i(1) + bytes(4)  # morphs
     b += i(1) + bytes(64) + i(1, 7) + i(7)  # bones
     if v >= (2019, 1): b += i(1) + six + i(2, 3, 4)
@@ -57,7 +58,29 @@ def mesh(v):
 
 def sound(): return s(b'boom') + i(1, 2, 44100, 16) + pack('<f', 1.5) + pack('??2x', False, False) + i(0) + pack('???x', True, False, False) + s(b'game.resource') + pack('<QQ', 5, len(SOUND)) + i(1)
 
-def serialized(v, objects, tree):
+def to(id, file=0): return pack('<iq', file, id)  # points at another object
+def thing(parts): return i(len(parts)) + b''.join(map(to, parts)) + i(0) + s(b'a house') + pack('<HB', 0, 1)
+def has_mesh(owner, m): return to(owner) + m
+
+def draws(v, owner, stuff, batch=(0, 0), skin=None, bone=0):
+    b = to(owner) + bytes([1, 1, 1] + ([1] if v >= (2017, 2) else []) + ([0] if v >= (2021, 1) else []) + [1, 1, 1] + ([2] if v >= (2019, 3) else []) + ([0] if v >= (2020, 1) else [])); b += bytes(-len(b) % 4)
+    if v >= (2018, 1): b += i(1)
+    if v >= (2018, 3): b += i(0)
+    b += pack('<HH8f', 65535, 65535, 1, 1, 0, 0, 1, 1, 0, 0) + i(len(stuff)) + b''.join(stuff) + pack('<HH', *batch) + to(0) * 3 + pack('<ihh', 0, 0, 0)
+    if skin is None: return b + to(0) + (to(0) if v >= (2020, 1) else b'')
+    return b + i(4) + pack('??2x', False, True) + skin + i(2) + to(bone) * 2 + i(1) + pack('<f', .5) + to(bone) + pack('<6f', *range(6)) + i(0)
+
+def stuff(v, name, pics, colors):
+    b = s(name) + to(0)
+    b += i(1) + s(b'_NORMALMAP') + i(0) if v >= (2021, 2) else s(b'_NORMALMAP')
+    b += i(4) + pack('??2x', False, False) + i(0xffffffff, 1) + s(b'RenderType') + s(b'Opaque') + i(0)
+    b += i(len(pics)) + b''.join(s(n) + p + pack('<4f', *fit) for n, p, fit in pics)
+    if v >= (2021, 1): b += i(0)
+    b += i(1) + s(b'_Glossiness') + pack('<f', .5) + i(len(colors)) + b''.join(s(n) + pack('<4f', *c) for n, c in colors)
+    return b + (i(0) if v >= (2020, 1) else b'')
+NO = (1, 1, 0, 0)
+
+def serialized(v, objects, tree, others=()):
     n = 17 if v < (2019, 1) else 21 if v < (2020, 1) else 22
     m = b'%d.%d.7f1\0' % v + i(13) + bytes([tree]) + i(len(objects))
     for kind, _ in objects:
@@ -67,7 +90,7 @@ def serialized(v, objects, tree):
     for k, (_, b) in enumerate(objects):
         m += bytes(-(head + len(m)) % 4) + pack('<q', k + 1) + pack('<Q' if n >= 22 else '<I', len(body)) + i(len(b), k)
         body += b + bytes(-len(b) % 8)
-    m += i(0, 0) + (i(0) if n >= 20 else b'') + b'\0'
+    m += i(0, len(others)) + b''.join(b'\0' + bytes(20) + o + b'\0' for o in others) + (i(0) if n >= 20 else b'') + b'\0'
     at = (head + len(m) + 15) // 16 * 16; size = at + len(body)
     h = pack('>4I4x', 0, 0, n, 0) + pack('>I3q', len(m), size, at, 0) if n >= 22 else pack('>4I4x', len(m), size, n, at)
     return h + m + bytes(at - head - len(m)) + body
@@ -104,7 +127,8 @@ def bundle(v, files, how):
 def make(out, version, how):
     v = tuple(map(int, version.split('.'))); bundled = how in ('plain', 'lz4', 'lzma'); far = how == 'far' or bundled
     t, ress = texture(v, far)
-    a = serialized(v, [(28, t), (43, mesh(v)), (83, sound()), (49, s(b'story') + s(TEXT)), (4, b'something else')], bundled)
+    a = serialized(v, [(28, t), (43, mesh(v)), (83, sound()), (49, s(b'story') + s(TEXT)), (4, b'something else'),
+        (1, thing([5, 7, 8])), (33, has_mesh(6, to(2))), (23, draws(v, 6, [to(9)])), (21, stuff(v, b'brick', [(b'_BumpMap', to(0), NO), (b'_MainTex', to(1), (2, 1, .5, 0))], [(b'_Color', (1, .5, .25, 1))]))], bundled)
     files = [('game.assets', a), ('game.resource', b'12345' + SOUND)] + ([('game.assets.resS', ress)] if far else [])
     with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:
         z.writestr('classes.dex', b'dex\n035\0' + bytes(100)); z.writestr('res/icon.png', b'\x89PNG\r\n\x1a\nnormal'); z.writestr('assets/readme.md', 'not an asset')
@@ -114,6 +138,59 @@ def make(out, version, how):
             for n, b in files[1:]: z.writestr('assets/bin/Data/' + n, b)
         else:
             for n, b in files: z.writestr('assets/bin/Data/' + n, b)
+
+# models with something on them, in every way a game can say it
+def dressed(out):
+    v = (2021, 3); t, _ = texture(v, False); white = (1, 1, 1, 1)
+    main = lambda p: [(b'_MainTex', p, NO)]
+    a = [(1, thing([]))]; b = []; add = lambda l, kind, x: (l.append((kind, x)), len(l))[1]
+    # everything it needs is in the other file. the picture there has the same number as an object in here
+    pic = add(b, 28, t); other = add(b, 28, t.replace(b'face', b'side')); far = add(b, 21, stuff(v, b'far', main(to(other)), []))
+    def put(name, looks, parts=((0, 6),), **k):
+        m = add(a, 43, mesh(v, name, parts))
+        for l in looks: o = add(a, 1, thing([])); add(a, 33, has_mesh(o, to(m))); add(a, 23, draws(v, o, l, **k))
+        return m
+    put(b'far', [[to(far, 1)]])
+    red = add(a, 21, stuff(v, b'red', [], [(b'_Color', (1, 0, 0, 1))])); blue = add(a, 21, stuff(v, b'blue', [], [(b'_BaseColor', (0, 0, 1, 1)), (b'_Color', (0, 0, 1, 1))]))
+    two = ((0, 3), (3, 3))
+    put(b'two parts', [[to(red), to(blue)]], two)
+    put(b'one without', [[to(0), to(blue)]], two)
+    put(b'most', [[to(red)], [to(blue)], [to(blue)]])
+    put(b'only the second part', [[to(red)]], two, batch=(1, 1))
+    # not sure = nothing
+    put(b'two pictures', [[to(add(a, 21, stuff(v, b'x', [(b'_BaseMap', to(pic, 1), NO), (b'_MainTex', to(other, 1), NO)], [(b'_Color', white), (b'_BaseColor', (0, 0, 0, 1))])))]])
+    put(b'not there', [[to(77, 1)], [to(far, 2)], [to(pic, 1)]])
+    m = add(a, 43, mesh(v, b'skin')); o = add(a, 1, thing([])); add(a, 137, draws(v, o, [to(red)], skin=to(m), bone=add(a, 4, b'where it is')))
+    # the same name twice, and one that would break the .mtl
+    put(b'names', [[to(add(a, 21, stuff(v, b'red', [], [(b'_Color', (0, 1, 0, 1))]))), to(red)]], two)
+    put(b'line', [[to(add(a, 21, stuff(v, b'a\nmap_Kd b', [], [(b'_Color', white)])))]])
+    broken = bytearray(t); broken[t.index(i(4, 1) + pack('????', True, False, False, True))] = 28
+    put(b'no picture', [[to(add(a, 21, stuff(v, b'gone', main(to(add(a, 28, bytes(broken)))), [])))]])
+    with zipfile.ZipFile(out, 'w') as z:
+        z.writestr('classes.dex', b'dex\n035\0' + bytes(100))
+        # nothing with a model in it first, but its picture has the same number as the one in the next bundle
+        z.writestr('assets/1.bundle', bundle(v, [('x', serialized(v, [(28, t.replace(b'hero/face', b'hero/nope'))], True))], 'plain'))
+        z.writestr('assets/2.bundle', bundle(v, [('x', serialized(v, [(28, t), (43, mesh(v, b'bundled')), (1, thing([])), (33, has_mesh(3, to(2))), (23, draws(v, 3, [to(6)])), (21, stuff(v, b'b', main(to(1)), []))], True))], 'plain'))
+        z.writestr('assets/bin/Data/level0', serialized(v, a, False, [b'some/where/Shared.assets', b'not there']))
+        z.writestr('assets/bin/Data/shared.assets', serialized(v, b, False))
+
+def check_dressed(d):
+    d += '/unity assets/models/'; import os
+    def get(n):
+        o = open(d + n + '.obj').read().splitlines(); lib = [l for l in o if l.startswith('mtllib')]
+        if not lib: assert not any(l.startswith('usemtl') for l in o); return None
+        assert lib == ['mtllib %s.mtl' % n] and o[0] == lib[0]
+        return [l[7:] for l in o if l.startswith('usemtl')], open(d + n + '.mtl').read().splitlines()
+    kd = lambda n, *c: ['newmtl ' + n, 'Kd %d %d %d' % c]
+    want = {
+        'far': (['far'], kd('far', 1, 1, 1) + ['map_Kd ../pictures/hero_side.png']), 'bundled': (['b'], kd('b', 1, 1, 1) + ['map_Kd ../pictures/hero_face.png']),
+        'two parts': (['red', 'blue'], kd('red', 1, 0, 0) + kd('blue', 0, 0, 1)), 'one without': (['nothing', 'blue'], kd('blue', 0, 0, 1)), 'most': (['blue'], kd('blue', 0, 0, 1)),
+        'only the second part': (['nothing', 'red'], kd('red', 1, 0, 0)), 'two pictures': None, 'not there': None, 'skin': (['red'], kd('red', 1, 0, 0)),
+        'line': (['a_map_Kd b'], kd('a_map_Kd b', 1, 1, 1)), 'no picture': (['gone'], kd('gone', 1, 1, 1) + ["# there's a picture on this, but it couldn't be saved"]),
+    }
+    for n, w in want.items(): assert get(n) == w, (n, get(n), w)
+    (one, two), m = get('names'); assert {one, two} == {'red', 'red (2)'} and m == kd(one, 0, 1, 0) + kd(two, 1, 0, 0), m
+    assert sorted(x[:-4] for x in os.listdir(d) if x.endswith('.obj')) == sorted([*want, 'names'])
 
 # lots of pictures that share names, with other things and broken ones in between. each is a bundle on its own, the last file in the apk is damaged
 def many(out):
@@ -149,7 +226,9 @@ def check(d):
     get = lambda k: [tuple(map(float, l[1:])) for l in obj if l[0] == k]
     assert get('v') == [(-x, y, z) for x, y, z in POS] and get('vt') == UV, 'model'
     assert [tuple(l[1:]) for l in obj if l[0] == 'f'] == [tuple('%d/%d' % (n + 1, n + 1) for n in reversed(f)) for f in FACES], 'faces'
+    assert [' '.join(l) for l in obj if l[0] in ('mtllib', 'usemtl')] == ['mtllib house.mtl', 'usemtl brick']
+    assert r(u + 'models/house.mtl') == b'newmtl brick\nKd 1 0.5 0.25\nmap_Kd -s 2 1 1 -o 0.5 0 0 ../pictures/hero_face.png\n'
     assert r(u + 'sounds/boom.fsb') == SOUND and r(u + 'texts/story.txt') == TEXT
     assert r('res/icon.png') == b'\x89PNG\r\n\x1a\nnormal'
 
-if __name__ == '__main__': {'make': make, 'many': many, 'check': check}[sys.argv[1]](*sys.argv[2:])
+if __name__ == '__main__': {'make': make, 'many': many, 'dressed': dressed, 'check': check, 'check_dressed': check_dressed}[sys.argv[1]](*sys.argv[2:])

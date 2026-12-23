@@ -59,6 +59,11 @@ impl Folder {
     }
 
     pub fn add(&mut self, name: &str, b: &[u8]) -> io::Result<()> {
+        self.put(name, b).map(|_| ())
+    }
+
+    /// says where it really went, not every name can be a file
+    pub fn put(&mut self, name: &str, b: &[u8]) -> io::Result<String> {
         let name = match safe_name(name) {
             n if n.is_empty() => "no name".into(),
             n => n,
@@ -79,7 +84,7 @@ impl Folder {
         fs::write(p, b)?;
         self.names.insert(free.to_lowercase());
         self.files += 1;
-        Ok(())
+        Ok(free)
     }
 
     pub fn finish(self) -> Result<(), String> {

@@ -214,9 +214,25 @@ fn unity_assets() {
             let said = save(&whole, "");
             assert!(!said.contains("not saved"), "{version} {how}: {said}");
             run(&["check", &p("")]);
-            assert_eq!(files(Path::new(&p(""))).len(), 6, "{version} {how}: {said}");
+            assert_eq!(files(Path::new(&p(""))).len(), 7, "{version} {how}: {said}");
         }
     }
+}
+
+/// which picture goes on which model, and nothing when the game doesn't say for sure
+#[test]
+fn unity_models_with_pictures() {
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("dressed");
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    let run = |a: &str, p: PathBuf| {
+        let o = Command::new("python3").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake/unity.py")).arg(a).arg(p).output().unwrap();
+        assert!(o.status.success(), "{a}: {}", String::from_utf8_lossy(&o.stderr));
+    };
+    run("dressed", d.join("app.apk"));
+    let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).arg(d.join("app.apk")).arg(d.join("out")).arg("--assets").output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    run("check_dressed", d.join("out"));
 }
 
 /// lots of pictures get made at the same time. names, order and what's left out have to be like it was one by one
