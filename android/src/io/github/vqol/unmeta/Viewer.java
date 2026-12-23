@@ -29,7 +29,8 @@ class Viewer {
     List<File> all;
     String query = "";
     ListView list;
-    File file;
+    /** the thread that reads looks at it too */
+    volatile File file;
     Doc doc;
 
     Viewer(Main m, File root, Collection<String> got) {
@@ -60,7 +61,7 @@ class Viewer {
         m.page = Main.Page.FILES;
         m.hideKeyboard();
         file = null;
-        doc = null;
+        doc = shown = null;
         File here = way.peek();
         LinearLayout v = m.col(0, 0, 0);
         v.addView(top(here == root ? m.app.name : here.getName(), here == root ? "Everything that came out" : under(root, here), null));
@@ -193,6 +194,11 @@ class Viewer {
         String find = "", error;
         boolean finding;
         int hit = -1, spot;
+        /** a 3d file, or why it can't be shown. raw = what's in the file instead */
+        Model model;
+        String why;
+        boolean raw;
+        Draw.Cam cam = Draw.Cam.START;
 
         int count() { return rows == null ? (b.length + 7) / 8 : rows.length; }
 
@@ -259,6 +265,51 @@ class Viewer {
         return d;
     }
 
+    /** a 3d file. only ones that are all there, and anything it needs from other files has to be one that came out of the app too */
+    void solid(File f, Doc d) {
+        if (!Model.is(f.getName()) || d.error != null) return;
+        List<File> files = new ArrayList<>();
+        Main.walk(root, files);
+        List<String> names = new ArrayList<>();
+        for (File x : files) names.add(under(root, x));
+        String name = under(root, f);
+        try {
+            if (d.b.length < f.length()) throw new Model.Bad(Model.BIG);
+            d.model = Model.read(name, d.b, to -> {
+                String at = Model.beside(names, name, to);
+                File x = at == null ? null : new File(root, at);
+                // the ones that say the colors are text, they're never this big
+                if (x == null || x.length() > (at.endsWith(".mtl") ? 1 << 20 : MOST)) return null;
+                try { return java.nio.file.Files.readAllBytes(x.toPath()); } catch (IOException e) { return null; }
+            }, Viewer::picture, () -> file != f || Thread.currentThread().isInterrupted());
+        } catch (Model.Bad e) {
+            d.why = "Can't show this one in 3d, " + e.getMessage();
+        } catch (OutOfMemoryError e) {
+            d.why = "Can't show this one in 3d, there isn't enough memory for it";
+        }
+    }
+
+    /** small enough for a phone. colors stay the way they are where it's see-through, models use that for other things */
+    static Model.Pic picture(byte[] b, int most) {
+        BitmapFactory.Options o = new BitmapFactory.Options();
+        o.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(b, 0, b.length, o);
+        // a tiny file can claim to be huge
+        if (o.outWidth <= 0 || o.outHeight <= 0 || Math.max(o.outWidth, o.outHeight) > 8192) return null;
+        for (o.inSampleSize = 1; Math.max(o.outWidth, o.outHeight) / o.inSampleSize > 1024; ) o.inSampleSize *= 2;
+        if ((long) (o.outWidth / o.inSampleSize) * (o.outHeight / o.inSampleSize) > most) return null;
+        o.inJustDecodeBounds = false;
+        o.inPremultiplied = false;
+        o.inPreferredConfig = Bitmap.Config.ARGB_8888;
+        Bitmap i = BitmapFactory.decodeByteArray(b, 0, b.length, o);
+        if (i == null) return null;
+        int w = i.getWidth(), h = i.getHeight();
+        int[] px = new int[w * h];
+        i.getPixels(px, 0, w, 0, 0, w, h);
+        i.recycle();
+        return new Model.Pic(w, h, px);
+    }
+
     static void split(Doc d) {
         byte[] b = d.b;
         int odd = 0, look = Math.min(b.length, 1 << 16);
@@ -296,7 +347,10 @@ class Viewer {
         doc = null;
         showFile();
         m.back.execute(() -> {
+            // already gone back
+            if (file != f) return;
             Doc d = read(f);
+            solid(f, d);
             m.ui.post(() -> {
                 if (file != f || m.isDestroyed()) return;
                 doc = d;
@@ -309,7 +363,7 @@ class Viewer {
 
     void showFile() {
         // turning the phone makes the page again, stay where it was
-        if (doc != null && doc == shown && list != null) doc.spot = list.getFirstVisiblePosition();
+        if (doc != null && doc == shown && list != null && list.isAttachedToWindow()) doc.spot = list.getFirstVisiblePosition();
         shown = doc;
         boolean same = m.page == Main.Page.FILE;
         m.page = Main.Page.FILE;
@@ -317,11 +371,12 @@ class Viewer {
         LinearLayout v = m.col(0, 0, 0);
         String about = Main.size(file.length());
         if (d != null && d.b.length < file.length() && d.error == null) about += ", this is the first " + Main.size(d.b.length);
-        if (d != null && d.rows == null && d.image == null && d.error == null) {
+        boolean solid = d != null && d.model != null && !d.raw;
+        if (d != null && d.rows == null && d.image == null && d.error == null && !solid) {
             about = file.getName().endsWith(".dex") ? new File(file + ".txt").exists() ? "The readable one is right next to it" : "Turn on readable code in settings to read this" : about + ", not text so it's raw bytes";
         }
         LinearLayout box = m.col(16, 6, 0);
-        View glass = d == null || d.image != null || d.error != null ? null : m.icon(R.drawable.search, m.ink, "Find in here", () -> {
+        View glass = d == null || solid || d.image != null || d.error != null ? null : m.icon(R.drawable.search, m.ink, "Find in here", () -> {
             d.finding = !d.finding;
             if (!d.finding) d.hit = -1;
             showFile();
@@ -332,6 +387,8 @@ class Viewer {
             m.add(v, middle(m.text("Opening…", 16, 450, m.dim)), 24);
         } else if (d.error != null) {
             m.add(v, middle(m.text(d.error, 16, 450, m.dim)), 24);
+        } else if (solid) {
+            v.addView(model(d), new LinearLayout.LayoutParams(-1, 0, 1));
         } else if (d.image != null) {
             ImageView i = new ImageView(m);
             i.setImageBitmap(d.image);
@@ -351,12 +408,48 @@ class Viewer {
             v.addView(list = list(rows), new LinearLayout.LayoutParams(-1, 0, 1));
             list.setSelection(d.spot);
         }
+        if (d != null && (d.model != null || d.why != null)) v.addView(about(d));
         m.show(v, false);
         if (same) {   // still the same page, so don't slide it in again
             v.animate().cancel();
             v.setAlpha(1);
             v.setTranslationX(0);
         }
+    }
+
+    /** the model, and how it works for as long as nobody touched it */
+    View model(Doc d) {
+        FrameLayout l = new FrameLayout(m);
+        TextView how = m.text("Drag to turn, two fingers to zoom and move, double tap to start over", 13, 430, m.dim);
+        how.setGravity(Gravity.CENTER);
+        how.setPadding(m.dp(24), 0, m.dp(24), m.dp(8));
+        how.setVisibility(d.cam.equals(Draw.Cam.START) ? View.VISIBLE : View.INVISIBLE);
+        ModelView view = new ModelView(m, d.model, Look.mix(0xffd8d8d8, m.accent, .3f), d.cam, c -> {
+            d.cam = c;
+            how.setVisibility(c.equals(Draw.Cam.START) ? View.VISIBLE : View.INVISIBLE);
+        });
+        view.setContentDescription("3d model, " + d.model.about());
+        l.addView(view, new FrameLayout.LayoutParams(-1, -1));
+        l.addView(how, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+        return l;
+    }
+
+    /** what's in the model or why it can't be shown, and the switch between it and the file */
+    View about(Doc d) {
+        LinearLayout l = m.line();
+        l.setPadding(m.dp(20), m.dp(8), m.dp(16), m.dp(12));
+        l.addView(m.text(d.model != null ? d.model.about() : d.why, 13, 450, m.dim), m.rest(-2));
+        if (d.model == null) return l;
+        TextView b = (TextView) m.chip(d.raw ? "See it in 3d" : "What's in the file", false, () -> {
+            d.raw = !d.raw;
+            d.finding = false;
+            d.hit = -1;
+            showFile();
+        });
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, m.dp(48));
+        p.leftMargin = m.dp(12);
+        l.addView(b, p);
+        return l;
     }
 
     View field;
