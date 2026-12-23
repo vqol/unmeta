@@ -124,7 +124,7 @@ fn is_lua(b: &[u8]) -> bool {
     }
 }
 
-fn adler32(b: &[u8]) -> u32 {
+pub fn adler32(b: &[u8]) -> u32 {
     let (mut x, mut y) = (1u32, 0u32);
     for c in b.chunks(5552) {
         c.iter().for_each(|v| {
