@@ -238,6 +238,14 @@ impl Look {
         Color32::from_rgb(r, g, b)
     }
 
+    /// how far something is, 0 to 1
+    pub fn bar(&self, ui: &mut Ui, part: f32, wide: f32) {
+        let (r, resp) = ui.allocate_exact_size(vec2(wide, 6.0), Sense::hover());
+        ui.painter().rect_filled(r, self.round(3), mix(self.high, self.ink, 0.1));
+        ui.painter().rect_filled(Rect::from_min_size(r.min, vec2((wide * part.clamp(0.0, 1.0)).max(6.0), 6.0)), self.round(3), self.accent_text());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ProgressIndicator, true, format!("{}%", (part * 100.0) as u32)));
+    }
+
     /// one place to go in the strip on the left
     pub fn place(&self, ui: &mut Ui, i: char, s: &str, on: bool) -> Response {
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());

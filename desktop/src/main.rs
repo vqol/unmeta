@@ -8,6 +8,7 @@ mod inside;
 mod look;
 mod model;
 mod phone;
+mod save;
 mod sound;
 mod temp;
 mod viewer;
@@ -147,6 +148,7 @@ struct App {
     note: String,
     /// where it got saved
     saved: Option<PathBuf>,
+    saving: Option<save::Saving>,
     log: bool,
     steps: look::Steps,
     mark: egui::TextureHandle,
@@ -181,6 +183,7 @@ impl App {
             unlocking: false,
             note: String::new(),
             saved: None,
+            saving: None,
             log: false,
             steps: look::Steps::default(),
             mark: cc.egui_ctx.load_texture("mark", pixels, egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear))),
@@ -289,29 +292,35 @@ impl App {
         }
     }
 
-    fn save(&mut self) {
+    fn save(&mut self, ctx: &egui::Context) {
         let base = Path::new(&self.name()).file_stem().map_or("app".into(), |n| n.to_string_lossy().into_owned());
         let mut d = rfd::FileDialog::new().set_title("Where should the folder go?");
         if let Some(p) = self.files.first().filter(|f| !phone::is_ours(f)).and_then(|f| f.parent()) {
             d = d.set_directory(p);
         }
         let Some(at) = d.pick_folder() else { return };
-        // never into something that's already there
-        let to = (1..).map(|k| at.join(if k == 1 { format!("{base} code") } else { format!("{base} code {k}") })).find(|p| !p.exists()).unwrap();
-        let copy = || self.inside.iter().try_for_each(|(n, _)| {
-            let t = to.join(n);
-            std::fs::create_dir_all(t.parent().unwrap())?;
-            std::fs::copy(self.out.join(n), t).map(|_| ())
-        });
-        self.note = match copy() {
-            Ok(_) => {
-                self.saved = Some(to.clone());
-                format!("Saved to {}", to.display())
+        let real = |p: &Path| p.canonicalize().unwrap_or(p.into());
+        if real(&at).starts_with(real(temp::home())) {
+            self.note = "Not in there, that folder gets deleted when this closes".into();
+            return;
+        }
+        self.note.clear();
+        self.saved = None;
+        self.saving = Some(save::Saving::start(self.out.clone(), at, format!("{base} code"), ctx.clone()));
+    }
+
+    /// is it there yet?
+    fn saved(&mut self) {
+        let Some(end) = self.saving.as_ref().and_then(|s| s.now().end) else { return };
+        self.saving = None;
+        self.note = match end {
+            Ok(Some(to)) => {
+                let say = format!("Saved to {}", to.display());
+                self.saved = Some(to);
+                say
             }
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&to); // don't leave half of it there
-                format!("Couldn't save it: {e}")
-            }
+            Ok(None) => "Stopped, nothing got saved".into(),
+            Err(e) => format!("Couldn't save it: {e}"),
         };
     }
 
@@ -459,7 +468,7 @@ impl App {
     fn done(&mut self, ui: &mut Ui, run: &engine::Run) {
         let (l, ctx) = (self.look, ui.ctx().clone());
         if self.inside.is_empty() {
-            self.inside = files_in(&self.out);
+            self.inside = files_in(&self.out).unwrap_or_default();
         }
         let mut v = self.viewer.take().unwrap_or_else(|| Viewer::new(self.out.clone(), &self.inside, &run.got, &ctx));
         self.remember(run, engine::State::Done);
@@ -468,8 +477,15 @@ impl App {
             ui.set_height(48.0);
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if l.push(ui, Some(icon::SAVE), "Save folder…", "", true, 0.0).clicked() {
-                    self.save();
+                if let Some(s) = &self.saving {
+                    if l.quiet(ui, "Stop").clicked() {
+                        s.stop();
+                    }
+                    let now = s.now();
+                    self.note = format!("Saving, {} of {}", engine::size(now.done), engine::size(now.all));
+                    l.bar(ui, now.done as f32 / now.all.max(1) as f32, 120.0);
+                } else if l.push(ui, Some(icon::SAVE), "Save folder…", "", true, 0.0).clicked() {
+                    self.save(&ctx);
                 }
                 if l.quiet(ui, "Log").clicked() {
                     v.log(&run.log, &ctx);
@@ -771,19 +787,22 @@ fn browse(page: &str) {
 }
 
 /// every file in there with its size, biggest first
-fn files_in(d: &Path) -> Vec<(String, u64)> {
+fn files_in(d: &Path) -> Result<Vec<(String, u64)>, String> {
     let (mut todo, mut out) = (vec![d.to_path_buf()], vec![]);
     while let Some(p) = todo.pop() {
-        for f in std::fs::read_dir(p).into_iter().flatten().flatten() {
-            match f.metadata() {
-                Ok(m) if m.is_dir() => todo.push(f.path()),
-                Ok(m) => out.extend(f.path().strip_prefix(d).ok().map(|n| (n.display().to_string().replace('\\', "/"), m.len()))),
-                _ => {}
+        let bad = |e: std::io::Error| format!("{}: {e}", p.display());
+        for f in std::fs::read_dir(&p).map_err(bad)? {
+            let f = f.map_err(bad)?;
+            let m = f.metadata().map_err(bad)?;
+            if m.is_dir() {
+                todo.push(f.path());
+            } else {
+                out.extend(f.path().strip_prefix(d).ok().map(|n| (n.display().to_string().replace('\\', "/"), m.len())));
             }
         }
     }
     out.sort_by_key(|x| std::cmp::Reverse(x.1));
-    out
+    Ok(out)
 }
 
 impl eframe::App for App {
@@ -808,6 +827,7 @@ impl eframe::App for App {
         };
         self.look = Look::new(dark, self.set.accent);
         self.look.apply(ctx);
+        self.saved();
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if !dropped.is_empty() {
             self.open(dropped, ctx);
