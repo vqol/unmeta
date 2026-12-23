@@ -5,6 +5,7 @@
 
 mod engine;
 mod look;
+mod model;
 mod phone;
 mod viewer;
 

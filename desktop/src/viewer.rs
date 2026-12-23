@@ -1,6 +1,7 @@
 //! the files that came out, like a code editor: a tree on the left, open files in tabs on the right. only for reading
 use crate::engine::size;
 use crate::look::{mix, Look};
+use crate::model::Model;
 use eframe::egui::{self, pos2, vec2, Align, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense, Ui};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
@@ -46,6 +47,10 @@ struct Doc {
     bytes: Vec<u8>,
     total: u64,
     kind: Kind,
+    /// a 3d file, or why it can't be shown
+    model: Option<Result<Model, String>>,
+    /// what's in the file instead of the model
+    raw: bool,
     /// a match, and the row to scroll to because of it
     hit: Option<(usize, usize)>,
     jump: Option<usize>,
@@ -232,7 +237,8 @@ impl Doc {
             (_, Some((rows, wide))) => Kind::Text(rows, wide),
             _ => Kind::Hex,
         };
-        Doc { name: name.into(), bytes, total, kind, hit: None, jump: None, missed: false }
+        let model = Model::new(name, &bytes, bytes.len() as u64 == total);
+        Doc { name: name.into(), bytes, total, kind, model, raw: false, hit: None, jump: None, missed: false }
     }
 
     fn row_at(&self, at: usize) -> usize {
@@ -250,6 +256,9 @@ impl Doc {
     }
 
     fn show(&mut self, ui: &mut Ui, l: Look) {
+        if let (Some(Ok(m)), false) = (&mut self.model, self.raw) {
+            return m.show(ui, l);
+        }
         if let Kind::Image(t) = &self.kind {
             ui.centered_and_justified(|ui| ui.add(egui::Image::new((t.id(), t.size_vec2())).shrink_to_fit()));
             return;
@@ -520,15 +529,27 @@ impl Viewer {
         let Some(t) = self.tabs.get(self.on) else { return };
         // what it is, and why it's not readable if it isn't
         let mut about = if t.total > t.bytes.len() as u64 { format!("{}, this is the first {}", size(t.total), size(t.bytes.len() as u64)) } else { size(t.total) };
-        if matches!(t.kind, Kind::Hex) {
+        let solid = matches!(t.model, Some(Ok(_)));
+        match &t.model {
+            Some(Ok(m)) => about += &format!(", {}", m.about()),
+            Some(Err(e)) => about += &format!(", {e}"),
+            _ => {}
+        }
+        if matches!(t.kind, Kind::Hex) && !solid {
             about += if !t.name.ends_with(".dex") { ", not text so it's raw bytes" } else if has(format!("{}.txt", t.name)) { ", the readable one is right next to it" } else { ", turn on readable code in settings to read this" };
         }
-        let picture = matches!(t.kind, Kind::Image(_));
+        let picture = matches!(t.kind, Kind::Image(_)) || solid && !t.raw;
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.set_height(30.0);
             ui.add_space(8.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if solid {
+                    let t = &mut self.tabs[self.on];
+                    if l.quiet(ui, if t.raw { "See it in 3d" } else { "See what's in the file" }).clicked() {
+                        t.raw = !t.raw;
+                    }
+                }
                 if !picture {
                     let ctrl = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
                     let r = ui.add(field(&mut self.find, "Find in here", l).desired_width(150.0));
