@@ -253,6 +253,20 @@ fn shuffled_header() {
     shuffle("shuffled", &clean().0.display().to_string(), &["libO2.so", "libOs.so", "libO0.so"]);
 }
 
+/// a section that got decrypted in one go, and small pieces out of the middle of it again. those say nothing about where it ends
+#[test]
+fn small_pieces_inside_a_section() {
+    for v in ["24.4", "31", "108"] {
+        let d = dir(&format!("nested{v}"));
+        let p = |n: &str| d.join(n).display().to_string();
+        let (from, _) = made_up(&d, v);
+        sh("python3", &[format!("{SRC}/fake/make.py"), from, d.display().to_string(), "nested".into()]);
+        for so in ["libO2.so", "libOs.so", "libO0.so"] {
+            exact(unmeta(&p(so), &p("global-metadata.dat"), &p("out.dat")).map_err(|e| format!("v{v} {so}: {e}")), &fs::read(p("want.dat")).unwrap());
+        }
+    }
+}
+
 #[test]
 fn every_version() {
     let d = dir("versions");

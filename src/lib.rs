@@ -234,12 +234,15 @@ fn put_together(r: emu::Run, base: Option<&[u8]>, only: Option<u32>, verbose: bo
         }
         // over half the file = the whole body, not one section
         if !p.soft && o > 0 && n <= meta.len() / 2 {
-            done.push((o, n, changed > 0));
+            done.push((o, n, changed > 0, p.guess));
         }
     }
     // decrypted into another buffer = the raw copy of the same bytes says nothing
     let fresh: Vec<_> = done.iter().filter(|x| x.2).copied().collect();
     done.retain(|x| x.2 || !fresh.iter().any(|y| x.0 < y.0 + y.1 && y.0 < x.0 + x.1));
+    // a bit out of the middle of a bigger piece (one string, one row) isn't a section. a guess can't overrule a real copy though
+    let all = done.clone();
+    done.retain(|x| !all.iter().any(|y| y.1 > x.1 && y.0 <= x.0 && x.0 + x.1 <= y.0 + y.1 && (!y.3 || x.3)));
     let done: Vec<(usize, usize)> = done.iter().map(|x| (x.0, x.1)).collect();
     if verbose {
         println!("  run ended: {}", r.stopped);

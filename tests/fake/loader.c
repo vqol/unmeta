@@ -17,5 +17,11 @@ __attribute__((noinline)) int init_meta(int *a){
   for(int i=0;i<HDR;i++){ s=s*1664525+1013904223; h[i]=rot(h[i],3)^(u8)(s>>24); } g_hdr=h;
   static const u32 slots[][2]={SLOTS};
   for(u32 k=0;k<sizeof slots/8;k++){ u32 off=*(u32*)(h+slots[k][0])^0x5A5A, len=*(u32*)(h+slots[k][1]); u32 st=len^0xDEADBEEF;
-    for(u32 i=0;i<len;i++){ st^=st<<13; st^=st>>17; st^=st<<5; m[off+i]=rot((u8)(m[off+i]-(u8)i),5)^(u8)st; } }
+#ifdef NESTED
+    u8 *o=malloc(len); memcpy(o,m+off,len); for(u32 i=0;i<len;i++){ st^=st<<13; st^=st>>17; st^=st<<5; o[i]=rot((u8)(o[i]-(u8)i),5)^(u8)st; }
+    if(k==NESTED) for(u32 i=1,n;i<len&&i<200;i+=n){ for(n=1;o[i+n-1]&&i+n<len;n++); u8 *t=malloc(n); memcpy(t,o+i,n); }   // looks at a few strings, one by one
+#else
+    for(u32 i=0;i<len;i++){ st^=st<<13; st^=st>>17; st^=st<<5; m[off+i]=rot((u8)(m[off+i]-(u8)i),5)^(u8)st; }
+#endif
+  }
   *a=*(int*)(h+4); return 1; }

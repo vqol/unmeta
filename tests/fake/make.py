@@ -1,5 +1,6 @@
-"""re-packs a clean metadata file with loader.c's scheme. usage: make.py clean.dat outdir [nover] [box]
-nover = leave the version out of the header too. box = the loader gets the file from read_file in another lib"""
+"""re-packs a clean metadata file with loader.c's scheme. usage: make.py clean.dat outdir [nover] [box] [nested]
+nover = leave the version out of the header too. box = the loader gets the file from read_file in another lib.
+nested = every section goes to its own buffer, and then some strings get copied out of theirs"""
 import random,struct,subprocess,sys,os
 clean=open(sys.argv[1],'rb').read(); out=sys.argv[2]; os.makedirs(out,exist_ok=True); here=os.path.dirname(os.path.abspath(__file__))
 R=random.Random(7); first=struct.unpack_from('<I',clean,8)[0]
@@ -25,7 +26,7 @@ hb=bytearray(struct.pack('<%dI'%words,*h)); s=0xC0FFEE11
 for i in range(HDR): s=(s*1664525+1013904223)&0xffffffff; hb[i]=rl(hb[i]^(s>>24),3)
 body[:HDR]=hb; open(out+'/global-metadata.dat','wb').write(body)
 name=b'global-metadata.dat\0'
-D=['-DBOX']*('box' in sys.argv)+[f'-DHDR={HDR}','-DENC_NAME='+','.join(str(c^((0x91+i*7)&255)) for i,c in enumerate(name)),'-DSLOTS='+','.join('{%d,%d}'%pos[i] for i in enc)]
+D=['-DBOX']*('box' in sys.argv)+['-DNESTED=%d'%enc.index(2)]*('nested' in sys.argv)+[f'-DHDR={HDR}','-DENC_NAME='+','.join(str(c^((0x91+i*7)&255)) for i,c in enumerate(name)),'-DSLOTS='+','.join('{%d,%d}'%pos[i] for i in enc)]
 open(out+'/libc_stub.c','w').write('void*malloc(unsigned long n){return 0;}void*memcpy(void*a,const void*b,unsigned long n){return 0;}int open(const char*a,int b,...){return 0;}')
 cc=['clang','--target=aarch64-linux-android24','-fuse-ld=lld','-shared','-nostdlib','-fPIC','-fno-builtin','-funwind-tables']
 subprocess.check_call(cc+['-o',out+'/libc.so',out+'/libc_stub.c'])
