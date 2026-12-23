@@ -1,7 +1,7 @@
 //! the files that came out, like a code editor: a tree on the left, open files in tabs on the right. only for reading
 use crate::engine::size;
 use crate::look::{mix, Look};
-use crate::model::Model;
+use crate::model::{Beside, Model};
 use eframe::egui::{self, pos2, vec2, Align, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense, Ui};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
@@ -219,6 +219,32 @@ fn paint(s: &str, ext: &str) -> Vec<(usize, Ink)> {
     out
 }
 
+/// which file "../pictures/a.png" is when that's in from. often it's a path on somebody's computer, then the name has to do,
+/// but only when just one file has it
+fn beside(all: &[(String, u64)], from: &str, to: &str) -> Option<usize> {
+    let to = to.replace('\\', "/");
+    let mut path: Vec<&str> = from.split('/').collect();
+    path.pop();
+    for p in to.split('/') {
+        match p {
+            "" | "." => {}
+            ".." => {
+                path.pop();
+            }
+            p => path.push(p),
+        }
+    }
+    let path = path.join("/");
+    if let Some(i) = all.iter().position(|f| f.0 == path) {
+        return Some(i);
+    }
+    // same name = in the same folder, no need to look further
+    let name = to.rsplit('/').next().filter(|n| !n.is_empty() && to.contains('/'))?;
+    let mut same = all.iter().enumerate().filter(|f| f.1.0.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(name)));
+    let one = same.next()?.0;
+    same.next().is_none().then_some(one)
+}
+
 fn hex(b: &[u8], row: usize) -> String {
     let at = row * 16;
     let b = &b[at..b.len().min(at + 16)];
@@ -228,7 +254,7 @@ fn hex(b: &[u8], row: usize) -> String {
 }
 
 impl Doc {
-    fn new(name: &str, bytes: Vec<u8>, total: u64, ctx: &egui::Context) -> Doc {
+    fn new(name: &str, bytes: Vec<u8>, total: u64, ctx: &egui::Context, beside: Beside) -> Doc {
         // width and height come first in a png. a tiny file can claim to be huge
         let small = |at: usize| bytes.get(at..at + 4).is_some_and(|b| u32::from_be_bytes(b.try_into().unwrap()) <= 4096);
         let image = (bytes.starts_with(b"\x89PNG\r\n\x1a\n") && small(16) && small(20)).then(|| eframe::icon_data::from_png_bytes(&bytes).ok()).flatten();
@@ -237,7 +263,7 @@ impl Doc {
             (_, Some((rows, wide))) => Kind::Text(rows, wide),
             _ => Kind::Hex,
         };
-        let model = Model::new(name, &bytes, bytes.len() as u64 == total);
+        let model = Model::new(name, &bytes, bytes.len() as u64 == total, beside);
         Doc { name: name.into(), bytes, total, kind, model, raw: false, hit: None, jump: None, missed: false }
     }
 
@@ -375,6 +401,14 @@ impl Viewer {
         }
     }
 
+    /// a file that another one talks about. only ones that came out of the app, whatever the name says
+    fn beside(&self, from: &str, to: &str) -> Option<Vec<u8>> {
+        let i = beside(&self.all, from, to)?;
+        let mut b = vec![];
+        std::fs::File::open(self.root.join(&self.all[i].0)).ok()?.take(MOST).read_to_end(&mut b).ok()?;
+        (b.len() as u64 == self.all[i].1).then_some(b)
+    }
+
     fn open(&mut self, i: usize, ctx: &egui::Context) {
         let (name, total) = &self.all[i];
         if let Some(on) = self.tabs.iter().position(|t| t.name == *name) {
@@ -384,8 +418,8 @@ impl Viewer {
         let mut b = vec![];
         let read = std::fs::File::open(self.root.join(name)).and_then(|f| f.take(MOST).read_to_end(&mut b));
         let doc = match read {
-            Ok(_) => Doc::new(name, b, *total, ctx),
-            Err(e) => Doc::new(name, format!("couldn't open it: {e}").into_bytes(), 0, ctx),
+            Ok(_) => Doc::new(name, b, *total, ctx, &|to| self.beside(name, to)),
+            Err(e) => Doc::new(name, format!("couldn't open it: {e}").into_bytes(), 0, ctx, &|_| None),
         };
         self.add(doc);
     }
@@ -400,7 +434,7 @@ impl Viewer {
 
     pub fn log(&mut self, log: &str, ctx: &egui::Context) {
         self.tabs.retain(|t| t.name != "unmeta.log");
-        self.add(Doc::new("unmeta.log", log.as_bytes().to_vec(), log.len() as u64, ctx));
+        self.add(Doc::new("unmeta.log", log.as_bytes().to_vec(), log.len() as u64, ctx, &|_| None));
     }
 
     pub fn show(&mut self, ui: &mut Ui, l: Look) {
@@ -643,6 +677,14 @@ mod tests {
         assert_eq!(find(b, "foo", 1), Some(8));
         assert_eq!(find(b, "foo", 9), Some(0));
         assert_eq!((find(b, "nope", 0), find(b, "", 0), find(b"", "a", 1)), (None, None, None));
+    }
+
+    #[test]
+    fn files_that_belong_to_another_one() {
+        let all: Vec<(String, u64)> = ["u/models/a.obj", "u/models/a.mtl", "u/pictures/b c.png", "u/pictures/x.png", "v/x.png"].map(|n| (n.into(), 1)).to_vec();
+        let get = |to: &str| beside(&all, "u/models/a.obj", to);
+        assert_eq!([get("a.mtl"), get("../pictures/b c.png"), get("../pictures/x.png"), get("..\\pictures\\x.png")], [Some(1), Some(2), Some(3), Some(3)]);
+        assert_eq!([get("C:\\art\\B C.PNG"), get("/art/x.png"), get("x.png"), get("../../../../etc/passwd"), get(""), get("..")], [Some(2), None, None, None, None, None]);
     }
 
     #[test]

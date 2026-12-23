@@ -1,8 +1,9 @@
 //! 3d files: .obj (what unity's models get saved as), .stl and .glb. drawn without the graphics card, so it looks the same everywhere.
+//! the pictures on them come from inside the .glb, or from the files the .obj says. which picture is never a guess, except when one has the same name
 //! the files come out of somebody's app, so nothing in them gets believed
 use crate::look::{mix, Look};
 use eframe::egui::{self, pos2, Color32, Rect, Sense, Ui};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// more triangles than this don't get shown
 const MOST: usize = 2_000_000;
@@ -12,6 +13,9 @@ const WORK: f64 = 60e6;
 const AWAY: f32 = 4.0;
 
 type V = [f32; 3];
+type Uv = [f32; 2];
+/// gets a file from where the model is: "../pictures/a.png"
+pub type Beside<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
 type Res<T> = Result<T, &'static str>;
 const BROKEN: &str = "the file is broken";
 
@@ -34,75 +38,261 @@ fn unit(a: V) -> V {
     a.map(|x| x / n)
 }
 
-/// a triangle: its corners, and which way the surface looks at each
+/// a triangle: its corners, which way the surface looks at each, where they are on the picture, and what it's made of
 #[derive(Debug, Clone, PartialEq)]
 struct Tri {
     p: [V; 3],
     n: [V; 3],
+    t: [Uv; 3],
+    of: Option<u32>,
 }
 
-fn put(out: &mut Vec<Tri>, p: [V; 3], n: Option<[V; 3]>) -> Res<()> {
+/// what a surface is made of
+#[derive(Debug, Clone, PartialEq)]
+struct Stuff {
+    color: V,
+    pic: Option<usize>,
+    /// parts of the picture that are more see-through than this are holes
+    hole: Option<u8>,
+}
+
+/// a picture, and smaller and smaller ones of it for when it's far away. starts at the top
+struct Pic(Vec<(usize, usize, Vec<[u8; 4]>)>);
+
+#[derive(Default)]
+struct Solid {
+    tris: Vec<Tri>,
+    stuff: Vec<Stuff>,
+    pics: Vec<Pic>,
+    /// pictures it wants that aren't there or can't be read
+    missing: usize,
+    /// the picture just has the same name
+    guess: bool,
+}
+
+/// all pictures of one model together, in pixels
+const ROOM: usize = 48 << 20;
+
+impl Solid {
+    fn pic(&mut self, b: Option<Vec<u8>>) -> Option<usize> {
+        let pic = b.and_then(|b| Pic::read(&b)).filter(|p| self.pics.iter().map(Pic::pixels).sum::<usize>() + p.pixels() <= ROOM);
+        match pic {
+            Some(p) => self.pics.push(p),
+            None => {
+                self.missing += 1;
+                return None;
+            }
+        }
+        Some(self.pics.len() - 1)
+    }
+}
+
+impl Pic {
+    fn read(b: &[u8]) -> Option<Pic> {
+        let mut r = image::ImageReader::new(std::io::Cursor::new(b)).with_guessed_format().ok()?;
+        // a tiny file can claim to be huge
+        let mut most = image::Limits::default();
+        (most.max_image_width, most.max_image_height, most.max_alloc) = (Some(8192), Some(8192), Some(300 << 20));
+        r.limits(most);
+        let i = r.decode().ok()?;
+        let i = if i.width().max(i.height()) > 2048 { i.thumbnail(2048, 2048) } else { i }.to_rgba8();
+        Some(Pic::new(i.width() as usize, i.height() as usize, i.pixels().map(|p| p.0).collect()))
+    }
+
+    fn new(w: usize, h: usize, px: Vec<[u8; 4]>) -> Pic {
+        let mut all = vec![(w, h, px)];
+        while let Some((w, h, px)) = all.last().filter(|l| l.0.max(l.1) > 1) {
+            let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+            let next = (0..nw * nh).map(|i| {
+                let (x, y) = (i % nw * 2, i / nw * 2);
+                let four = [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)].map(|(x, y)| px[y.min(h - 1) * w + x.min(w - 1)]);
+                [0, 1, 2, 3].map(|c| (four.iter().map(|p| p[c] as u32).sum::<u32>() / 4) as u8)
+            }).collect();
+            all.push((nw, nh, next));
+        }
+        Pic(all)
+    }
+
+    fn pixels(&self) -> usize {
+        self.0[0].2.len()
+    }
+
+    /// past the edge it starts over
+    fn at(&self, level: usize, uv: Uv) -> [f32; 4] {
+        let (w, h, px) = &self.0[level.min(self.0.len() - 1)];
+        let (x, y) = ((uv[0] - uv[0].floor()) * *w as f32 - 0.5, (uv[1] - uv[1].floor()) * *h as f32 - 0.5);
+        let (fx, fy) = (x - x.floor(), y - y.floor());
+        let (x, y) = ((x.floor() + *w as f32) as usize, (y.floor() + *h as f32) as usize);
+        let dot = |x: usize, y: usize| px[y % h * w + x % w];
+        let (a, b, c, d) = (dot(x, y), dot(x + 1, y), dot(x, y + 1), dot(x + 1, y + 1));
+        [0, 1, 2, 3].map(|i| (a[i] as f32 * (1.0 - fx) + b[i] as f32 * fx) * (1.0 - fy) + (c[i] as f32 * (1.0 - fx) + d[i] as f32 * fx) * fy)
+    }
+}
+
+fn put(out: &mut Vec<Tri>, p: [V; 3], n: Option<[V; 3]>, t: [Uv; 3], of: Option<u32>) -> Res<()> {
     if out.len() == MOST {
         return Err("it has over 2 million triangles");
     }
-    if p.iter().flatten().any(|x| !x.is_finite()) {
+    if p.iter().flatten().chain(t.iter().flatten()).any(|x| !x.is_finite()) {
         return Err(BROKEN);
     }
     let flat = unit(cross(sub(p[1], p[0]), sub(p[2], p[0])));
     let n = n.map_or([flat; 3], |n| n.map(unit)).map(|n| if n == [0.0; 3] { flat } else { n });
-    out.push(Tri { p, n });
+    out.push(Tri { p, n, t, of });
     Ok(())
 }
 
 /// nothing = not a kind of file that can be shown
-fn read(name: &str, b: &[u8]) -> Option<Res<Vec<Tri>>> {
+fn read(name: &str, b: &[u8], beside: Beside) -> Option<Res<Solid>> {
     let t = match name.rsplit('.').next()?.to_ascii_lowercase().as_str() {
-        "obj" => obj(b),
-        "stl" => stl(b),
-        "glb" => glb(b),
+        "obj" => obj(b, name, beside),
+        "stl" => stl(b).map(|tris| Solid { tris, ..Default::default() }),
+        "glb" => glb(b, beside),
         _ => return None,
     };
-    Some(t.and_then(|t| if t.is_empty() { Err("there are no surfaces in it") } else { Ok(t) }))
+    Some(t.and_then(|t| if t.tris.is_empty() { Err("there are no surfaces in it") } else { Ok(t) }))
 }
 
-fn obj(b: &[u8]) -> Res<Vec<Tri>> {
-    let (mut at, mut look, mut out) = (vec![], vec![], vec![]);
-    let mut face: Vec<(V, Option<V>)> = vec![];
-    for line in b.split(|c| *c == b'\n') {
-        let mut w = line.split(|c| c.is_ascii_whitespace()).filter(|w| !w.is_empty()).map(|w| std::str::from_utf8(w).unwrap_or(""));
-        match w.next() {
-            Some(k @ ("v" | "vn")) => {
-                let mut v = [0.0; 3];
-                for x in &mut v {
-                    *x = w.next().and_then(|s| s.parse().ok()).ok_or(BROKEN)?;
+/// the rest of a line after its first word. names can have spaces in them
+fn rest(line: &str) -> &str {
+    line.split_once(|c: char| c.is_ascii_whitespace()).map_or("", |x| x.1).trim()
+}
+
+fn three<'a>(mut w: impl Iterator<Item = &'a str>) -> Res<V> {
+    let mut v = [0.0; 3];
+    for x in &mut v {
+        *x = w.next().and_then(|s| s.parse().ok()).ok_or(BROKEN)?;
+    }
+    Ok(v)
+}
+
+/// how much smaller and how far aside a picture is on it
+type Fit = (Uv, Uv);
+
+/// the file next to an .obj that says what's made of what. one that's broken only costs the colors
+fn mtl(b: &[u8], s: &mut Solid, names: &mut HashMap<String, (u32, Fit)>, beside: Beside) {
+    let mut had: HashMap<String, Option<usize>> = HashMap::new();
+    let same = ([1.0, 1.0], [0.0, 0.0]);
+    let mut on: Option<String> = None;
+    for line in String::from_utf8_lossy(b).lines().map(str::trim) {
+        let word = line.split_ascii_whitespace().next().unwrap_or("");
+        if word == "newmtl" {
+            let name = rest(line).to_string();
+            names.insert(name.clone(), (s.stuff.len() as u32, same));
+            s.stuff.push(Stuff { color: [1.0; 3], pic: None, hole: None });
+            on = Some(name);
+        }
+        let Some((i, fit)) = on.as_ref().and_then(|n| names.get_mut(n)) else { continue };
+        match word {
+            "Kd" => {
+                if let Ok(c) = three(rest(line).split_ascii_whitespace()) {
+                    s.stuff[*i as usize].color = c.map(|x| x.clamp(0.0, 1.0));
                 }
-                if k == "v" { &mut at } else { &mut look }.push(v);
             }
+            "map_Kd" => {
+                let mut left = rest(line);
+                while left.starts_with('-') {
+                    let what = left.split_ascii_whitespace().next().unwrap_or("");
+                    left = rest(left);
+                    let mut n = vec![];
+                    while let (Some(x), true) = (left.split_ascii_whitespace().next(), n.len() < 3 && !rest(left).is_empty()) {
+                        // -s and -o have up to 3 numbers, -mm has 2, the others have one word
+                        match (what, x.parse::<f32>()) {
+                            ("-s" | "-o" | "-t", Ok(x)) if x.is_finite() => n.push(x),
+                            ("-mm", Ok(_)) if n.len() < 2 => n.push(0.0),
+                            ("-s" | "-o" | "-t" | "-mm", _) => break,
+                            _ if n.is_empty() => n.push(0.0),
+                            _ => break,
+                        }
+                        left = rest(left);
+                    }
+                    let two = |or: f32| [n.first().copied().unwrap_or(or), n.get(1).copied().unwrap_or(or)];
+                    match what {
+                        "-s" => fit.0 = two(1.0),
+                        "-o" => fit.1 = two(0.0),
+                        _ => {}
+                    }
+                }
+                if !had.contains_key(left) {
+                    let pic = s.pic(beside(left));
+                    had.insert(left.into(), pic);
+                }
+                s.stuff[*i as usize].pic = had[left];
+            }
+            _ => {}
+        }
+    }
+    // black times a picture is black. some programs write that when there's a picture
+    for s in s.stuff.iter_mut().filter(|s| s.pic.is_some() && s.color == [0.0; 3]) {
+        s.color = [1.0; 3];
+    }
+}
+
+fn obj(b: &[u8], name: &str, beside: Beside) -> Res<Solid> {
+    let (mut at, mut look, mut spot) = (vec![], vec![], vec![]);
+    let mut face: Vec<(V, Option<V>, Option<Uv>)> = vec![];
+    let (mut s, mut names, mut on, mut says) = (Solid::default(), HashMap::new(), None, false);
+    let mut out = vec![];
+    for line in b.split(|c| *c == b'\n') {
+        let line = std::str::from_utf8(line).unwrap_or("");
+        let mut w = line.split_ascii_whitespace();
+        match w.next() {
+            Some("v") => at.push(three(w)?),
+            Some("vn") => look.push(three(w)?),
+            Some("vt") => {
+                let mut get = || w.next().and_then(|s| s.parse().ok());
+                spot.push([get().ok_or(BROKEN)?, get().unwrap_or(0.0)]);
+            }
+            // every one of them costs time, and a real one has one
+            Some("mtllib") if !says => {
+                says = true;
+                match beside(rest(line)) {
+                    Some(m) => mtl(&m, &mut s, &mut names, beside),
+                    None => s.missing += 1,
+                }
+            }
+            Some("usemtl") => on = names.get(rest(line)).copied(),
             Some("f") => {
                 face.clear();
                 for c in w.take_while(|c| !c.starts_with('#')) {
-                    // corner/texture/normal, counted from 1. less than 0 = from the end
+                    // corner/picture/normal, counted from 1. less than 0 = from the end
+                    fn get<T: Copy>(s: Option<&str>, all: &[T]) -> Res<Option<T>> {
+                        let Some(s) = s.filter(|s| !s.is_empty()) else { return Ok(None) };
+                        let i: i64 = s.parse().map_err(|_| BROKEN)?;
+                        let i = usize::try_from(if i < 0 { all.len() as i64 + i } else { i - 1 }).map_err(|_| BROKEN)?;
+                        all.get(i).copied().ok_or(BROKEN).map(Some)
+                    }
                     let mut c = c.split('/');
-                    let get = |s: &str, all: &[V]| {
-                        let i: i64 = s.parse().ok()?;
-                        all.get(usize::try_from(if i < 0 { all.len() as i64 + i } else { i - 1 }).ok()?).copied()
-                    };
-                    let p = c.next().and_then(|s| get(s, &at)).ok_or(BROKEN)?;
-                    let n = match c.nth(1) {
-                        None | Some("") => None,
-                        Some(s) => Some(get(s, &look).ok_or(BROKEN)?),
-                    };
-                    face.push((p, n));
+                    let p = get(c.next(), &at)?.ok_or(BROKEN)?;
+                    // a wrong spot on the picture doesn't change the shape
+                    let t = get(c.next(), &spot).unwrap_or(None);
+                    face.push((p, get(c.next(), &look)?, t));
                 }
+                let (of, fit) = on.map_or((None, ([1.0; 2], [0.0; 2])), |(i, f)| (Some(i), f));
                 for i in 2..face.len() {
                     let t = [face[0], face[i - 1], face[i]];
-                    put(&mut out, t.map(|c| c.0), t.iter().all(|c| c.1.is_some()).then(|| t.map(|c| c.1.unwrap())))?;
+                    // 0 is at the bottom of the picture in these
+                    let uv = |t: Uv| [t[0] * fit.0[0] + fit.1[0], 1.0 - (t[1] * fit.0[1] + fit.1[1])];
+                    let on = t.iter().all(|c| c.2.is_some());
+                    put(&mut out, t.map(|c| c.0), t.iter().all(|c| c.1.is_some()).then(|| t.map(|c| c.1.unwrap())), t.map(|c| if on { uv(c.2.unwrap()) } else { [0.0; 2] }), of)?;
                 }
             }
             _ => {}
         }
     }
-    Ok(out)
+    // it doesn't say anything, but there's a picture with its name
+    if !says && !spot.is_empty() {
+        let stem = name.rsplit('/').next().unwrap_or("").rsplit_once('.').map_or("", |x| x.0);
+        let all: Vec<Vec<u8>> = ["png", "jpg", "jpeg", "webp", "tga", "bmp"].iter().filter_map(|e| beside(&format!("{stem}.{e}"))).collect();
+        if let ([one], 0) = (&all[..], s.stuff.len()) {
+            let pic = s.pic(Some(one.clone()));
+            s.guess = pic.is_some();
+            s.stuff.push(Stuff { color: [1.0; 3], pic, hole: None });
+            out.iter_mut().for_each(|t: &mut Tri| t.of = Some(0));
+        }
+    }
+    s.tris = out;
+    Ok(s)
 }
 
 fn stl(b: &[u8]) -> Res<Vec<Tri>> {
@@ -114,7 +304,7 @@ fn stl(b: &[u8]) -> Res<Vec<Tri>> {
     if n.checked_mul(50).and_then(|n| n.checked_add(84)) == Some(b.len()) {
         for t in b[84..].chunks_exact(50) {
             let v = |i: usize| up([0, 4, 8].map(|k| f32::from_le_bytes(t[12 + i * 12 + k..][..4].try_into().unwrap())));
-            put(&mut out, [v(0), v(1), v(2)], None)?;
+            put(&mut out, [v(0), v(1), v(2)], None, [[0.0; 2]; 3], None)?;
         }
         return Ok(out);
     }
@@ -127,14 +317,10 @@ fn stl(b: &[u8]) -> Res<Vec<Tri>> {
         let mut w = line.split_ascii_whitespace();
         match w.next() {
             Some("vertex") => {
-                let mut v = [0.0; 3];
-                for x in &mut v {
-                    *x = w.next().and_then(|s| s.parse().ok()).ok_or(BROKEN)?;
-                }
-                p.push(up(v));
+                p.push(up(three(w)?));
             }
             Some("endfacet") => {
-                put(&mut out, p[..].try_into().map_err(|_| BROKEN)?, None)?;
+                put(&mut out, p[..].try_into().map_err(|_| BROKEN)?, None, [[0.0; 2]; 3], None)?;
                 p.clear();
             }
             _ => {}
@@ -304,7 +490,11 @@ impl Glb<'_> {
             5123 => 2,
             5125 | 5126 => 4,
             _ => return Err(BROKEN),
-        } * if what == "VEC3" { 3 } else { 1 };
+        } * match what {
+            "VEC3" => 3,
+            "VEC2" => 2,
+            _ => 1,
+        };
         if a.get("type") != Some(&J::Str(what.into())) {
             return Err(BROKEN);
         }
@@ -330,7 +520,64 @@ impl Glb<'_> {
         Ok((0..n).map(|i| [0, 4, 8].map(|k| f32::from_le_bytes(b[i * step + k..][..4].try_into().unwrap()))).collect())
     }
 
-    fn mesh(&self, i: usize, m: &M, out: &mut Vec<Tri>) -> Res<()> {
+    /// where every corner is on the picture
+    fn spots(&self, i: usize) -> Res<Vec<Uv>> {
+        let (b, step, n, kind) = self.numbers(i, "VEC2")?;
+        Ok((0..n).map(|i| [0, 1].map(|k| {
+            let b = &b[i * step..];
+            match kind {
+                5121 => b[k] as f32 / 255.0,
+                5123 => u16::from_le_bytes([b[k * 2], b[k * 2 + 1]]) as f32 / 65535.0,
+                5125 => f32::NAN, // not allowed, gets refused later
+                _ => f32::from_le_bytes(b[k * 4..][..4].try_into().unwrap()),
+            }
+        })).collect())
+    }
+
+    /// what's in the picture of this texture
+    fn picture(&self, i: usize, beside: Beside) -> Option<Vec<u8>> {
+        let t = self.j.list("textures").get(i)?;
+        let webp = t.get("extensions").and_then(|e| e.get("EXT_texture_webp")).and_then(|e| e.get("source"));
+        let p = self.j.list("images").get(webp.or(t.get("source"))?.whole()?)?;
+        if let Some(J::Str(s)) = p.get("uri") {
+            return if s.starts_with("data:") { None } else { beside(s) };
+        }
+        let v = self.j.list("bufferViews").get(p.get("bufferView")?.whole()?)?;
+        let (from, len) = (v.num("byteOffset", 0).ok()?, v.num("byteLength", 0).ok()?);
+        (v.num("buffer", 0) == Ok(0)).then(|| self.bin.get(from..from + len).map(<[u8]>::to_vec))?
+    }
+
+    /// colors and pictures, and for each which list of spots it uses and how those get moved
+    fn stuff(&self, s: &mut Solid, beside: Beside) -> Vec<(usize, [f32; 6])> {
+        let mut had: HashMap<usize, Option<usize>> = HashMap::new();
+        let mut out = vec![];
+        for m in self.j.list("materials") {
+            let pbr = m.get("pbrMetallicRoughness").unwrap_or(&J::Other);
+            let c = pbr.floats("baseColorFactor", [1.0f32; 4]).unwrap_or([1.0; 4]);
+            let t = pbr.get("baseColorTexture");
+            let i = t.and_then(|t| t.get("index")).and_then(J::whole);
+            let pic = i.and_then(|i| *had.entry(i).or_insert_with(|| s.pic(self.picture(i, beside))));
+            let hole = match m.get("alphaMode") {
+                Some(J::Str(a)) if a == "MASK" => Some((m.floats("alphaCutoff", [0.5]).ok().or(if let Some(J::Num(n)) = m.get("alphaCutoff") { Some([*n as f32]) } else { None }).unwrap_or([0.5])[0] * 255.0) as u8),
+                Some(J::Str(a)) if a == "BLEND" => Some(127),
+                _ => None,
+            };
+            let to = t.and_then(|t| t.get("extensions")).and_then(|e| e.get("KHR_texture_transform"));
+            let (mut set, mut fit) = (t.and_then(|t| t.num("texCoord", 0).ok()).unwrap_or(0), [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+            if let Some(to) = to {
+                let (o, k) = (to.floats("offset", [0.0; 2]).unwrap_or([0.0; 2]), to.floats("scale", [1.0; 2]).unwrap_or([1.0; 2]));
+                let (sin, cos) = if let Some(J::Num(n)) = to.get("rotation") { (*n as f32).sin_cos() } else { (0.0, 1.0) };
+                fit = [cos * k[0], sin * k[1], -sin * k[0], cos * k[1], o[0], o[1]];
+                set = to.num("texCoord", set).unwrap_or(set);
+            }
+            // colors are written down as light, not as what a screen shows
+            s.stuff.push(Stuff { color: [c[0], c[1], c[2]].map(|x| x.clamp(0.0, 1.0).powf(1.0 / 2.2)), pic, hole });
+            out.push((set, fit));
+        }
+        out
+    }
+
+    fn mesh(&self, i: usize, m: &M, stuff: &[(usize, [f32; 6])], out: &mut Vec<Tri>) -> Res<()> {
         // normals of something that got stretched need this one instead
         let side = [cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]), [0.0; 3]];
         for p in self.j.list("meshes").get(i).ok_or(BROKEN)?.list("primitives") {
@@ -345,6 +592,17 @@ impl Glb<'_> {
             if look.as_ref().is_some_and(|l| l.len() != at.len()) {
                 return Err(BROKEN);
             }
+            let of = p.get("material").and_then(J::whole).filter(|i| *i < stuff.len());
+            let spot = match of.and_then(|i| Some((a.get(&format!("TEXCOORD_{}", stuff[i].0))?, stuff[i].1))) {
+                Some((t, f)) => {
+                    let t = self.spots(t.whole().ok_or(BROKEN)?)?;
+                    if t.len() != at.len() {
+                        return Err(BROKEN);
+                    }
+                    t.into_iter().map(|[u, v]| [f[0] * u + f[1] * v + f[4], f[2] * u + f[3] * v + f[5]]).collect()
+                }
+                None => vec![[0.0; 2]; at.len()],
+            };
             let order: Vec<usize> = match p.get("indices") {
                 None => (0..at.len()).collect(),
                 Some(i) => {
@@ -367,14 +625,14 @@ impl Glb<'_> {
                 if t.iter().any(|k| *k >= at.len()) {
                     return Err(BROKEN);
                 }
-                put(out, t.map(|k| place(m, at[k])), look.as_ref().map(|l| t.map(|k| turn(&side, l[k]))))?;
+                put(out, t.map(|k| place(m, at[k])), look.as_ref().map(|l| t.map(|k| turn(&side, l[k]))), t.map(|k| spot[k]), of.map(|i| i as u32))?;
             }
         }
         Ok(())
     }
 }
 
-fn glb(b: &[u8]) -> Res<Vec<Tri>> {
+fn glb(b: &[u8], beside: Beside) -> Res<Solid> {
     let word = |i: usize| b.get(i..i + 4).map(|w| u32::from_le_bytes(w.try_into().unwrap()) as usize).ok_or(BROKEN);
     if !b.starts_with(b"glTF") || word(4)? != 2 || word(16)? != 0x4e4f_534a {
         return Err(BROKEN);
@@ -391,7 +649,8 @@ fn glb(b: &[u8]) -> Res<Vec<Tri>> {
     if !g.j.list("extensionsRequired").iter().all(fine) {
         return Err("it's packed in a way unmeta can't read yet");
     }
-    let mut out = vec![];
+    let (mut s, mut out) = (Solid::default(), vec![]);
+    let stuff = g.stuff(&mut s, beside);
     let nodes = g.j.list("nodes");
     let start: Vec<usize> = match g.j.list("scenes").get(g.j.num("scene", 0)?) {
         Some(s) => s.list("nodes").iter().filter_map(J::whole).collect(),
@@ -412,11 +671,12 @@ fn glb(b: &[u8]) -> Res<Vec<Tri>> {
         let m = matrix(n)?;
         let m = [turn(&up, m[0]), turn(&up, m[1]), turn(&up, m[2]), place(&up, m[3])];
         if let Some(k) = n.get("mesh") {
-            g.mesh(k.whole().ok_or(BROKEN)?, &m, &mut out)?;
+            g.mesh(k.whole().ok_or(BROKEN)?, &m, &stuff, &mut out)?;
         }
         todo.extend(n.list("children").iter().filter_map(J::whole).map(|k| (k, m)));
     }
-    Ok(out)
+    s.tris = out;
+    Ok(s)
 }
 
 // ---- drawing
@@ -433,8 +693,9 @@ struct Cam {
 
 const START: Cam = Cam { yaw: 0.6, pitch: 0.4, zoom: 1.0, x: 0.0, y: 0.0 };
 
-/// how bright every pixel is, 0 = nothing there. can be smaller than asked for
-fn draw(tris: &[Tri], cam: Cam, w: usize, h: usize) -> (Vec<f32>, usize, usize) {
+/// see-through where nothing is. plain = the color of what doesn't say any. can be smaller than asked for
+fn draw(s: &Solid, cam: Cam, w: usize, h: usize, plain: Color32) -> (Vec<Color32>, usize, usize) {
+    let tris = &s.tris;
     let ((sy, cy), (sp, cp)) = (cam.yaw.sin_cos(), cam.pitch.sin_cos());
     let spin = |v: V| {
         let (x, z) = (v[0] * cy + v[2] * sy, v[2] * cy - v[0] * sy);
@@ -460,7 +721,7 @@ fn draw(tris: &[Tri], cam: Cam, w: usize, h: usize) -> (Vec<f32>, usize, usize) 
     let less = (WORK / work.max(1.0)).sqrt().min(1.0);
     let (w, h) = (((w as f64 * less) as usize).max(1), ((h as f64 * less) as usize).max(1));
     let (r, hw, hh) = shape(w, h);
-    let (mut out, mut near) = (vec![0.0f32; w * h], vec![0.0f32; w * h]);
+    let (mut out, mut near) = (vec![Color32::TRANSPARENT; w * h], vec![0.0f32; w * h]);
     for (t, d) in tris.iter().zip(&dots) {
         let (Some((x0, x1)), Some((y0, y1))) = (span(d, 0, hw / r), span(d, 1, hh / r)) else { continue };
         let q = d.map(|v| [v[0] * r + hw, v[1] * r + hh, v[2]]);
@@ -474,6 +735,17 @@ fn draw(tris: &[Tri], cam: Cam, w: usize, h: usize) -> (Vec<f32>, usize, usize) 
             let n = if n[2] < 0.0 { n.map(|x| -x) } else { n };
             0.25 + 0.75 * (n[0] * -0.35 + n[1] * 0.5 + n[2] * 0.79).max(0.0)
         });
+        let stuff = t.of.and_then(|i| s.stuff.get(i as usize));
+        let color = stuff.map_or([plain.r(), plain.g(), plain.b()].map(|c| c as f32), |s| s.color.map(|c| c * 255.0));
+        let pic = stuff.and_then(|m| Some((s.pics.get(m.pic?)?, m.hole)));
+        // how many of the picture's pixels go into one on the screen. every level has a quarter of them
+        let level = pic.map_or(0, |(p, _)| {
+            let (u, v) = (|a: usize, b: usize| t.t[a][0] - t.t[b][0], |a: usize, b: usize| t.t[a][1] - t.t[b][1]);
+            let dots = (u(1, 0) * v(2, 0) - v(1, 0) * u(2, 0)).abs() * p.pixels() as f32;
+            ((dots / area.abs()).max(1.0).log2() / 2.0).round() as usize
+        });
+        // over z they change in a straight line, that's what makes it look right on something that goes away from you
+        let spot = [0, 1, 2].map(|i| t.t[i].map(|x| x * q[i][2]));
         let (from, to) = ((x0 * r + hw) as usize, ((x1 * r + hw) as usize).min(w - 1));
         // how much of each corner is in a pixel only depends on x and y in a straight line
         let edge = |a: V, b: V| (-(b[1] - a[1]) / area, (b[0] - a[0]) / area, a);
@@ -490,8 +762,18 @@ fn draw(tris: &[Tri], cam: Cam, w: usize, h: usize) -> (Vec<f32>, usize, usize) 
                 }
                 let z = a * q[0][2] + b * q[1][2] + c * q[2][2];
                 if z > near[y * w + x] {
+                    let mut to = color;
+                    if let Some((p, hole)) = pic {
+                        let px = p.at(level, [0, 1].map(|k| (a * spot[0][k] + b * spot[1][k] + c * spot[2][k]) / z));
+                        if hole.is_some_and(|h| px[3] < h as f32) {
+                            continue;
+                        }
+                        to = [0, 1, 2].map(|i| to[i] * px[i] / 255.0);
+                    }
                     near[y * w + x] = z;
-                    out[y * w + x] = (a * lit[0] + b * lit[1] + c * lit[2]).clamp(0.01, 1.0);
+                    let v = (a * lit[0] + b * lit[1] + c * lit[2]).clamp(0.0, 1.0);
+                    let [r, g, b] = [0, 1, 2].map(|i| (to[i] * v + [16.0, 20.0, 32.0][i] * (1.0 - v)) as u8);
+                    out[y * w + x] = Color32::from_rgb(r, g, b);
                 }
             }
         }
@@ -500,32 +782,33 @@ fn draw(tris: &[Tri], cam: Cam, w: usize, h: usize) -> (Vec<f32>, usize, usize) 
 }
 
 /// the picture, with smooth edges when there's time for that
-fn paint(tris: &[Tri], cam: Cam, w: usize, h: usize, fine: bool, color: impl Fn(f32) -> Color32) -> egui::ColorImage {
+fn paint(s: &Solid, cam: Cam, w: usize, h: usize, fine: bool, plain: Color32) -> egui::ColorImage {
     let k = if fine { 2 } else { 1 };
-    let (dots, mut w, mut h) = draw(tris, cam, w * k, h * k);
+    let (dots, mut w, mut h) = draw(s, cam, w * k, h * k, plain);
     // too much work, so it's smaller already
     let k = if w > 1 && h > 1 { k } else { 1 };
     let row = w;
     (w, h) = (w / k, h / k);
     let mut out = vec![Color32::TRANSPARENT; w * h];
     for (i, o) in out.iter_mut().enumerate() {
-        let (mut n, mut sum) = (0, 0.0);
+        let (mut n, mut sum) = (0u32, [0u32; 3]);
         for j in 0..k * k {
             let v = dots[(i / w * k + j / k) * row + i % w * k + j % k];
-            if v > 0.0 {
+            if v.a() > 0 {
                 n += 1;
-                sum += v;
+                sum = [sum[0] + v.r() as u32, sum[1] + v.g() as u32, sum[2] + v.b() as u32];
             }
         }
         if n > 0 {
-            *o = color(sum / n as f32).gamma_multiply(n as f32 / (k * k) as f32);
+            let [r, g, b] = sum.map(|c| (c / n) as u8);
+            *o = Color32::from_rgb(r, g, b).gamma_multiply(n as f32 / (k * k) as f32);
         }
     }
     egui::ColorImage { size: [w, h], source_size: egui::vec2(w as f32, h as f32), pixels: out }
 }
 
 pub struct Model {
-    tris: Vec<Tri>,
+    s: Solid,
     cam: Cam,
     drawn: Option<(egui::TextureHandle, Want)>,
     /// how coarse it is while moving, 1 = not at all. depends on how fast the computer is
@@ -537,34 +820,44 @@ type Want = (Cam, [usize; 2], bool, Color32);
 
 impl Model {
     /// nothing = not a 3d file, or none that can be shown
-    pub fn new(name: &str, b: &[u8], whole: bool) -> Option<Result<Model, String>> {
-        let t = read(name, b)?;
-        Some(if !whole { Err("it's too big") } else { t }.map(Model::from).map_err(|e| format!("can't show this one in 3d, {e}")))
+    pub fn new(name: &str, b: &[u8], whole: bool, beside: Beside) -> Option<Result<Model, String>> {
+        let t = if whole { read(name, b, beside)? } else { read(name, &[], &|_| None).map(|_| Err("it's too big"))? };
+        Some(t.map(Model::from).map_err(|e| format!("can't show this one in 3d, {e}")))
     }
 
     /// moved to the middle, and everything fits in a ball of 1
-    fn from(mut tris: Vec<Tri>) -> Model {
-        let all = || tris.iter().flat_map(|t| t.p);
+    fn from(mut s: Solid) -> Model {
+        let all = || s.tris.iter().flat_map(|t| t.p);
         let (lo, hi) = all().fold(([f32::MAX; 3], [f32::MIN; 3]), |(a, b), v| ([0, 1, 2].map(|i| a[i].min(v[i])), [0, 1, 2].map(|i| b[i].max(v[i]))));
         // halves first, both together can be too big for a number
         let mid = [0, 1, 2].map(|i| lo[i] / 2.0 + hi[i] / 2.0);
         let half = [0, 1, 2].map(|i| (hi[i] / 2.0 - lo[i] / 2.0) as f64);
         let size = half.iter().map(|x| x * x).sum::<f64>().sqrt();
-        for p in tris.iter_mut().flat_map(|t| &mut t.p) {
+        for p in s.tris.iter_mut().flat_map(|t| &mut t.p) {
             *p = [0, 1, 2].map(|i| if size > 0.0 { ((p[i] as f64 - mid[i] as f64) / size) as f32 } else { 0.0 });
         }
-        Model { tris, cam: START, drawn: None, coarse: 1.0 }
+        Model { s, cam: START, drawn: None, coarse: 1.0 }
     }
 
     pub fn about(&self) -> String {
-        let (n, mut s) = (self.tris.len().to_string(), String::new());
+        let (n, mut s) = (self.s.tris.len().to_string(), String::new());
         for (i, c) in n.chars().enumerate() {
             if i > 0 && (n.len() - i) % 3 == 0 {
                 s.push(',');
             }
             s.push(c);
         }
-        format!("{s} triangle{}", if n == "1" { "" } else { "s" })
+        let many = |n: usize| format!("{n} picture{}", if n == 1 { "" } else { "s" });
+        s += if n == "1" { " triangle" } else { " triangles" };
+        match self.s.pics.len() {
+            0 => {}
+            _ if self.s.guess => s += ", the picture's just the one with the same name",
+            n => s += &format!(", {}", many(n)),
+        }
+        if self.s.missing > 0 {
+            s += &format!(", {} missing", many(self.s.missing));
+        }
+        s
     }
 
     pub fn show(&mut self, ui: &mut Ui, l: Look) {
@@ -605,7 +898,7 @@ impl Model {
         let want = (self.cam, size, !moving, base);
         if self.drawn.as_ref().is_none_or(|d| d.1 != want) {
             let start = std::time::Instant::now();
-            let img = paint(&self.tris, self.cam, size[0], size[1], !moving, |v| mix(Color32::from_rgb(0x10, 0x14, 0x20), base, v));
+            let img = paint(&self.s, self.cam, size[0], size[1], !moving, base);
             if moving {
                 // 60 pictures a second would be 16
                 let took = start.elapsed().as_secs_f32() * 1000.0;
@@ -634,9 +927,17 @@ mod tests {
 
     const SQUARE: &str = "# hi\nv -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nvn 0 0 1\nf 1//1 2//1 3//1 4//1\n";
 
+    fn read(name: &str, b: &[u8]) -> Option<Res<Vec<Tri>>> {
+        super::read(name, b, &|_| None).map(|r| r.map(|s| s.tris))
+    }
+
+    fn model(tris: Vec<Tri>) -> Model {
+        Model::from(Solid { tris, ..Default::default() })
+    }
+
     fn square() -> Vec<Tri> {
         let (a, b, c, d) = ([-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]);
-        [[a, b, c], [a, c, d]].map(|p| Tri { p, n: [[0.0, 0.0, 1.0]; 3] }).to_vec()
+        [[a, b, c], [a, c, d]].map(|p| Tri { p, n: [[0.0, 0.0, 1.0]; 3], t: [[0.0; 2]; 3], of: None }).to_vec()
     }
 
     fn make_glb(json: &str, bin: &[u8]) -> Vec<u8> {
@@ -712,6 +1013,87 @@ mod tests {
         assert!(read("a.glb", &make_glb(r#"{"nodes":[{"children":[1]},{"children":[1]}],"scenes":[{"nodes":[0]}]}"#, &[])).unwrap().is_err());
     }
 
+    /// red green
+    /// blue white, and that last one's see-through
+    fn four() -> Vec<u8> {
+        let mut b = vec![];
+        let px = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 0]];
+        image::RgbaImage::from_fn(16, 16, |x, y| image::Rgba(px[(y / 8 * 2 + x / 8) as usize])).write_to(&mut std::io::Cursor::new(&mut b), image::ImageFormat::Png).unwrap();
+        b
+    }
+
+    /// what's in the four corners from the front: up left, up right, down left, down right
+    fn corners(s: Solid) -> [&'static str; 4] {
+        let m = Model::from(s);
+        let i = paint(&m.s, Cam { yaw: 0.0, pitch: 0.0, zoom: 1.0, x: 0.0, y: 0.0 }, 40, 40, true, Color32::BLACK);
+        [(12, 12), (27, 12), (12, 27), (27, 27)].map(|(x, y)| {
+            let p = i.pixels[y * 40 + x];
+            match [p.r(), p.g(), p.b()].map(|c| c > 150) {
+                _ if p.a() == 0 => "nothing",
+                [true, false, false] => "red",
+                [false, true, false] => "green",
+                [false, false, true] => "blue",
+                [true, true, true] => "white",
+                _ => "dark",
+            }
+        })
+    }
+
+    const SPOTS: &str = "mtllib my things.mtl\nv -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nusemtl the wall\nf 1/1 2/2 3/3 4/4\n";
+
+    #[test]
+    fn pictures_on_an_obj() {
+        let get = |mtl: &'static str, obj: &str| super::read("m/a.obj", obj.as_bytes(), &|n| match n {
+            "my things.mtl" => Some(mtl.into()),
+            "../p/b c.png" | "a.png" => Some(four()),
+            _ => None,
+        }).unwrap().unwrap();
+        let all = ["red", "green", "blue", "white"];
+        assert_eq!(corners(get("newmtl x\nKd 1 0 0\nnewmtl the wall\nKd 0 0 0\nmap_Kd ../p/b c.png\n", SPOTS)), all);
+        // moved by half a picture, and options nobody needs
+        assert_eq!(corners(get("newmtl the wall\r\nmap_Kd -clamp off -bm 1 -mm 0 1 -o 0.5 0 ../p/b c.png\r\n", SPOTS)), ["green", "red", "white", "blue"]);
+        // twice as many of them, so every corner has all four
+        let s = get("newmtl the wall\nmap_Kd -s 2 2 2 ../p/b c.png\n", SPOTS);
+        assert_eq!(s.tris[0].t, [[0.0, 1.0], [2.0, 1.0], [2.0, -1.0]]);
+        assert_eq!(corners(get("newmtl the wall\nKd 0 1 0\n", SPOTS)), ["green"; 4]);
+        // one that isn't there: no color for it, and it says so
+        let s = get("newmtl the wall\nmap_Kd nope.png\n", SPOTS);
+        assert_eq!((s.missing, s.pics.len()), (1, 0));
+        assert!(Model::from(s).about().ends_with("2 triangles, 1 picture missing"));
+        assert_eq!(get("", &SPOTS.replace("my things", "other")).missing, 1);
+        // says nothing at all, but there's one with the same name
+        let s = get("", &SPOTS.replace("mtllib", "#"));
+        assert!(s.guess);
+        assert_eq!(corners(s), all);
+        assert!(!get("", SQUARE).guess);
+    }
+
+    fn glb_with(material: &str, uv: [Uv; 4]) -> Vec<u8> {
+        let mut bin: Vec<u8> = [0u16, 1, 2, 0, 2, 3].iter().flat_map(|n| n.to_le_bytes()).collect();
+        bin.extend([[-1.0f32, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]].iter().flatten().flat_map(|n| n.to_le_bytes()));
+        bin.extend(uv.iter().flatten().flat_map(|n| n.to_le_bytes()));
+        let p = four();
+        bin.extend(&p);
+        bin.resize(bin.len().next_multiple_of(4), 0);
+        make_glb(&format!(r#"{{"nodes":[{{"mesh":0}}],"materials":[{{"name":"no"}},{{{material}}}],"textures":[{{"source":0}}],"images":[{{"bufferView":3,"mimeType":"image/png"}}],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":1,"TEXCOORD_0":2}},"indices":0,"material":1}}]}}],"accessors":[{{"bufferView":0,"componentType":5123,"count":6,"type":"SCALAR"}},
+            {{"bufferView":1,"componentType":5126,"count":4,"type":"VEC3"}},{{"bufferView":2,"componentType":5126,"count":4,"type":"VEC2"}}],
+            "bufferViews":[{{"byteLength":12}},{{"byteOffset":12,"byteLength":48}},{{"byteOffset":60,"byteLength":32}},{{"byteOffset":92,"byteLength":{}}}]}}"#, p.len()), &bin)
+    }
+
+    #[test]
+    fn pictures_in_a_glb() {
+        let uv = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+        let get = |m: &str| super::read("a.glb", &glb_with(m, uv), &|_| None).unwrap().unwrap();
+        assert_eq!(corners(get(r#""pbrMetallicRoughness":{"baseColorTexture":{"index":0}}"#)), ["red", "green", "blue", "white"]);
+        // only red gets through, and the see-through part is a hole
+        assert_eq!(corners(get(r#""alphaMode":"MASK","alphaCutoff":0.3,"pbrMetallicRoughness":{"baseColorTexture":{"index":0},"baseColorFactor":[1,0,0,1]}"#)), ["red", "dark", "dark", "nothing"]);
+        assert_eq!(corners(get(r#""pbrMetallicRoughness":{"baseColorTexture":{"index":0,"extensions":{"KHR_texture_transform":{"offset":[0.5,0]}}}}"#)), ["green", "red", "white", "blue"]);
+        assert_eq!(corners(get(r#""pbrMetallicRoughness":{"baseColorFactor":[0,0,1,1]}"#)), ["blue"; 4]);
+        let s = get(r#""pbrMetallicRoughness":{"baseColorTexture":{"index":7}}"#);
+        assert_eq!((s.missing, s.tris.len()), (1, 2));
+    }
+
     /// change, cut and mix up good files. none of it may panic or hang
     #[test]
     fn broken_in_every_way() {
@@ -722,7 +1104,7 @@ mod tests {
             seed ^= seed << 17;
             (seed % n as u64) as usize
         };
-        for (name, good) in [("a.obj", SQUARE.as_bytes().to_vec()), ("a.stl", square_stl()), ("a.glb", square_glb())] {
+        for (name, good) in [("a.obj", SQUARE.as_bytes().to_vec()), ("a.stl", square_stl()), ("a.glb", square_glb()), ("a.glb", glb_with(r#""pbrMetallicRoughness":{"baseColorTexture":{"index":0}}"#, [[0.0; 2]; 4]))] {
             for i in 0..good.len() {
                 let _ = read(name, &good[..i]).unwrap();
             }
@@ -732,10 +1114,10 @@ mod tests {
                     let i = next(b.len());
                     b[i] = if next(2) == 0 { next(256) as u8 } else { b"0123456789-/ e."[next(15)] };
                 }
-                if let Ok(t) = read(name, &b).unwrap() {
+                if let Ok(t) = super::read(name, &b, &|_| None).unwrap() {
                     let m = Model::from(t);
-                    assert!(m.tris.iter().flat_map(|t| t.p).flatten().all(|x| x.abs() < 1.001), "{:?}", String::from_utf8_lossy(&b));
-                    draw(&m.tris, Cam { yaw: next(7) as f32, pitch: 1.0, zoom: 1.0 + next(40) as f32, x: next(40) as f32 - 20.0, y: 0.5 }, 16, 9);
+                    assert!(m.s.tris.iter().flat_map(|t| t.p).flatten().all(|x| x.abs() < 1.001), "{:?}", String::from_utf8_lossy(&b));
+                    draw(&m.s, Cam { yaw: next(7) as f32, pitch: 1.0, zoom: 1.0 + next(40) as f32, x: next(40) as f32 - 20.0, y: 0.5 }, 16, 9, Color32::WHITE);
                 }
             }
         }
@@ -744,30 +1126,31 @@ mod tests {
     #[test]
     fn draws_what_is_in_front() {
         let front = Cam { yaw: 0.0, pitch: 0.0, zoom: 1.0, x: 0.0, y: 0.0 };
-        let m = Model::from(square());
-        let (p, w, h) = draw(&m.tris, front, 40, 20);
+        let m = model(square());
+        let (p, w, h) = draw(&m.s, front, 40, 20, Color32::WHITE);
         assert_eq!((w, h), (40, 20));
-        let full = |x: usize, y: usize| p[y * w + x] > 0.0;
+        let full = |x: usize, y: usize| p[y * w + x].a() > 0;
         // in the middle, nothing around it, no hole where the two triangles meet
         assert!((6..14).all(|i| full(i + 10, i) && full(33 - i - 10 + 6, i)));
         assert!(!full(0, 10) && !full(39, 10) && !full(20, 0) && !full(20, 19));
         // one that's lit from the front and one behind it that looks away from the light: only the front one's there, whatever the order
         let mut two = square();
-        two.extend(square().into_iter().map(|t| Tri { p: t.p.map(|p| [p[0], p[1], -1.0]), n: [[1.0, 0.0, 0.01]; 3] }));
-        let there = draw(&Model::from(two.clone()).tris, front, 20, 20).0[10 * 20 + 10];
+        two.extend(square().into_iter().map(|t| Tri { p: t.p.map(|p| [p[0], p[1], -1.0]), n: [[1.0, 0.0, 0.01]; 3], ..t }));
+        let there = draw(&model(two.clone()).s, front, 20, 20, Color32::WHITE).0[10 * 20 + 10];
         two.reverse();
-        assert_eq!(there, draw(&Model::from(two).tris, front, 20, 20).0[10 * 20 + 10]);
-        assert!(there > 0.8, "{there}");
-        let img = paint(&m.tris, front, 20, 20, true, |_| Color32::RED);
-        assert_eq!((img.size, img.pixels[10 * 20 + 10], img.pixels[0]), ([20, 20], Color32::RED, Color32::TRANSPARENT));
+        assert_eq!(there, draw(&model(two).s, front, 20, 20, Color32::WHITE).0[10 * 20 + 10]);
+        assert!(there.r() > 200, "{there:?}");
+        let img = paint(&m.s, front, 20, 20, true, Color32::RED);
+        let mid = img.pixels[10 * 20 + 10];
+        assert_eq!((img.size, mid.r() > 200 && mid.g() < 20, img.pixels[0]), ([20, 20], true, Color32::TRANSPARENT));
     }
 
     /// so many big ones that it'd take minutes: gets smaller instead
     #[test]
     fn never_takes_forever() {
-        let m = Model::from((0..300_000).flat_map(|_| square()).collect());
+        let m = model((0..300_000).flat_map(|_| square()).collect());
         let t = std::time::Instant::now();
-        let (_, w, h) = draw(&m.tris, Cam { zoom: 40.0, ..START }, 1800, 1200);
+        let (_, w, h) = draw(&m.s, Cam { zoom: 40.0, ..START }, 1800, 1200, Color32::WHITE);
         assert!(w < 40 && h < 40, "{w} {h}");
         assert!(t.elapsed().as_secs() < 20);
     }
