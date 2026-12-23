@@ -90,9 +90,9 @@ unmeta app.apk folder --source
 # same, plus its pictures, 3d models, sounds and texts
 unmeta app.apk folder --assets
 
-# java code as smali, that's text you can change. then back to code android can run
+# everything in it as text you can change: code as smali, layouts, texts, the manifest. then back to an app, signed with your own key
 unmeta app.apk folder --smali
-unmeta build folder/smali classes.dex
+unmeta build folder new.apk
 
 # only the files it unlocked, in a zip
 unmeta app.apk out.zip
@@ -197,8 +197,11 @@ checksum fits or all of it reads right, everything else stays locked and it tell
 - **`--source`** → java: a real app of ours, through jadx. c#: a made-up game where we know what the code was, 7 of its 8 methods come back as clean c#
   that does the same, the 8th says it's not done. loops, `new`, properties and constructors come back too, but not lists or casts yet. metadata
   v24 to v108, besides v106: that one gets less. no real game yet
-- **`--smali` and back** → 17 `.dex` files of 9 real open source apps. google's `dexdump` says the code is the same before and after. there's
-  no packing it into an apk yet, and nothing that was changed ran on a phone yet
+- **`--smali` and back** → 17 `.dex` files of 9 real open source apps. google's `dexdump` says the code is the same before and after
+- **`unmeta build`** → the same 9 apps: with nothing changed every file goes back byte for byte. with a text, a color, a style, a layout, a picture, the
+  manifest and some code changed or added, google's `aapt2`, `apksigner` and `zipalign` find exactly those changes and nothing wrong. it's signed with
+  a key that's only on your computer, so it can't update the app you have, and apps that check who signed them may not start. apps that come in
+  pieces don't work. **none of them was installed on a phone yet**
 - **`--assets` on unity** (2017.1 to 6000.7) → pictures, models, sounds and texts out of made-up files come out exact. two real games went through too: all of their 298
   sounds play from start to end, nobody compared the pictures and models. pictures
   come out as png, models as obj without bones but with
