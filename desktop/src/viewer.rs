@@ -289,7 +289,10 @@ impl Doc {
         let image = (bytes.starts_with(b"\x89PNG\r\n\x1a\n") && small(16) && small(20)).then(|| eframe::icon_data::from_png_bytes(&bytes).ok()).flatten();
         let kind = match (image, rows_of(&bytes)) {
             (Some(i), _) => Kind::Image(ctx.load_texture(name, egui::ColorImage::from_rgba_unmultiplied([i.width as usize, i.height as usize], &i.rgba), if i.width.max(i.height) < 128 { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)) })),
-            (_, Some((rows, wide))) => Kind::Text(rows, wide),
+            (_, Some((rows, wide))) => {
+                crate::fonts::need(ctx, &bytes);
+                Kind::Text(rows, wide)
+            }
             _ => Kind::Hex,
         };
         let model = Model::new(name, &bytes, bytes.len() as u64 == total, beside);

@@ -4,6 +4,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod engine;
+mod fonts;
 mod inside;
 mod look;
 mod model;
@@ -213,7 +214,7 @@ type Newest = Arc<Mutex<Option<Result<Option<String>, String>>>>;
 
 impl App {
     fn new(cc: &eframe::CreationContext, files: Vec<PathBuf>) -> App {
-        look::fonts(&cc.egui_ctx);
+        cc.egui_ctx.set_fonts(look::fonts(vec![]));
         temp::sweep();
         let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../android/res/drawable-nodpi/mark.png")).unwrap_or_default();
         let pixels = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
@@ -242,6 +243,7 @@ impl App {
             parts: Arc::default(),
             phone: phone::Page::default(),
         };
+        a.set.recent.iter().flat_map(|r| &r.files).for_each(|f| fonts::need(&cc.egui_ctx, f.as_os_str().as_encoded_bytes()));
         if a.set.updates == 1 {
             a.check(&cc.egui_ctx);
         }
@@ -262,6 +264,7 @@ impl App {
     }
 
     fn open(&mut self, mut files: Vec<PathBuf>, ctx: &egui::Context) {
+        files.iter().for_each(|f| fonts::need(ctx, f.as_os_str().as_encoded_bytes()));
         // the engine wants the library first
         files.sort_by_key(|f| (f.extension().is_none_or(|e| e != "so"), f.clone()));
         // copies from a phone are gone after this
@@ -356,6 +359,7 @@ impl App {
             self.note = "Not in there, that folder gets deleted when this closes".into();
             return;
         }
+        fonts::need(ctx, at.as_os_str().as_encoded_bytes());
         self.saved = None;
         self.saving = Some(save::Saving::start(self.out.clone(), at, format!("{base} code"), ctx.clone()));
     }
@@ -639,6 +643,7 @@ impl App {
                 let ((tx, rx), out, got, ctx) = (channel(), self.out.clone(), run.got.clone(), ctx.clone());
                 std::thread::spawn(move || {
                     let (all, bad) = files_in(&out).map_or_else(|e| (vec![], format!("Couldn't list the files: {e}")), |a| (a, String::new()));
+                    all.iter().for_each(|f| fonts::need(&ctx, f.0.as_bytes()));
                     let _ = tx.send((all.iter().map(|f| f.1).sum(), Viewer::new(out, all, &got, &ctx), bad));
                     ctx.request_repaint();
                 });

@@ -70,7 +70,8 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 const BOLD: &str = "bold";
 const ICONS: &str = "icons";
 
-pub fn fonts(ctx: &egui::Context) {
+/// more = for letters none of ours have
+pub fn fonts(more: Vec<egui::FontData>) -> egui::FontDefinitions {
     let mut f = egui::FontDefinitions::default();
     for (name, bytes) in [("regular", &include_bytes!("../assets/regular.ttf")[..]), (BOLD, &include_bytes!("../assets/bold.ttf")[..]), ("code", &include_bytes!("../assets/code.ttf")[..]), (ICONS, &include_bytes!("../assets/icons.ttf")[..])] {
         f.font_data.insert(name.into(), Arc::new(egui::FontData::from_static(bytes)));
@@ -80,7 +81,11 @@ pub fn fonts(ctx: &egui::Context) {
     f.families.get_mut(&FontFamily::Monospace).unwrap().insert(0, "code".into());
     f.families.insert(FontFamily::Name(ICONS.into()), vec![ICONS.into()]);
     f.families.insert(FontFamily::Name(BOLD.into()), [vec![BOLD.to_string()], rest].concat());
-    ctx.set_fonts(f);
+    for (i, d) in more.into_iter().enumerate() {
+        f.font_data.insert(format!("more{i}"), Arc::new(d));
+        f.families.iter_mut().filter(|x| *x.0 != FontFamily::Name(ICONS.into())).for_each(|x| x.1.push(format!("more{i}")));
+    }
+    f
 }
 
 impl Look {
