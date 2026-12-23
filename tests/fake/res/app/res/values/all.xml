@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <string name="app_name">Notes</string>
+    <string name="sync">Sync &amp; back up</string>
+    <string name="quotes">it\'s \"fine\" \\ ok</string>
+    <string name="lines">one\ntwo\n\tthree</string>
+    <string name="spaces">"  two  spaces  "</string>
+    <string name="at">\@home</string>
+    <string name="asks">\?why? no @ or ? here</string>
+    <string name="emoji">grüße 你好 😀</string>
+    <string name="args" formatted="false">%d of %d</string>
+    <string name="args2">%1$s has %2$d, 100%%</string>
+    <string name="empty"></string>
+    <string name="number_text">"123"</string>
+    <string name="styled">a <b>bold <i>both</i></b> and <a href="https://example.com/?a=1&amp;b=2">link</a> &lt;end></string>
+    <string name="alias">@string/app_name</string>
+    <color name="ink">#ff112233</color>
+    <color name="short_ink">#abc</color>
+    <color name="glass">#8abc</color>
+    <color name="solid">#112233</color>
+    <color name="link">@color/ink</color>
+    <color name="system">@android:color/black</color>
+    <dimen name="gap">16dp</dimen>
+    <dimen name="thin">0.5dp</dimen>
+    <dimen name="tenth">0.1dp</dimen>
+    <dimen name="odd">13.37sp</dimen>
+    <dimen name="minus">-4.5px</dimen>
+    <dimen name="huge">4000in</dimen>
+    <dimen name="tiny">0.001mm</dimen>
+    <bool name="yes">true</bool>
+    <bool name="no">false</bool>
+    <integer name="most">2147483647</integer>
+    <integer name="less">-7</integer>
+    <integer name="mask">0xff00</integer>
+    <fraction name="half">50%</fraction>
+    <fraction name="of_parent">12.5%p</fraction>
+    <item name="ratio" type="dimen" format="float">1.75</item>
+    <item name="header" type="id" />
+    <string-array name="days">
+        <item>mon</item>
+        <item>@string/sync</item>
+        <item>it\'s sunday</item>
+    </string-array>
+    <integer-array name="primes">
+        <item>2</item>
+        <item>3</item>
+        <item>5</item>
+    </integer-array>
+    <array name="mixed">
+        <item>@color/ink</item>
+        <item>7</item>
+        <item>16dp</item>
+    </array>
+    <plurals name="notes">
+        <item quantity="one">%d note</item>
+        <item quantity="other">%d notes</item>
+    </plurals>
+    <attr name="mood">
+        <enum name="happy" value="1" />
+        <enum name="sad" value="2" />
+    </attr>
+    <attr name="edges">
+        <flag name="top" value="0x1" />
+        <flag name="bottom" value="0x2" />
+        <flag name="both" value="0x3" />
+        <flag name="start" value="0x10" />
+    </attr>
+    <attr name="size" format="dimension|reference" />
+    <style name="App" parent="@android:style/Theme.Material.Light">
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:textColor">?android:attr/colorAccent</item>
+        <item name="android:gravity">center_vertical|end</item>
+        <item name="mood">sad</item>
+        <item name="size">?size</item>
+    </style>
+    <style name="App.Main">
+        <item name="android:colorPrimary">@color/ink</item>
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">12.5dp</item>
+        <item name="android:windowBackground">@null</item>
+        <item name="edges">both|start</item>
+    </style>
+    <style name="App.Alone" parent="" />
+</resources>

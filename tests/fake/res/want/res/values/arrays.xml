@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string-array name="days">
+        <item>mon</item>
+        <item>@string/sync</item>
+        <item>it\'s sunday</item>
+    </string-array>
+    <array name="mixed">
+        <item>@color/ink</item>
+        <item>7</item>
+        <item>16dp</item>
+    </array>
+    <integer-array name="primes">
+        <item>2</item>
+        <item>3</item>
+        <item>5</item>
+    </integer-array>
+</resources>

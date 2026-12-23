@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <dimen name="gap">16dp</dimen>
+    <dimen name="huge">4000in</dimen>
+    <dimen name="minus">-4.5px</dimen>
+    <dimen name="odd">13.37sp</dimen>
+    <item type="dimen" name="ratio">1.75</item>
+    <dimen name="tenth">0.1dp</dimen>
+    <dimen name="thin">0.5dp</dimen>
+    <dimen name="tiny">0.001mm</dimen>
+</resources>

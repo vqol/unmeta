@@ -14,8 +14,10 @@ mod layout;
 mod link;
 mod phone;
 mod proof;
+mod res;
 mod schema;
 mod source;
+mod threads;
 mod unlock;
 pub mod update;
 

@@ -843,6 +843,9 @@ pub fn save(apks: &[impl Deref<Target = [u8]>], to: &mut Folder, step: usize) ->
     // locked ones went through the unlocking already
     let plain = |n: &str, size: usize, head: &dyn Fn() -> Vec<u8>| is_asset(n) && crate::unlock::locked_kind(n, size, head).is_none();
     let pick = |n: &str, size: usize, head: &dyn Fn() -> Vec<u8>| size > 0 && (data(n) || plain(n, size, head) || is_bundle(&head()));
+    // the app's own list of what's in res/ knows more than an ending does. the .xml ones are done already
+    let before = std::mem::take(&mut to.before);
+    let pick = |n: &str, size: usize, head: &dyn Fn() -> Vec<u8>| pick(n, size, head) || size > 0 && before.contains_key(n) && !crate::res::is_xml(&head()) && crate::unlock::locked_kind(n, size, head).is_none();
     let mut total = 0;
     apk::each(apks, &mut |n, size, head| {
         total += pick(n, size, head) as usize;
@@ -858,7 +861,7 @@ pub fn save(apks: &[impl Deref<Target = [u8]>], to: &mut Folder, step: usize) ->
         }
         if !data(n) || is_asset(n) {
             copied += 1;
-            return to.add(n, &b).map_err(|e| format!("{n:?}: {e}"));
+            return to.add(before.get(n).map_or(n, |n| n), &b).map_err(|e| format!("{n:?}: {e}"));
         }
         let short = n.rsplit('/').next().unwrap();
         match split(short) {

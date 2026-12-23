@@ -249,3 +249,26 @@ fn java_through_jadx() {
     assert!(said.contains("1 java files. jadx couldn't do 1 methods"), "{said}");
     assert!(save("/not/there", "four").contains("isn't installed"));
 }
+
+/// the manifest, layouts, texts and styles as normal xml again. short.apk is the same app the way stores hand it out: files with short
+/// names, and other ways to store the table. what's in want/ packs back to the same thing with google's own tool
+#[test]
+fn unpacks_androids_own_formats() {
+    let res = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake/res"));
+    let want = files(&res.join("want"));
+    for (apk, more) in [("app", None), ("short", None), ("short", Some("--assets"))] {
+        let d = fake("js");
+        let out = d.join("res");
+        let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).arg(res.join(format!("{apk}.apk"))).arg(&out).args(more).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let mut got = files(&out);
+        if more.is_some() {
+            // with its old name back
+            assert_eq!(got.remove("res/raw/hello.txt").unwrap(), fs::read(res.join("app/res/raw/hello.txt")).unwrap());
+        }
+        assert_eq!(got.keys().collect::<Vec<_>>(), want.keys().collect::<Vec<_>>(), "{apk}");
+        for (n, b) in &want {
+            assert_eq!(String::from_utf8_lossy(&got[n]), String::from_utf8_lossy(b), "{apk}: {n}");
+        }
+    }
+}

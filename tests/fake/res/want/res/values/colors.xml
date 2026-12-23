@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="glass">#8abc</color>
+    <color name="ink">#ff112233</color>
+    <color name="link">@color/ink</color>
+    <color name="short_ink">#abc</color>
+    <color name="solid">#112233</color>
+    <color name="system">@android:color/black</color>
+</resources>

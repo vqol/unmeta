@@ -1,6 +1,6 @@
 //! the folder with all of an app's code in it: what was locked comes out unlocked, the rest is copied as it is
 use crate::{apk::{each, ext}, unlock::locked_kind};
-use std::{collections::HashSet, fs, io, ops::Deref, path::{Path, PathBuf}};
+use std::{collections::{HashMap, HashSet}, fs, io, ops::Deref, path::{Path, PathBuf}};
 
 /// a .dat or .zip at the end means just that file
 pub fn is_folder(out: &Path) -> bool {
@@ -33,6 +33,8 @@ pub struct Folder {
     /// lowercase, since some disks think A and a are the same
     names: HashSet<String>,
     files: usize,
+    /// what the app's pictures and so on were called before they got short names in the store
+    pub before: HashMap<String, String>,
 }
 
 impl Folder {
@@ -53,7 +55,7 @@ impl Folder {
     pub fn new(to: &Path) -> Result<Folder, String> {
         let part = Self::free(to)?;
         fs::create_dir_all(&part).map_err(|e| format!("{}: {e}", part.display()))?;
-        Ok(Folder { part, to: to.into(), names: HashSet::new(), files: 0 })
+        Ok(Folder { part, to: to.into(), names: HashSet::new(), files: 0, before: HashMap::new() })
     }
 
     pub fn add(&mut self, name: &str, b: &[u8]) -> io::Result<()> {
@@ -126,6 +128,7 @@ pub fn copy(apks: &[impl Deref<Target = [u8]>], to: &mut Folder, step: usize) ->
         nth += 1;
         to.add(n, &b).map_err(|e| format!("{n:?}: {e}"))
     })?;
+    resources(apks, to)?;
     if crate::ASSETS.load(std::sync::atomic::Ordering::Relaxed) {
         // the code is what people come for, so that still gets saved
         if let Err(e) = crate::assets::save(apks, to, step + 1) {
@@ -145,6 +148,35 @@ pub fn copy(apks: &[impl Deref<Target = [u8]>], to: &mut Folder, step: usize) ->
                 println!("--source: {e}")
             }
         }
+    }
+    Ok(())
+}
+
+/// the manifest, layouts, texts and so on, as normal xml
+fn resources(apks: &[impl Deref<Target = [u8]>], to: &mut Folder) -> Result<(), String> {
+    let (mut there, mut tables, mut files) = (HashSet::new(), vec![], vec![]);
+    each(apks, &mut |n, size, head| {
+        there.insert(n.to_string());
+        // in short-named apps they don't have to end in .xml
+        size > 0 && (n == "resources.arsc" || (n.ends_with(".xml") || n.starts_with("res/") || n.starts_with("r/")) && crate::res::is_xml(&head()))
+    }, &mut |n, b| {
+        if n == "resources.arsc" { tables.push(b) } else { files.push((n.to_string(), b)) }
+        Ok(())
+    })?;
+    if tables.is_empty() && files.is_empty() {
+        return Ok(());
+    }
+    crate::also("unpacking its texts and layouts");
+    let (done, bad, before) = crate::res::unpack_all(&files, &tables.iter().map(|b| &b[..]).collect::<Vec<_>>(), &there);
+    to.before = before;
+    if !done.is_empty() {
+        println!("unpacked {} layouts, texts and settings", done.len());
+    }
+    if !bad.is_empty() {
+        println!("couldn't unpack {}{}", bad[..bad.len().min(3)].join(", "), if bad.len() > 3 { format!(" and {} more", bad.len() - 3) } else { String::new() });
+    }
+    for (n, x) in done {
+        to.add(&n, x.as_bytes()).map_err(|e| format!("{n:?}: {e}"))?;
     }
     Ok(())
 }

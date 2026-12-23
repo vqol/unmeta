@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <integer name="less">-7</integer>
+    <integer name="mask">0xff00</integer>
+    <integer name="most">2147483647</integer>
+</resources>

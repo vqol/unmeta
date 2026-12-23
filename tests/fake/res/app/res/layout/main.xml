@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:orientation="vertical"
+    android:id="@id/header"
+    android:padding="@dimen/gap"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content">
+    <TextView
+        android:textSize="13.37sp"
+        android:textStyle="bold|italic"
+        android:gravity="center"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:text="@string/app_name"
+        android:layout_weight="1.5"
+        app:mood="happy" />
+    <com.example.notes.Pad
+        style="@style/App"
+        android:layout_width="fill_parent"
+        android:layout_height="16dp"
+        android:background="?android:attr/selectableItemBackground"
+        android:hint="it\\'s &quot;here&quot;\nline 2"
+        app:edges="top|start"
+        app:size="4dp"
+        plain="yes" />
+</LinearLayout>

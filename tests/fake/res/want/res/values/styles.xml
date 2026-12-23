@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="App" parent="@android:style/Theme.Material.Light">
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:textColor">?android:attr/colorAccent</item>
+        <item name="android:gravity">end|center_vertical</item>
+        <item name="mood">sad</item>
+        <item name="size">?size</item>
+    </style>
+    <style name="App.Alone" parent="" />
+    <style name="App.Main" parent="@style/App">
+        <item name="android:windowBackground">@null</item>
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">12.5dp</item>
+        <item name="android:colorPrimary">@color/ink</item>
+        <item name="edges">both|start</item>
+    </style>
+</resources>

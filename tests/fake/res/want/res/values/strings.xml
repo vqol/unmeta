@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="alias">@string/app_name</string>
+    <string name="app_name">Notes</string>
+    <string name="args" formatted="false">%d of %d</string>
+    <string name="args2">%1$s has %2$d, 100%%</string>
+    <string name="asks">\?why? no @ or ? here</string>
+    <string name="at">\@home</string>
+    <string name="emoji">grüße 你好 😀</string>
+    <string name="empty"></string>
+    <string name="lines">one\ntwo\n\tthree</string>
+    <string name="number_text">123</string>
+    <string name="quotes">it\'s \"fine\" \\ ok</string>
+    <string name="spaces">"  two  spaces  "</string>
+    <string name="styled">a <b>bold <i>both</i></b> and <a href="https://example.com/?a=1&amp;b=2">link</a> &lt;end></string>
+    <string name="sync">Sync &amp; back up</string>
+</resources>
