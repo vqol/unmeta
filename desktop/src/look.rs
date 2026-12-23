@@ -1,5 +1,5 @@
-//! same look as the phone app: greys with a bit of the accent in them, big round shapes, clovers
-use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, FontFamily, FontId, Rect, Response, RichText, Sense, Ui};
+//! the look: greys with a bit of the accent in them, sizes for a mouse and not a thumb, the logo's blues where something matters
+use eframe::egui::{self, pos2, vec2, Color32, CornerRadius, FontFamily, FontId, Rect, Response, RichText, Sense, Stroke, Ui};
 use crate::engine::Step;
 use std::sync::Arc;
 
@@ -20,8 +20,45 @@ pub struct Look {
     pub bg: Color32,
     pub card: Color32,
     pub high: Color32,
+    /// behind the code. the quietest one, that's what gets read
+    pub code: Color32,
+    /// thin lines between things
+    pub line: Color32,
     pub ink: Color32,
     pub dim: Color32,
+    pub good: Color32,
+    pub bad: Color32,
+}
+
+/// phosphor icons (mit), only the ones in here are in the font. more = `pyftsubset Phosphor.ttf --unicodes=..`
+pub mod icon {
+    pub const HOME: char = '\u{e2c2}';
+    pub const PHONE: char = '\u{e1e0}';
+    pub const GEAR: char = '\u{e272}';
+    pub const FOLDER: char = '\u{e24a}';
+    pub const FOLDER_OPEN: char = '\u{e256}';
+    pub const OPEN: char = '\u{e25e}';
+    pub const FILE: char = '\u{e230}';
+    pub const CODE: char = '\u{e914}';
+    pub const TEXT: char = '\u{e23a}';
+    pub const IMAGE: char = '\u{ea24}';
+    pub const SOUND: char = '\u{ea20}';
+    pub const CUBE: char = '\u{e1da}';
+    pub const CHIP: char = '\u{e610}';
+    pub const DATA: char = '\u{e1de}';
+    pub const FIND: char = '\u{e30c}';
+    pub const CLOSE: char = '\u{e4f6}';
+    pub const SAVE: char = '\u{e20c}';
+    pub const UNLOCKED: char = '\u{e300}';
+    pub const LOCKED: char = '\u{e2fe}';
+    pub const CHECK: char = '\u{e184}';
+    pub const APP: char = '\u{e390}';
+    pub const ANDROID: char = '\u{e008}';
+    pub const RIGHT: char = '\u{e13a}';
+    pub const DOWN: char = '\u{e136}';
+    pub const UP: char = '\u{e13c}';
+    pub const NEWER: char = '\u{e4c0}';
+    pub const GONE: char = '\u{e704}';
 }
 
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -65,11 +102,15 @@ impl Look {
         Look {
             dark,
             accent,
-            bg: pick(t(0.30, 0.075), t(0.025, 0.985)),
-            card: pick(t(0.26, 0.125), t(0.06, 0.955)),
-            high: pick(t(0.24, 0.19), t(0.09, 0.915)),
-            ink: pick(t(0.04, 0.96), t(0.55, 0.14)),
-            dim: pick(t(0.12, 0.70), t(0.30, 0.40)),
+            bg: pick(t(0.42, 0.105), t(0.022, 0.965)),
+            card: pick(t(0.38, 0.145), t(0.0, 1.0)),
+            high: pick(t(0.34, 0.205), t(0.045, 0.925)),
+            code: pick(t(0.46, 0.075), t(0.0, 1.0)),
+            line: pick(t(0.32, 0.205), t(0.05, 0.885)),
+            ink: pick(t(0.04, 0.94), t(0.55, 0.14)),
+            dim: pick(t(0.16, 0.68), t(0.28, 0.42)),
+            good: pick(Color32::from_rgb(0x6f, 0xd3, 0x9a), Color32::from_rgb(0x1b, 0x7a, 0x46)),
+            bad: pick(Color32::from_rgb(0xff, 0x8f, 0x7a), Color32::from_rgb(0xb8, 0x33, 0x1c)),
         }
     }
 
@@ -80,10 +121,11 @@ impl Look {
         v.window_fill = self.card;
         v.selection.bg_fill = mix(self.accent, self.bg, 0.5);
         v.extreme_bg_color = self.card;
-        // text boxes sit in cards with 20 round corners and 8 of padding, so 12 follows the same curve
         for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
-            w.corner_radius = CornerRadius::same(12);
+            w.corner_radius = self.round(12);
         }
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, self.line);
+        v.selection.stroke.color = self.accent_text();
         ctx.set_visuals(v);
         ctx.style_mut(|s| {
             s.interaction.selectable_labels = false;
@@ -112,58 +154,137 @@ impl Look {
         RichText::new(s).font(self.bold_font(size)).color(self.ink)
     }
 
+    /// corners. 9 = a row, 12 = something you press or type in, 18 = a card
+    pub fn round(&self, n: u8) -> CornerRadius {
+        CornerRadius::same(n)
+    }
+
+    pub fn icon(&self, ui: &Ui, at: egui::Pos2, i: char, size: f32, c: Color32) {
+        ui.painter().text(at, egui::Align2::CENTER_CENTER, i, FontId::new(size, FontFamily::Name(ICONS.into())), c);
+    }
+
+    pub fn card(&self) -> egui::Frame {
+        egui::Frame::new().fill(self.card).stroke(Stroke::new(1.0_f32, self.line)).corner_radius(self.round(18)).inner_margin(egui::Margin::same(20))
+    }
+
     /// background for something you can press
-    fn press(&self, ui: &Ui, r: &Response, base: Color32) -> Color32 {
-        let t = ui.ctx().animate_bool(r.id, r.hovered() || r.has_focus()) * 0.08 + if r.is_pointer_button_down_on() { 0.08 } else { 0.0 };
+    pub fn press(&self, ui: &Ui, r: &Response, base: Color32) -> Color32 {
+        let t = ui.ctx().animate_bool(r.id, r.hovered() || r.has_focus()) * 0.07 + if r.is_pointer_button_down_on() { 0.07 } else { 0.0 };
         mix(base, self.ink, t)
+    }
+
+    /// a line around what the keyboard is on
+    pub fn ring(&self, ui: &Ui, r: Rect, resp: &Response, round: CornerRadius) {
+        if resp.has_focus() {
+            ui.painter().rect_stroke(r, round, Stroke::new(2.0_f32, self.accent_text()), egui::StrokeKind::Outside);
+        }
     }
 
     /// width 0 = as wide as the words
     pub fn button(&self, ui: &mut Ui, s: &str, main: bool, width: f32) -> Response {
+        self.push(ui, None, s, "", main, width)
+    }
+
+    /// keys = the shortcut for it, goes behind the words
+    pub fn push(&self, ui: &mut Ui, i: Option<char>, s: &str, keys: &str, main: bool, width: f32) -> Response {
         let color = if main { Color32::WHITE } else { self.ink };
-        let g = ui.painter().layout_no_wrap(s.into(), self.bold_font(16.0), color);
-        let (r, resp) = ui.allocate_exact_size(vec2(width.max(g.size().x + 48.0), 50.0), Sense::click());
-        ui.painter().rect_filled(r, CornerRadius::same(25), self.press(ui, &resp, if main { self.accent } else { self.high }));
-        ui.painter().galley(r.center() - g.size() / 2.0, g, color);
+        let g = ui.painter().layout_no_wrap(s.into(), self.bold_font(14.0), color);
+        let k = ui.painter().layout_no_wrap(keys.into(), self.font(12.0), color.gamma_multiply(0.75));
+        let (before, after) = (if i.is_some() { 24.0 } else { 0.0 }, if keys.is_empty() { 0.0 } else { k.size().x + 12.0 });
+        let inside = before + g.size().x + after;
+        let (r, resp) = ui.allocate_exact_size(vec2(width.max(inside + 32.0), 36.0), Sense::click());
+        let base = if main { self.accent } else { self.high };
+        ui.painter().rect_filled(r, self.round(12), self.press(ui, &resp, base));
+        self.ring(ui, r.expand(1.0), &resp, self.round(12));
+        let x = r.center().x - inside / 2.0;
+        if let Some(i) = i {
+            self.icon(ui, pos2(x + 8.0, r.center().y), i, 17.0, color);
+        }
+        ui.painter().galley(pos2(x + before, r.center().y - g.size().y / 2.0), g, color);
+        ui.painter().galley(pos2(x + inside - k.size().x, r.center().y - k.size().y / 2.0), k, color);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, s));
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
     /// just words you can press
     pub fn quiet(&self, ui: &mut Ui, s: &str) -> Response {
-        let g = ui.painter().layout_no_wrap(s.into(), self.font(15.0), self.dim);
-        let (r, resp) = ui.allocate_exact_size(g.size() + vec2(24.0, 16.0), Sense::click());
-        ui.painter().rect_filled(r, CornerRadius::same(16), self.press(ui, &resp, self.bg));
+        let g = ui.painter().layout_no_wrap(s.into(), self.font(14.0), self.dim);
+        let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 24.0, 32.0), Sense::click());
+        if resp.hovered() || resp.has_focus() {
+            ui.painter().rect_filled(r, self.round(12), self.press(ui, &resp, self.high));
+        }
+        self.ring(ui, r, &resp, self.round(12));
         ui.painter().galley(r.center() - g.size() / 2.0, g, self.dim);
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, s));
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
-    /// one line in the sidebar
+    /// a small round one with only an icon, name is for the tooltip and screen readers
+    pub fn small(&self, ui: &mut Ui, i: char, name: &str) -> Response {
+        let (r, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+        if resp.hovered() || resp.has_focus() {
+            ui.painter().rect_filled(r, self.round(9), self.press(ui, &resp, self.high));
+        }
+        self.icon(ui, r.center(), i, 15.0, if resp.hovered() { self.ink } else { self.dim });
+        self.ring(ui, r, &resp, self.round(9));
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
+        resp.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
+
+    /// one place to go in the strip on the left
+    pub fn place(&self, ui: &mut Ui, i: char, s: &str, on: bool) -> Response {
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
+        let c = if on { self.accent_text() } else if resp.hovered() || resp.has_focus() { self.ink } else { self.dim };
+        let back = Rect::from_center_size(r.center_top() + vec2(0.0, 16.0), vec2(44.0, 28.0));
+        if on || resp.hovered() || resp.has_focus() {
+            ui.painter().rect_filled(back, CornerRadius::same(14), if on { mix(self.bg, self.accent, 0.22) } else { self.high });
+        }
+        self.ring(ui, back, &resp, CornerRadius::same(14));
+        self.icon(ui, back.center(), i, 20.0, c);
+        ui.painter().text(pos2(r.center().x, r.top() + 40.0), egui::Align2::CENTER_CENTER, s, self.font(11.5), c);
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, s));
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
+
+    /// a word about how something went
+    pub fn chip(&self, ui: &mut Ui, i: char, s: &str, c: Color32) -> Response {
+        let g = ui.painter().layout_no_wrap(s.into(), self.bold_font(12.0), c);
+        let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 32.0, 22.0), Sense::hover());
+        ui.painter().rect_filled(r, CornerRadius::same(11), mix(self.bg, c, 0.14));
+        self.icon(ui, pos2(r.left() + 14.0, r.center().y), i, 13.0, c);
+        ui.painter().galley(pos2(r.left() + 24.0, r.center().y - g.size().y / 2.0), g, c);
+        resp
+    }
+
+    /// one line in a list
     pub fn row(&self, ui: &mut Ui, s: &str, on: bool) -> Response {
-        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
-        ui.painter().rect_filled(r, CornerRadius::same(20), self.press(ui, &resp, if on { self.high } else { self.bg }));
-        let mut job = egui::text::LayoutJob::simple_singleline(s.into(), if on { self.bold_font(15.0) } else { self.font(15.0) }, self.ink);
-        job.wrap = egui::text::TextWrapping::truncate_at_width(r.width() - 26.0);
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
+        if on || resp.hovered() || resp.has_focus() {
+            ui.painter().rect_filled(r, self.round(12), self.press(ui, &resp, self.high));
+        }
+        self.ring(ui, r, &resp, self.round(12));
+        let mut job = egui::text::LayoutJob::simple_singleline(s.into(), if on { self.bold_font(14.0) } else { self.font(14.0) }, self.ink);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(r.width() - 24.0);
         let g = ui.fonts(|f| f.layout_job(job));
-        ui.painter().galley(pos2(r.left() + 13.0, r.center().y - g.size().y / 2.0), g, self.ink);
+        ui.painter().galley(pos2(r.left() + 12.0, r.center().y - g.size().y / 2.0), g, self.ink);
         resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, s));
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
     /// one of a few, all visible
     pub fn choice(&self, ui: &mut Ui, names: &[&str], now: &mut usize) {
-        let (all, me) = ui.allocate_exact_size(vec2(ui.available_width().min(420.0), 48.0), Sense::hover());
-        ui.painter().rect_filled(all, CornerRadius::same(24), self.high);
-        let w = (all.width() - 8.0) / names.len() as f32;
+        let (all, me) = ui.allocate_exact_size(vec2(ui.available_width().min(360.0), 36.0), Sense::hover());
+        ui.painter().rect_filled(all, self.round(12), self.high);
+        let w = (all.width() - 6.0) / names.len() as f32;
         for (i, s) in names.iter().enumerate() {
-            let r = Rect::from_min_size(all.min + vec2(4.0 + w * i as f32, 4.0), vec2(w, 40.0));
+            let r = Rect::from_min_size(all.min + vec2(3.0 + w * i as f32, 3.0), vec2(w, 30.0));
             // not ui.id(), that one's the same in every card
             let resp = ui.interact(r, me.id.with(i), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
             resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, i == *now, *s));
             let on = i == *now;
-            ui.painter().rect_filled(r, CornerRadius::same(20), self.press(ui, &resp, if on { self.accent } else { self.high }));
-            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, s, if on { self.bold_font(15.0) } else { self.font(15.0) }, if on { Color32::WHITE } else { self.ink });
+            ui.painter().rect_filled(r, self.round(9), self.press(ui, &resp, if on { self.accent } else { self.high }));
+            self.ring(ui, r, &resp, self.round(9));
+            ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, s, if on { self.bold_font(14.0) } else { self.font(14.0) }, if on { Color32::WHITE } else { self.ink });
             if resp.clicked() {
                 *now = i;
             }
@@ -175,14 +296,14 @@ impl Look {
             ui.spacing_mut().item_spacing.x = 8.0;
             for (i, (name, [r, g, b])) in ACCENTS.iter().enumerate() {
                 let c = Color32::from_rgb(*r, *g, *b);
-                let (r, resp) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::click());
+                let (r, resp) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::click());
                 // the picked one turns into a clover
                 let t = ui.ctx().animate_bool(resp.id.with("on"), i == *now);
                 let grow = ui.ctx().animate_bool(resp.id, resp.hovered() || resp.has_focus()) * 1.5;
                 let mut m = egui::Mesh::default();
-                clover(&mut m, r.center(), 16.0 + 4.0 * t + grow, 0.0, 0.16 * t, c);
+                clover(&mut m, r.center(), 12.0 + 4.0 * t + grow, 0.0, 0.16 * t, c);
                 ui.painter().add(m);
-                ui.painter().circle_filled(r.center(), 4.5 * t, Color32::WHITE);
+                ui.painter().circle_filled(r.center(), 3.5 * t, Color32::WHITE);
                 resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, i == *now, *name));
                 if resp.on_hover_text(*name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     *now = i;

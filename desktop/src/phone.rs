@@ -162,13 +162,13 @@ impl Page {
         let ctx = ui.ctx().clone();
         let copying = self.now.lock().unwrap().copying.clone();
         ui.add_space(4.0);
-        ui.label(l.bold("From a phone", 32.0));
+        ui.label(l.bold("From a phone", 22.0));
         ui.add_space(14.0);
         if let Some((app, n, all)) = copying {
             card(ui, l, |ui| {
-                ui.label(l.bold(&format!("Copying {app}"), 22.0));
+                ui.label(l.bold(&format!("Copying {app}"), 16.0));
                 let mb = |n: u64| n / 1_000_000;
-                ui.label(l.text(&if all > 0 { format!("{} of {} MB", mb(n), mb(all)) } else { format!("{} MB", mb(n)) }, 15.0).color(l.dim));
+                ui.label(l.text(&if all > 0 { format!("{} of {} MB", mb(n), mb(all)) } else { format!("{} MB", mb(n)) }, 14.0).color(l.dim));
                 ui.add_space(12.0);
                 let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
                 ui.painter().rect_filled(r, CornerRadius::same(4), l.high);
@@ -187,8 +187,8 @@ impl Page {
         };
         if let Some(e) = broken {
             return card(ui, l, |ui| {
-                ui.label(l.bold("Can't look for phones", 18.0));
-                ui.label(l.text(&crate::engine::sentence(&e), 14.5).color(l.dim));
+                ui.label(l.bold("Can't look for phones", 16.0));
+                ui.label(l.text(&crate::engine::sentence(&e), 14.0).color(l.dim));
             });
         }
         if let Some(at) = phones.as_ref().and_then(|p| self.now.lock().unwrap().joined.take_if(|a| p.iter().any(|p| p.serial == *a))) {
@@ -201,10 +201,10 @@ impl Page {
             self.on = on.clone();
         }
         card(ui, l, |ui| match phones.as_deref() {
-            None => drop(ui.label(l.text("Looking for phones…", 15.0).color(l.dim))),
+            None => drop(ui.label(l.text("Looking for phones…", 14.0).color(l.dim))),
             Some([]) => {
-                ui.label(l.bold("No phone here yet", 18.0));
-                ui.label(l.text("Plug in an Android phone. It needs USB debugging: open its settings, about phone, tap the build number 7 times. After that it's in developer options.", 14.5).color(l.dim));
+                ui.label(l.bold("No phone here yet", 16.0));
+                ui.label(l.text("Plug in an Android phone. It needs USB debugging: open its settings, about phone, tap the build number 7 times. After that it's in developer options.", 14.0).color(l.dim));
             }
             Some(all) => for p in all {
                 let name = if p.name == p.serial { p.name.clone() } else { format!("{}, {}", p.name, p.serial) };
@@ -214,8 +214,8 @@ impl Page {
                         self.last = None;
                     },
                     Some(w) => {
-                        ui.label(l.bold(&name, 15.0));
-                        ui.label(l.text(&crate::engine::sentence(w), 14.5).color(l.dim));
+                        ui.label(l.bold(&name, 14.0));
+                        ui.label(l.text(&crate::engine::sentence(w), 14.0).color(l.dim));
                     }
                 }
             },
@@ -237,17 +237,17 @@ impl Page {
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 ui.add_space(13.0);
-                                ui.label(l.text(&name, 15.0).color(l.dim)).on_hover_text("Plug it in, or turn on wireless debugging on it");
+                                ui.label(l.text(&name, 14.0).color(l.dim)).on_hover_text("Plug it in, or turn on wireless debugging on it");
                             });
                         }
                     }
                 }
             });
         }
-        let field = |ui: &mut Ui, s: &mut String, hint: &str, w: f32| ui.add(egui::TextEdit::singleline(s).hint_text(egui::RichText::new(hint).color(l.dim)).font(l.font(15.0)).margin(egui::Margin::symmetric(14, 11)).background_color(l.high).desired_width(w));
+        let field = |ui: &mut Ui, s: &mut String, hint: &str, w: f32| ui.add(egui::TextEdit::singleline(s).hint_text(egui::RichText::new(hint).color(l.dim)).font(l.font(15.0)).margin(egui::Margin::symmetric(12, 8)).background_color(l.high).desired_width(w));
         // with one already here this only takes up room
-        egui::CollapsingHeader::new(l.text("Over wifi", 15.0).color(l.dim)).id_salt("wifi").default_open(false).open(phones.as_ref().is_some_and(|p| p.is_empty()).then_some(true)).show_unindented(ui, |ui| card(ui, l, |ui| {
-            ui.label(l.text("On the phone: developer options, wireless debugging. The first time, tap \"pair with code\" and put in both. After that only the address, without a code.", 14.5).color(l.dim));
+        egui::CollapsingHeader::new(l.text("Over wifi", 14.0).color(l.dim)).id_salt("wifi").default_open(false).open(phones.as_ref().is_some_and(|p| p.is_empty()).then_some(true)).show_unindented(ui, |ui| card(ui, l, |ui| {
+            ui.label(l.text("On the phone: developer options, wireless debugging. The first time, tap \"pair with code\" and put in both. After that only the address, without a code.", 14.0).color(l.dim));
             ui.add_space(10.0);
             ui.horizontal_wrapped(|ui| {
                 let a = field(ui, &mut self.address, "192.168.1.5:37000", 220.0);
@@ -260,7 +260,7 @@ impl Page {
             });
         }));
         if !note.is_empty() {
-            ui.label(l.text(&note, 15.0).color(l.accent_text()));
+            ui.label(l.text(&note, 14.0).color(l.accent_text()));
         }
         ui.add_space(10.0);
         match (on, apps) {
@@ -274,9 +274,9 @@ impl Page {
                     }
                 }
             }
-            (Some(on), Some((from, Err(e)))) if from == on => drop(ui.label(l.text(&crate::engine::sentence(&e), 15.0).color(l.dim))),
-            (Some(_), _) => drop(ui.label(l.text("Asking what's installed…", 15.0).color(l.dim))),
-            _ if phones.is_some_and(|p| p.iter().filter(|p| p.wait.is_none()).count() > 1) => drop(ui.label(l.text("Which one? Click it.", 15.0).color(l.dim))),
+            (Some(on), Some((from, Err(e)))) if from == on => drop(ui.label(l.text(&crate::engine::sentence(&e), 14.0).color(l.dim))),
+            (Some(_), _) => drop(ui.label(l.text("Asking what's installed…", 14.0).color(l.dim))),
+            _ if phones.is_some_and(|p| p.iter().filter(|p| p.wait.is_none()).count() > 1) => drop(ui.label(l.text("Which one? Click it.", 14.0).color(l.dim))),
             _ => {}
         }
         ui.add_space(24.0);
@@ -290,7 +290,7 @@ fn picked(all: &[Phone], on: Option<&str>) -> Option<String> {
 }
 
 fn card(ui: &mut Ui, l: Look, body: impl FnOnce(&mut Ui)) {
-    egui::Frame::new().fill(l.card).corner_radius(28.0).inner_margin(egui::Margin::symmetric(22, 18)).show(ui, |ui| {
+    l.card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         body(ui);
     });
