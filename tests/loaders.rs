@@ -780,6 +780,30 @@ fn looks_at_any_apk() {
     }
 }
 
+/// the emulator is only for what's locked. when it can't do it, the rest of the app still comes out, and nothing pretends to be the metadata
+#[test]
+fn folder_without_the_metadata() {
+    let (d, apk, _) = fake_apk("not_the_metadata", "31");
+    // a loader that does nothing with it
+    let (from, to) = (apk("normal"), d.join("stuck.apk"));
+    let py = "import zipfile,sys\na=zipfile.ZipFile(sys.argv[1]); b=zipfile.ZipFile(sys.argv[2],'w')\nfor i in a.infolist():\n    d=a.read(i)\n    b.writestr(i.filename, bytes(x^(n*n>>3&255) for n,x in enumerate(d)) if i.filename.endswith('.dat') else d)\nb.write(sys.argv[3],'res/x.xml')\nb.writestr('classes.dex',b'dex\\n035\\0'+bytes(200))";
+    let xml = d.join("x.xml");
+    // <a/>, packed
+    let words: [u32; 25] = [0x80003, 100, 0x1c0001, 36, 1, 0, 0x100, 32, 0, 0, 0x610101, 0x100102, 36, 1, u32::MAX, u32::MAX, 0, 0x140014, 0, 0, 0x100103, 24, 1, u32::MAX, u32::MAX];
+    let mut b: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    b.extend([u32::MAX, 0].iter().flat_map(|w| w.to_le_bytes()));
+    b[4] = b.len() as u8;
+    fs::write(&xml, &b).unwrap();
+    sh("python3", &["-I".into(), "-c".into(), py.into(), from, to.display().to_string(), xml.display().to_string()]);
+    let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).arg(&to).arg(d.join("got")).arg("--ui").output().unwrap();
+    let said = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success() && said.contains("global-metadata.dat stays locked: ") && said.contains("@left 1\n"), "{said}");
+    let read = |p: &str| fs::read(d.join("got").join(p)).unwrap_or_else(|e| panic!("{p}: {e}\n{said}"));
+    assert_eq!(String::from_utf8(read("res/x.xml")).unwrap(), "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<a />\n");
+    assert!(read("lib/arm64-v8a/libil2cpp.so") == fs::read(d.join("libO2.so")).unwrap());
+    assert!(!d.join("got/assets/bin/Data/Managed/Metadata/global-metadata.dat").exists());
+}
+
 #[test]
 fn bad_apks_say_why() {
     let (d, apk, _) = fake_apk("bad_apk", "31");

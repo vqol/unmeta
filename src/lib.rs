@@ -511,6 +511,13 @@ pub fn run(mut args: Vec<String>) {
         }
     }
     let last = last.1;
+    // that one stays locked, but everything else in the app was never the problem
+    if folder && !apks.is_empty() {
+        println!("global-metadata.dat stays locked: {last}{gave_up}");
+        let (_, left) = unlock::run(&apks, path, true, verbose).unwrap_or_else(|e| die(e));
+        read_out(path);
+        return println!("ok, saved everything that isn't locked, {left} still locked in {:.2}s -> {out}", t0.elapsed().as_secs_f32());
+    }
     if (packed || container.is_some()) && elf::u32at(&meta, 0) != layout::MAGIC {
         let tag = container.map_or(String::new(), |c| format!(" (magic \"{c}\")"));
         die(format!(
