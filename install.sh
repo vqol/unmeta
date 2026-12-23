@@ -644,7 +644,7 @@ open=; [ "$os" = Darwin ] && [ -t 0 ] && [ ! $yes ] && ask "installed. open it n
 leave
 printf '\n%s✓%s unmeta is installed' "$green" "$off"
 echo; echo "  app       $(echo "$app" | sed "s|^$HOME|~|")"
-echo "  command   unmeta game.apk out"
+echo "  command   unmeta app.apk out"
 [ ${#there[@]} = 0 ] || { l=$(printf ', %s' "${there[@]}"); echo "  had it    ${l#, }"; }
 # adb was here already? then there can be phones it knows
 case " ${there[*]-} " in *" adb "*)

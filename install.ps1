@@ -215,7 +215,7 @@ function Install-Unmeta([bool]$small, [string]$here) {
     }
     Write-Host ''; Write-Host '  unmeta is installed' -ForegroundColor Cyan; Write-Host ''
     Write-Host '  app       unmeta, in the start menu'
-    Write-Host '  command   unmeta game.apk out'
+    Write-Host '  command   unmeta app.apk out'
     if ($there.Count) { Write-Host "  had it    $($there -join ', ')" }
     # adb was here already? then there can be phones it knows
     if ($there -contains 'adb') {

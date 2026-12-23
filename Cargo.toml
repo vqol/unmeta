@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/vqol/unmeta"
-description = "Recovers encrypted IL2CPP metadata by letting the game decrypt it in an emulator"
+description = "Opens any android app: its code, and the files it keeps encrypted, unlocked"
 
 [dependencies]
 aes = "0.8"

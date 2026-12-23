@@ -4,6 +4,18 @@
 
 </div>
 
+**unmeta opens android apps. any of them, not just games.** give it an apk and you get a folder with what's inside: the code, and the files the
+app keeps encrypted, unlocked. it finds the key by itself.
+
+| your app is | what you get |
+|---|---|
+| a normal app (java or kotlin) | its code as `.java`, and its encrypted files when the key is somewhere in the app |
+| react native, flutter, .net, anything with scripts in it | the same, plus its scripts, bundles and libraries |
+| made with unity | the encrypted metadata, every class and method with where its code is, and `.cs` files |
+| made with cocos or godot | its encrypted scripts and packs |
+
+unity gets the most words further down because it's the weird one. everything else goes the short way.
+
 ## get it
 
 mac and linux, in a terminal:
@@ -44,7 +56,7 @@ is missing, nothing else needs that. run the same line again to update, the app 
 
 <img src="assets/app.png" width="880" alt="the desktop app, showing the unlocked scripts of a game">
 
-<sub>a made-up game. everything with a blue dot was encrypted a second ago.</sub>
+<sub>a made-up app. everything with a blue dot was encrypted a second ago.</sub>
 
 </div>
 
@@ -52,10 +64,10 @@ is missing, nothing else needs that. run the same line again to update, the app 
 |---|---|---|
 | says what an app is made with and which files are locked | finds the way in by itself, and checks every file before it says it's done | folders, tabs, search, code colors, raw bytes and pictures. save it all when you're happy |
 
-there's a **phone app** too. `android/build.sh` makes an app that lists what you've got installed. tap one, it unlocks it right there and you can look through the files. no root. tried on a virtual phone with fake games so far.
+there's a **phone app** too. `android/build.sh` makes an app that lists what you've got installed. tap one, it unlocks it right there and you can look through the files. no root. tried on a virtual phone with fake apps so far.
 
 > [!NOTE]
-> **the phone app is limited.** it unlocks and shows files, but phones are slower, so stubborn games can run out of time there. real source code (`--source`) and pictures, models and sounds (`--assets`) are only in the desktop one. big or tricky game? use the desktop one.
+> **the phone app is limited.** it unlocks and shows files, but phones are slower, so stubborn apps can run out of time there. real source code (`--source`) and pictures, models and sounds (`--assets`) are only in the desktop one. big or tricky app? use the desktop one.
 
 ## one promise
 
@@ -66,32 +78,32 @@ there's a **phone app** too. `android/build.sh` makes an app that lists what you
 ## in the terminal
 
 ```
-# just the unity metadata
-unmeta game.apk out.dat
-
-# not unity? you get a zip with every file it could unlock
-unmeta game.apk out.zip
+# just look: what it's made with, and which files in it are encrypted
+unmeta app.apk
 
 # a folder with all the code the app runs, unlocked. add --readable to also get it as text
-unmeta game.apk folder
-
-# same, plus its pictures, 3d models, sounds and texts
-unmeta game.apk folder --assets
+unmeta app.apk folder
 
 # same, plus code you can really read: .java files, and .cs for unity
-unmeta game.apk folder --source
+unmeta app.apk folder --source
 
-# just look: what it's made with, and which files in it are encrypted
-unmeta any.apk
+# same, plus its pictures, 3d models, sounds and texts
+unmeta app.apk folder --assets
 
-# a split game, any order
-unmeta base.apk split_config.arm64_v8a.apk out.dat
+# only the files it unlocked, in a zip
+unmeta app.apk out.zip
+
+# an app that comes in pieces, any order
+unmeta base.apk split_config.arm64_v8a.apk folder
 
 # straight off your phone: list what's on it, then open one
 unmeta adb apps
-unmeta adb com.some.game out
+unmeta adb com.some.app folder
 
-# or if you already have the two files
+# unity: just the metadata
+unmeta game.apk out.dat
+
+# unity, and you already have the two files
 unmeta libil2cpp.so global-metadata.dat out.dat
 ```
 
@@ -126,11 +138,11 @@ flowchart LR
     E -->|no| G[nothing saved,<br>and it says why]
 ```
 
-most unity games on android and quest encrypt `global-metadata.dat`, so Il2CppDumper chokes on it, and every other tool wants a
-hand-written decryptor per game. unmeta doesn't crack anything. it lets the game decrypt its own file and copies the result.
+**why unity is different:** most unity games on android and quest encrypt `global-metadata.dat`, so Il2CppDumper chokes on it, and every other tool wants a
+hand-written decryptor per game. for those unmeta doesn't crack anything, it lets the game decrypt its own file and copies the result.
 
 <details>
-<summary><b>unity, step by step</b></summary>
+<summary><b>only for unity, step by step</b></summary>
 <br>
 
 1. **find.rs** ranks funcs that decrypt in a loop (xor or hardware aes), plus whoever calls them
@@ -220,8 +232,8 @@ no game files needed, it makes its own clean metadata, hides it a bunch of ways,
 
 ## what it's for
 
-modding, research and security work on games you're allowed to look at. what's ok depends on where you live and the
-game's terms, that part's on you. please don't put game files in issues, the `-v` log is enough.
+modding, research and security work on apps you're allowed to look at. what's ok depends on where you live and the
+app's terms, that part's on you. please don't put app files in issues, the `-v` log is enough.
 
 ## license
 
