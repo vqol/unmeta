@@ -8,3 +8,5 @@ target/
 *.dat
 /samples/
 CLAUDE.md
+# made up, not a real app
+!tests/fake/res/*.apk
