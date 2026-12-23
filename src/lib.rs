@@ -20,12 +20,14 @@ mod proof;
 mod res;
 mod schema;
 mod scouts;
+mod sign;
 mod smali;
 pub mod sound;
 mod source;
 mod threads;
 mod unlock;
 pub mod update;
+mod zip;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::{fs, process::exit, sync::Mutex, time::Instant};

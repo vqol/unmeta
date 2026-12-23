@@ -14,13 +14,13 @@ const MAX: usize = 1 << 30;
 /// for everything we read out of one apk, else it can list the same huge file 65535 times
 const MAX_TOTAL: usize = 4 << 30;
 
-struct Entry<'a> {
-    name: &'a [u8],
-    method: usize,
-    crc: u32,
+pub struct Entry<'a> {
+    pub name: &'a [u8],
+    pub method: usize,
+    pub crc: u32,
     /// packed bytes
-    data: &'a [u8],
-    size: usize,
+    pub data: &'a [u8],
+    pub size: usize,
 }
 
 fn u16at(b: &[u8], o: usize) -> usize {
@@ -36,7 +36,7 @@ pub fn is_app(b: &[u8]) -> bool {
     is_zip(b) || b.starts_with(b"GDPC")
 }
 
-fn entries(b: &[u8]) -> Option<Vec<Entry<'_>>> {
+pub fn entries(b: &[u8]) -> Option<Vec<Entry<'_>>> {
     // the end record is last, but there can be a comment behind it, and that can hold a fake end record. the real one's
     // file list sits right where it says
     let end = (b.len().saturating_sub(22 + 0xffff)..=b.len().checked_sub(22)?).rev().find(|&i| {
@@ -65,7 +65,7 @@ pub fn crc32(b: &[u8]) -> u32 {
     !b.iter().fold(!0, |c, x| (c >> 8) ^ table[((c ^ *x as u32) & 0xff) as usize])
 }
 
-fn unpack<'a>(e: &Entry<'a>, total: &mut usize) -> Result<Cow<'a, [u8]>, String> {
+pub fn unpack<'a>(e: &Entry<'a>, total: &mut usize) -> Result<Cow<'a, [u8]>, String> {
     let name = String::from_utf8_lossy(e.name);
     *total += e.size;
     if *total > MAX_TOTAL {

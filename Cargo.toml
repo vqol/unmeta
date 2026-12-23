@@ -9,6 +9,8 @@ description = "Opens any android app: its code, and the files it keeps encrypted
 [dependencies]
 aes = "0.8"
 des = "0.8"
+# only for the key that `unmeta build` signs with
+getrandom = "0.3"
 lzma-rs = "0.3"
 md-5 = "0.10"
 memmap2 = "0.9"
