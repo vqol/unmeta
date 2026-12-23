@@ -48,7 +48,6 @@ impl Step {
 
 #[derive(Clone, Default)]
 pub struct Run {
-    pub log: String,
     made: String,
     error: Option<String>,
     /// (kind of file, how many)
@@ -108,11 +107,8 @@ pub fn sentence(s: &str) -> String {
 impl Run {
     fn line(&mut self, l: &str) {
         let Some(l) = l.strip_prefix('@') else {
-            self.log += l;
-            self.log += "\n";
-            match l.strip_prefix("error: ") {
-                Some(e) => self.error = Some(e.into()),
-                None => {}
+            if let Some(e) = l.strip_prefix("error: ") {
+                self.error = Some(e.into());
             }
             return;
         };
@@ -253,12 +249,21 @@ fn gently(exe: std::path::PathBuf) -> Command {
 /// dropping it stops it
 pub struct Engine {
     run: Arc<Mutex<Run>>,
+    /// every line it said. it can get long, so it isn't in the run, that one gets copied for every frame
+    log: Arc<Mutex<Vec<String>>>,
     child: Arc<Mutex<Option<Child>>>,
 }
 
 impl Engine {
     pub fn start(args: Vec<String>, hide: String, ctx: egui::Context) -> Engine {
         let run = Arc::new(Mutex::new(Run::default()));
+        let log = Arc::new(Mutex::new(vec![]));
+        let said = |run: &Mutex<Run>, log: &Mutex<Vec<String>>, l: String| {
+            run.lock().unwrap().line(&l);
+            if !l.starts_with('@') {
+                log.lock().unwrap().push(l);
+            }
+        };
         let mut c = gently(std::env::current_exe().unwrap_or("unmeta-app".into()));
         c.arg(FLAG).args(args).arg("--ui").env(crate::temp::HOLD, crate::temp::lock()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
@@ -267,11 +272,11 @@ impl Engine {
             Ok(mut p) => {
                 let (out, err) = (p.stdout.take(), p.stderr.take());
                 let child = Arc::new(Mutex::new(Some(p)));
-                let (r, c) = (run.clone(), child.clone());
+                let (r, c, log) = (run.clone(), child.clone(), log.clone());
                 std::thread::spawn(move || {
                     let read = |b: Option<Box<dyn std::io::Read + Send>>| {
                         for l in b.into_iter().flat_map(|b| BufReader::new(b).lines().map_while(Result::ok)) {
-                            r.lock().unwrap().line(&l.replace(&hide, "it"));
+                            said(&r, &log, l.replace(&hide, "it"));
                             ctx.request_repaint();
                         }
                     };
@@ -288,13 +293,17 @@ impl Engine {
                 child
             }
             Err(e) => {
-                let mut r = run.lock().unwrap();
-                r.line(&format!("error: couldn't start the engine: {e}"));
-                r.ok = Some(false);
+                said(&run, &log, format!("error: couldn't start the engine: {e}"));
+                run.lock().unwrap().ok = Some(false);
                 Arc::default()
             }
         };
-        Engine { run, child }
+        Engine { run, log, child }
+    }
+
+    /// line by line. it can't say anything new while somebody holds on to this
+    pub fn log(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.log.lock().unwrap()
     }
 
     pub fn state(&self, unlocking: bool) -> State {

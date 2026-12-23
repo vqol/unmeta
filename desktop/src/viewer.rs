@@ -7,6 +7,9 @@ use eframe::egui::{self, pos2, vec2, Align, Color32, FontId, Layout, Rect, RichT
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+use std::time::Duration;
 
 /// more than this of one file doesn't get loaded
 const MOST: u64 = 64 << 20;
@@ -18,10 +21,16 @@ const STEP: f32 = 12.0;
 const LINE: f32 = 20.0;
 /// a file bigger than this only gets searched when enter gets pressed, or every letter typed would hang
 const QUICK: usize = 4 << 20;
+/// how long to wait for something before saying that it takes a bit
+pub const BLINK: Duration = Duration::from_millis(40);
 
 pub struct Viewer {
     root: PathBuf,
-    all: Vec<(String, u64)>,
+    all: Arc<Vec<(String, u64)>>,
+    /// good places to start
+    best: Vec<usize>,
+    /// tabs that are still being read
+    coming: Vec<(String, Receiver<Doc>)>,
     /// the ones that were locked
     got: HashSet<String>,
     tree: Dir,
@@ -74,6 +83,8 @@ enum Kind {
     Text(Vec<(usize, usize)>, usize),
     Hex,
     Image(egui::TextureHandle),
+    /// still reading it
+    Coming,
 }
 
 fn fill(d: &Dir, path: &str, deep: usize, open: Option<&HashSet<String>>, out: &mut Vec<Row>) {
@@ -283,7 +294,12 @@ impl Doc {
         };
         let model = Model::new(name, &bytes, bytes.len() as u64 == total, beside);
         let sound = Sound::new(name, &bytes, bytes.len() as u64 == total, ctx);
-        Doc { name: name.into(), bytes, total, kind, model, sound, raw: false, hit: None, jump: None, missed: false, hits: vec![] }
+        Doc { bytes, kind, model, sound, ..Doc::empty(name, total) }
+    }
+
+    /// for as long as it's still being read
+    fn empty(name: &str, total: u64) -> Doc {
+        Doc { name: name.into(), bytes: vec![], total, kind: Kind::Coming, model: None, sound: None, raw: false, hit: None, jump: None, missed: false, hits: vec![] }
     }
 
     fn row_at(&self, at: usize) -> usize {
@@ -334,6 +350,7 @@ impl Doc {
         }
         match &self.kind {
             Kind::Image(t) => format!("Picture  ·  {} × {}", t.size()[0], t.size()[1]),
+            Kind::Coming => "Opening".into(),
             Kind::Hex => "Raw bytes".into(),
             Kind::Text(rows, _) => {
                 let name = match ext {
@@ -368,6 +385,10 @@ impl Doc {
                 }
             }
             ui.painter().image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            return;
+        }
+        if let Kind::Coming = self.kind {
+            ui.centered_and_justified(|ui| ui.label(l.text("Opening it", 13.0).color(l.dim)));
             return;
         }
         let font = FontId::monospace(13.0);
@@ -453,15 +474,16 @@ impl Doc {
 
 impl Viewer {
     /// got = the names of the ones that were locked
-    pub fn new(root: PathBuf, all: &[(String, u64)], got: &[String], ctx: &egui::Context) -> Viewer {
+    pub fn new(root: PathBuf, all: Vec<(String, u64)>, got: &[String], ctx: &egui::Context) -> Viewer {
         // "global-metadata.dat v31" is just the file
         let got: HashSet<String> = got.iter().map(|g| if g.starts_with("global-metadata.dat v") { "global-metadata.dat".into() } else { g.clone() }).collect();
-        let mut v = Viewer { root, all: all.to_vec(), got, tree: tree(all.iter().enumerate().map(|(i, f)| (i, &f.0[..]))), open: HashSet::new(), filter: String::new(), rows: vec![], tabs: vec![], on: 0, find: String::new(), show_it: false, search: false };
+        let mut v = Viewer { root, got, tree: tree(all.iter().enumerate().map(|(i, f)| (i, &f.0[..]))), all: Arc::new(all), best: vec![], coming: vec![], open: HashSet::new(), filter: String::new(), rows: vec![], tabs: vec![], on: 0, find: String::new(), show_it: false, search: false };
         // start with something worth looking at
         let first = v.all.iter().position(|f| f.0 == "dump.cs").or_else(|| v.all.iter().position(|f| v.unlocked(&f.0)));
         if let Some(i) = first {
             v.open(i, ctx);
         }
+        v.best = v.good();
         v.refresh();
         v
     }
@@ -481,47 +503,74 @@ impl Viewer {
         }
     }
 
-    /// a file that another one talks about. only ones that came out of the app, whatever the name says
-    fn beside(&self, from: &str, to: &str) -> Option<Vec<u8>> {
-        let i = beside(&self.all, from, to)?;
-        let mut b = vec![];
-        std::fs::File::open(self.root.join(&self.all[i].0)).ok()?.take(MOST).read_to_end(&mut b).ok()?;
-        (b.len() as u64 == self.all[i].1).then_some(b)
-    }
-
     fn open(&mut self, i: usize, ctx: &egui::Context) {
         // its folders open too, so it's in the tree when the search is over
         for (at, _) in self.all[i].0.match_indices('/') {
             self.open.insert(self.all[i].0[..at].into());
         }
-        let (name, total) = &self.all[i];
-        if let Some(on) = self.tabs.iter().position(|t| t.name == *name) {
+        let (name, total) = self.all[i].clone();
+        if let Some(on) = self.tabs.iter().position(|t| t.name == name) {
             self.on = on;
             return;
         }
-        let mut b = vec![];
-        let read = std::fs::File::open(self.root.join(name)).and_then(|f| f.take(MOST).read_to_end(&mut b));
-        let doc = match read {
-            Ok(_) => Doc::new(name, b, *total, ctx, &|to| self.beside(name, to)),
-            Err(e) => Doc::new(name, format!("couldn't open it: {e}").into_bytes(), 0, ctx, &|_| None),
-        };
-        self.add(doc);
+        let (root, all) = (self.root.clone(), self.all.clone());
+        self.load(name.clone(), total, ctx, move |ctx| {
+            let read = |name: &str| {
+                let mut b = vec![];
+                std::fs::File::open(root.join(name)).and_then(|f| f.take(MOST).read_to_end(&mut b)).map(|_| b)
+            };
+            // a file that another one talks about. only ones that came out of the app, whatever the name says
+            let near = |to: &str| {
+                let (name, total) = &all[beside(&all, &name, to)?];
+                read(name).ok().filter(|b| b.len() as u64 == *total)
+            };
+            match read(&name) {
+                Ok(b) => Doc::new(&name, b, total, ctx, &near),
+                Err(e) => Doc::new(&name, format!("couldn't open it: {e}").into_bytes(), 0, ctx, &|_| None),
+            }
+        });
     }
 
-    fn add(&mut self, d: Doc) {
+    /// in a new tab. a big one takes seconds, so that's on a thread
+    fn load(&mut self, name: String, total: u64, ctx: &egui::Context, read: impl FnOnce(&egui::Context) -> Doc + Send + 'static) {
         if self.tabs.len() == TABS {
             self.tabs.remove(0);
         }
-        self.tabs.push(d);
+        self.tabs.push(Doc::empty(&name, total));
         self.on = self.tabs.len() - 1;
+        let ((tx, rx), ctx) = (channel(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(read(&ctx));
+            ctx.request_repaint();
+        });
+        self.coming.retain(|c| c.0 != name); // closed and opened again
+        self.coming.push((name, rx));
+        self.arrived(BLINK);
     }
 
-    pub fn log(&mut self, log: &str, ctx: &egui::Context) {
+    /// puts what's done reading where it belongs. nobody waits for one that got closed
+    fn arrived(&mut self, wait: Duration) {
+        let mut left = wait;
+        for (name, rx) in std::mem::take(&mut self.coming).into_iter().rev() {
+            let Some(t) = self.tabs.iter_mut().find(|t| t.name == name) else { continue };
+            match rx.recv_timeout(std::mem::take(&mut left)) {
+                Ok(d) => *t = d,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => self.coming.push((name, rx)),
+                // the thread's gone without an answer
+                Err(_) => (t.kind, t.model) = (Kind::Hex, Some(Err("something in it broke the viewer".into()))),
+            }
+        }
+        self.coming.reverse();
+    }
+
+    pub fn log(&mut self, log: String, ctx: &egui::Context) {
         self.tabs.retain(|t| t.name != "unmeta.log");
-        self.add(Doc::new("unmeta.log", log.as_bytes().to_vec(), log.len() as u64, ctx, &|_| None));
+        let n = log.len() as u64;
+        self.load("unmeta.log".into(), n, ctx, move |ctx| Doc::new("unmeta.log", log.into_bytes(), n, ctx, &|_| None));
     }
 
     pub fn show(&mut self, ui: &mut Ui, l: Look) {
+        self.arrived(Duration::ZERO);
         let ctrl = |ui: &Ui, k| ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, k));
         if ctrl(ui, egui::Key::P) {
             self.search = true;
@@ -549,11 +598,11 @@ impl Viewer {
     /// what's open, in one line at the bottom
     fn about(&mut self, ui: &mut Ui, l: Look) {
         let Some(t) = self.tabs.get(self.on) else {
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.label(l.text(&format!("{} files", self.all.len()), 12.0).color(l.dim)));
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.label(l.text(&format!("{} file{}", self.all.len(), if self.all.len() == 1 { "" } else { "s" }), 12.0).color(l.dim)));
             return;
         };
         let has = |n: String| self.all.iter().any(|f| f.0 == n);
-        let big = if t.total > t.bytes.len() as u64 { format!("{}, this is the first {}", size(t.total), size(t.bytes.len() as u64)) } else { size(t.total) };
+        let big = if t.total > t.bytes.len() as u64 && !matches!(t.kind, Kind::Coming) { format!("{}, this is the first {}", size(t.total), size(t.bytes.len() as u64)) } else { size(t.total) };
         let why = if let Some(Err(e)) = &t.model { e } else if !matches!(t.kind, Kind::Hex) || matches!((&t.model, t.raw), (Some(Ok(_)), false)) || t.sound.is_some() && !t.raw { "" } else if !t.name.ends_with(".dex") { "This isn't text, so these are its raw bytes" } else if has(format!("{}.txt", t.name)) { "The readable one is right next to it" } else { "Turn on readable code in settings to read this" };
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(l.text(&format!("{}  ·  {big}", t.kind()), 12.0).color(l.dim));
@@ -667,8 +716,8 @@ impl Viewer {
         }
     }
 
-    /// nothing's open yet: files most people came for
-    fn start(&mut self, ui: &mut Ui, l: Look) {
+    /// files most people came for
+    fn good(&self) -> Vec<usize> {
         let good = |n: &str| {
             let last = n.rsplit('/').next().unwrap_or(n);
             match last {
@@ -683,15 +732,19 @@ impl Viewer {
         };
         let mut best: Vec<(usize, usize, usize)> = self.all.iter().enumerate().map(|(i, f)| (good(&f.0), f.0.len(), i)).filter(|x| x.0 < 9).collect();
         best.sort();
-        best.truncate(5);
+        best.into_iter().take(5).map(|b| b.2).collect()
+    }
+
+    /// nothing's open yet
+    fn start(&mut self, ui: &mut Ui, l: Look) {
         let (all, wide) = (ui.available_rect_before_wrap(), 420.0f32.min(ui.available_width() - 32.0));
-        let high = best.len() as f32 * 44.0 + 120.0;
+        let high = self.best.len() as f32 * 44.0 + 120.0;
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_center_size(all.center(), vec2(wide, high))));
         ui.spacing_mut().item_spacing.y = 2.0;
-        ui.label(l.bold(if best.is_empty() { "Pick a file on the left" } else { "Good places to start" }, 16.0));
+        ui.label(l.bold(if self.best.is_empty() { "Pick a file on the left" } else { "Good places to start" }, 16.0));
         ui.add_space(8.0);
         let mut click = None;
-        for (_, _, i) in best {
+        for &i in &self.best {
             let name = &self.all[i].0;
             let (dir, last) = name.rsplit_once('/').unwrap_or(("", name));
             let (r, resp) = ui.allocate_exact_size(vec2(wide, 42.0), Sense::click());
@@ -898,6 +951,38 @@ mod tests {
         fill(&t, "", 0, None, &mut r);
         assert_eq!((0..6).map(|i| around(&r, i)).collect::<Vec<_>>(), [None, Some((1..4, 0)), Some((2..3, 1)), Some((1..4, 0)), None, None]);
         assert_eq!([&b"  \tx"[..], b"  \n", b"", b"x"].map(indent), [Some(6), None, None, Some(0)]);
+    }
+
+    #[test]
+    fn a_slow_file_gets_its_tab_later() {
+        let d = std::env::temp_dir().join(format!("unmeta-test-{}-viewer", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a.txt"), "hello").unwrap();
+        let ctx = egui::Context::default();
+        let mut v = Viewer::new(d.clone(), vec![("a.txt".into(), 5), ("gone.txt".into(), 5)], &[], &ctx);
+        v.open(0, &ctx);
+        v.open(1, &ctx);
+        let (tx, rx) = channel::<()>();
+        v.load("slow".into(), 9, &ctx, move |ctx| {
+            let _ = rx.recv();
+            Doc::new("slow", b"done".to_vec(), 4, ctx, &|_| None)
+        });
+        assert!(matches!(v.tabs[2].kind, Kind::Coming) && v.on == 2);
+        v.load("bad".into(), 9, &ctx, |_| panic!("this one's on purpose"));
+        while v.coming.len() > 1 {
+            v.arrived(Duration::from_millis(20));
+        }
+        assert_eq!(v.tabs[0].bytes, b"hello");
+        assert!(v.tabs[1].bytes.starts_with(b"couldn't open it"));
+        assert!(matches!(v.tabs[2].kind, Kind::Coming));
+        assert!(matches!(v.tabs[3].model, Some(Err(_))));
+        // the ones around it can move or go away in the meantime
+        v.close(0);
+        drop(tx);
+        v.arrived(Duration::from_secs(5));
+        assert_eq!(v.tabs[1].bytes, b"done");
+        assert!(v.coming.is_empty() && v.tabs.len() == 3);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

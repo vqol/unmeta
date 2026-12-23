@@ -18,6 +18,7 @@ use engine::Engine;
 use inside::Inside;
 use look::{icon, Look, ACCENTS};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use unmeta::update;
 use viewer::Viewer;
@@ -169,9 +170,11 @@ struct App {
     mark: egui::TextureHandle,
     /// where the engine puts the folder til it gets saved somewhere
     out: PathBuf,
-    /// what's in there, biggest first
-    inside: Vec<(String, u64)>,
+    /// how big all of that is
+    size: u64,
     viewer: Option<Viewer>,
+    /// that one, while it's still reading the folder
+    coming: Option<Receiver<(u64, Viewer, String)>>,
     any_locked: bool,
     /// what github said about a newer version. None = didn't ask, or no answer yet
     newest: Newest,
@@ -231,8 +234,9 @@ impl App {
             steps: look::Steps::default(),
             mark: cc.egui_ctx.load_texture("mark", pixels, egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear))),
             out: temp::home().join("code"),
-            inside: vec![],
+            size: 0,
             viewer: None,
+            coming: None,
             any_locked: true,
             newest: Newest::default(),
             parts: Arc::default(),
@@ -293,8 +297,8 @@ impl App {
 
     fn clean(&mut self) {
         self.engine = None; // or it'd still be writing
-        self.inside.clear();
-        self.viewer = None;
+        self.size = 0;
+        (self.viewer, self.coming) = (None, None);
         let _ = std::fs::remove_dir_all(&self.out);
         let _ = std::fs::remove_dir_all(self.out.with_extension("part"));
     }
@@ -323,6 +327,10 @@ impl App {
         self.note.clear();
         self.saved = None;
         self.engine = Some(Engine::start(args, self.out.display().to_string(), ctx.clone()));
+    }
+
+    fn log_text(&self) -> String {
+        self.engine.as_ref().map_or(String::new(), |e| e.log().join("\n"))
     }
 
     fn name(&self) -> String {
@@ -626,12 +634,26 @@ impl App {
     /// it worked. a short bit about it, and then all the room is for the files
     fn done(&mut self, ui: &mut Ui, run: &engine::Run) {
         let (l, ctx) = (self.look, ui.ctx().clone());
-        if self.inside.is_empty() {
-            self.inside = files_in(&self.out).unwrap_or_default();
+        if self.viewer.is_none() {
+            let rx = self.coming.get_or_insert_with(|| {
+                let ((tx, rx), out, got, ctx) = (channel(), self.out.clone(), run.got.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    let (all, bad) = files_in(&out).map_or_else(|e| (vec![], format!("Couldn't list the files: {e}")), |a| (a, String::new()));
+                    let _ = tx.send((all.iter().map(|f| f.1).sum(), Viewer::new(out, all, &got, &ctx), bad));
+                    ctx.request_repaint();
+                });
+                rx
+            });
+            // most are there right away, then nobody needs to see that it was waiting
+            let Ok((size, v, bad)) = rx.recv_timeout(viewer::BLINK) else {
+                ui.centered_and_justified(|ui| ui.label(l.text("Making a list of the files", 14.0).color(l.dim)));
+                return;
+            };
+            (self.size, self.viewer, self.coming, self.note) = (size, Some(v), None, bad);
         }
-        let mut v = self.viewer.take().unwrap_or_else(|| Viewer::new(self.out.clone(), &self.inside, &run.got, &ctx));
+        let Some(mut v) = self.viewer.take() else { return };
         self.remember(run, engine::State::Done);
-        let (head, sub) = run.words(engine::State::Done, self.any_locked, self.inside.iter().map(|x| x.1).sum());
+        let (head, sub) = run.words(engine::State::Done, self.any_locked, self.size);
         egui::Frame::new().inner_margin(egui::Margin::symmetric(4, 0)).show(ui, |ui| ui.horizontal(|ui| {
             ui.set_height(48.0);
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -647,7 +669,7 @@ impl App {
                     self.save(&ctx);
                 }
                 if l.quiet(ui, "Log").clicked() {
-                    v.log(&run.log, &ctx);
+                    v.log(self.log_text(), &ctx);
                 }
                 if let Some(p) = self.saved.as_ref().filter(|_| l.quiet(ui, "Show it").clicked()) {
                     browse(&p.display().to_string());
@@ -697,7 +719,7 @@ impl App {
             self.any_locked = !run.locked.is_empty();
         }
         self.remember(&run, state);
-        let (head, mut sub) = run.words(state, self.any_locked, self.inside.iter().map(|x| x.1).sum());
+        let (head, mut sub) = run.words(state, self.any_locked, self.size);
         // the whole path is right above, the name says enough
         for f in &self.files {
             sub = sub.replace(&f.display().to_string(), &f.file_name().map_or("it".into(), |n| n.to_string_lossy()));
@@ -758,7 +780,7 @@ impl App {
                             self.unlock(&[], &ctx);
                         }
                         if b(ui, "Copy log", false) {
-                            ctx.copy_text(format!("unmeta log for {}\n{}", self.name(), run.log));
+                            ctx.copy_text(format!("unmeta log for {}\n{}", self.name(), self.log_text()));
                             self.note = "Copied".into();
                         }
                     }
@@ -814,13 +836,27 @@ impl App {
             }
         }
         ui.add_space(12.0);
-        if l.quiet(ui, if self.log { "Hide log" } else { "Show log" }).clicked() {
-            self.log = !self.log;
-        }
+        ui.horizontal(|ui| {
+            if l.quiet(ui, if self.log { "Hide log" } else { "Show log" }).clicked() {
+                self.log = !self.log;
+            }
+            if self.log && l.quiet(ui, "Copy it").clicked() {
+                ctx.copy_text(self.log_text());
+            }
+        });
         if self.log {
             l.card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.add(egui::Label::new(RichText::new(&run.log).monospace().size(12.5).color(l.dim)).selectable(true).wrap());
+                let Some(e) = &self.engine else { return };
+                let log = e.log();
+                ui.spacing_mut().item_spacing.y = 0.0;
+                // only the lines that can be seen get drawn
+                egui::ScrollArea::both().max_height(340.0).min_scrolled_height(340.0).auto_shrink([false, true]).stick_to_bottom(true).show_rows(ui, 18.0, log.len(), |ui, rows| for s in &log[rows] {
+                    ui.horizontal(|ui| {
+                        ui.set_height(18.0);
+                        ui.add(egui::Label::new(RichText::new(s).monospace().size(12.5).color(l.dim)).selectable(true).extend());
+                    });
+                });
             });
         }
         ui.add_space(24.0);
