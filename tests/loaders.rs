@@ -237,9 +237,21 @@ fn getters_that_disagree() {
 /// the only getter for a section takes off one layer and leaves the other one to whoever called it. nothing in these sections could tell
 #[test]
 fn getter_opens_it_halfway() {
-    for (k, how, opt) in [8, 24].into_iter().flat_map(|k| ["-DBEHIND=1", "-DBEHIND=2"].into_iter().flat_map(move |h| ["-O2", "-Os", "-O0"].map(|o| (k, h, o)))) {
-        let said = getters("halfway", "31", opt, &[how, &format!("-DHIDE={k}")]).0.map(|b| b.len()).expect_err(&format!("section {k} {how} {opt} is half open and it saved a file"));
+    for (k, how, opt) in [8, 24].into_iter().flat_map(|k| (1..=6).flat_map(move |h| ["-O2", "-Os", "-O0"].map(|o| (k, h, o)))) {
+        let said = getters("halfway", "31", opt, &[&format!("-DBEHIND={how}"), &format!("-DHIDE={k}")]).0.map(|b| b.len()).expect_err(&format!("section {k} BEHIND={how} {opt} is half open and it saved a file"));
         assert!(said.contains("nothing in the game opens"), "{said}");
+    }
+}
+
+/// the loader opens everything, but one section is only halfway there til somebody asks for it
+#[test]
+fn getter_for_the_last_layer() {
+    for (k, how, opt) in [8, 24].into_iter().flat_map(|k| (1..=2).flat_map(move |h| ["-O2", "-Os", "-O0"].map(|o| (k, h, o)))) {
+        let (got, want) = getters("last_layer", "31", opt, &["-DEAGER", "-DSKIP=2", &format!("-DLATER={k}"), &format!("-DHOW={how}")]);
+        match got {
+            Ok(b) => assert!(b == want, "section {k} HOW={how} {opt} is half open and it saved a file"),
+            Err(said) => assert!(said.contains("say different things") || said.contains("nothing in the game opens"), "{said}"),
+        }
     }
 }
 

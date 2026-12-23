@@ -78,6 +78,8 @@ struct Bits {
     /// which call read this byte of the file last
     seen: Vec<u32>,
     call: u32,
+    /// when this call has to be done
+    until: Instant,
     /// how many different ones this call read
     fresh: u64,
     /// the last bytes it read in a row, from where to where in the file
@@ -85,6 +87,16 @@ struct Bits {
     /// nothing was read since the last write
     wrote: bool,
     outs: Vec<Stream>,
+    /// what the loader opened already
+    opened: Vec<Stream>,
+}
+
+impl Bits {
+    /// what it just wrote counts too, for a second layer on top. and so does what the loader did, that can need one more
+    fn origin(&self, at: u64) -> Option<(u64, u64)> {
+        let o = self.outs.iter().chain(&self.opened).find(|o| (o.dst..o.dst + o.len).contains(&at))?;
+        Some((o.off + at - o.dst, o.dst + o.len - at))
+    }
 }
 
 /// how many of those we follow at once
@@ -201,9 +213,7 @@ impl State {
     fn bit_read(&mut self, at: u64, n: u64) {
         let origin = self.origin(at);
         let Some(b) = &mut self.bits else { return };
-        // reading what it just wrote counts too, for a second layer on top
-        let origin = origin.or_else(|| b.outs.iter().find(|o| (o.dst..o.dst + o.len).contains(&at)).map(|o| (o.off + at - o.dst, o.dst + o.len - at)));
-        let Some((off, left)) = origin else { return };
+        let Some((off, left)) = origin.or_else(|| b.origin(at)) else { return };
         let end = off + n.min(left);
         for x in b.seen.get_mut(off as usize..end as usize).unwrap_or(&mut []) {
             b.fresh += (*x != b.call) as u64;
@@ -231,7 +241,7 @@ impl State {
             }
             return;
         }
-        let off = origin.map_or(b.run.0, |o| o.0);
+        let off = origin.or_else(|| b.origin(at)).map_or(b.run.0, |o| o.0);
         let fine = new && read(off);
         b.outs.retain(|o| !(o.dst..o.dst + o.len).contains(&at));
         if fine {
@@ -775,8 +785,6 @@ pub struct Emu<'a> {
     /// where the loader left the file, for calling getters after it
     copies: Vec<Copy>,
     files: Vec<u64>,
-    /// and what it opened already
-    opened: Vec<Stream>,
 }
 
 fn er(x: unicorn_engine::uc_error) -> String {
@@ -850,7 +858,7 @@ impl<'a> Emu<'a> {
             .map_err(er)?;
         scout.get_data_mut().libs = e.libs.iter().map(|l| (l.name.clone(), l.exports.clone())).collect();
         let regs = scout.context_init().map_err(er)?;
-        let mut m = Emu { scout, e, meta, regs, saved: HashMap::new(), heap: HEAP, imports: vec![], copies: vec![], files: vec![], opened: vec![] };
+        let mut m = Emu { scout, e, meta, regs, saved: HashMap::new(), heap: HEAP, imports: vec![], copies: vec![], files: vec![] };
         m.boot()?;
         Ok(m)
     }
@@ -954,7 +962,7 @@ impl<'a> Emu<'a> {
         self.rewind()?;
         let s = self.scout.get_data_mut();
         (s.scouting, s.shortcut) = (false, shortcut);
-        s.bits = Some(Bits { seen: vec![0; self.meta.len()], call: 1, fresh: 0, run: (0, 0), wrote: true, outs: vec![] });
+        s.bits = Some(Bits { seen: vec![0; self.meta.len()], call: 1, until: deadline, fresh: 0, run: (0, 0), wrote: true, outs: vec![], opened: vec![] });
         self.scout.add_mem_hook(HookType::MEM_WRITE, 1, 0, |uc, _, at, n, _| {
             if !(STACK..STACK + STACK_SZ).contains(&at) {
                 uc.get_data_mut().bit_write(at, n as u64);
@@ -974,8 +982,10 @@ impl<'a> Emu<'a> {
         let s = self.scout.get_data_mut();
         s.shortcut = false;
         (self.copies, self.files) = (s.copies.iter().filter(|c| c.old.is_none()).cloned().collect(), s.files.clone());
-        self.opened = s.bits.as_mut().map_or(vec![], |b| std::mem::take(&mut b.outs));
-        let opened = self.opened.iter().filter_map(|o| Some((o.off as usize, self.scout.mem_read_as_vec(o.dst, o.len.min(self.meta.len() as u64 - o.off) as usize).ok()?))).collect();
+        if let Some(b) = &mut s.bits {
+            b.opened = std::mem::take(&mut b.outs);
+        }
+        let opened = self.scout.get_data().bits.iter().flat_map(|b| &b.opened).filter_map(|o| self.part(o.dst, o.off, o.len)).collect();
         self.save()?;
         Ok(opened)
     }
@@ -986,24 +996,32 @@ impl<'a> Emu<'a> {
         self.rewind()?;
         if let Some(b) = &mut self.scout.get_data_mut().bits {
             b.call += 1;
+            b.until = Instant::now() + std::time::Duration::from_micros(2_000_000 + self.meta.len() as u64);
             (b.fresh, b.run, b.wrote) = (0, (0, 0), true);
             b.outs.clear();
         }
         let (at, room) = if room_first { (R::X1, R::X0) } else { (R::X0, R::X1) };
         self.scout.reg_write(at, i).map_err(er)?;
         self.scout.reg_write(room, ROOM).map_err(er)?;
-        let end = self.scout.emu_start(LOAD_BASE + entry, DONE, 2_000_000 + self.meta.len() as u64, 0);
+        // no time limit from unicorn, that one sleeps for longer than most of these run
+        let end = self.scout.emu_start(LOAD_BASE + entry, DONE, 0, 0);
         if end.is_err() || self.scout.reg_read(R::PC) != Ok(DONE) {
             return Ok(None);
         }
         let back = self.scout.reg_read(R::X0).map_err(er)?;
         let s = self.scout.get_data();
-        let outs = s.bits.as_ref().map_or(&[][..], |b| &b.outs);
+        let outs = s.bits.iter().flat_map(|b| b.outs.iter().chain(&b.opened));
         let hit = [back, ROOM].into_iter().find_map(|p| {
             let copies = s.copies[self.copies.len()..].iter().filter(|c| c.old.is_none());
-            outs.iter().chain(&self.opened).map(|o| (o.dst, o.off, o.len)).chain(copies.map(|c| (c.dst, c.off, c.len))).find(|o| (o.0..o.0 + o.2).contains(&p))
+            outs.clone().map(|o| (o.dst, o.off, o.len)).chain(copies.map(|c| (c.dst, c.off, c.len))).find(|o| (o.0..o.0 + o.2).contains(&p))
         });
-        Ok(hit.and_then(|(dst, off, len)| Some((off as usize, self.scout.mem_read_as_vec(dst, len.min(self.meta.len() as u64 - off) as usize).ok()?))))
+        Ok(hit.and_then(|(dst, off, len)| self.part(dst, off, len)))
+    }
+
+    /// reads one opened part, never more of it than the file has
+    fn part(&self, dst: u64, off: u64, len: u64) -> Option<(usize, Vec<u8>)> {
+        let n = len.min((self.meta.len() as u64).saturating_sub(off)) as usize;
+        Some((off as usize, self.scout.mem_read_as_vec(dst, n).ok()?)).filter(|_| n > 0)
     }
 
     /// inner = what came out of the file on an earlier run, treat that like it's the file
@@ -1140,7 +1158,7 @@ fn hooks(uc: &mut Unicorn<State>) -> Result<(), String> {
         let s = uc.get_data_mut();
         s.blocks += 1;
         s.ticks += 1;
-        if s.blocks % (1 << 14) == 0 && s.asked.is_some() && !s.scouting && crate::due() == Some(3) {
+        if s.blocks % (1 << 14) == 0 && s.asked.is_some() && !s.scouting && s.bits.as_ref().is_none_or(|b| b.call == 1) && crate::due() == Some(3) {
             let n = s.blocks as f32 / 1e6;
             crate::at(3, unlocked(uc), format_args!("running the game's own loader, {n:.1} million steps so far"));
         }
@@ -1155,7 +1173,7 @@ fn hooks(uc: &mut Unicorn<State>) -> Result<(), String> {
             return;
         }
         // a getter that goes on forever
-        if s.bits.as_ref().is_some_and(|b| b.call > 1 && s.blocks > GETTER_BLOCKS + b.fresh * 1000) {
+        if s.bits.as_ref().is_some_and(|b| b.call > 1 && (s.blocks > GETTER_BLOCKS + b.fresh * 1000 || s.blocks % 1024 == 0 && Instant::now() > b.until)) {
             let _ = uc.emu_stop();
             return;
         }

@@ -12,6 +12,8 @@ type Sections = [(&'static str, usize, usize)];
 
 /// numbers in a row that gave nothing new before we stop. more than there are sections, some of those are empty
 const MISSES: usize = 64;
+/// all getters together can't give out more than this many times the file. a mean one could fill up the memory
+const MOST: usize = 16;
 
 /// Err = how far it got, and why it isn't saving anything
 pub fn ask(e: &Elf, meta: &[u8], loader: u64, shortcut: bool, stop: Instant) -> Result<Solved, (usize, String)> {
@@ -20,21 +22,39 @@ pub fn ask(e: &Elf, meta: &[u8], loader: u64, shortcut: bool, stop: Instant) -> 
     let mut emu = Emu::new(e, meta).map_err(broke)?;
     let mut bits = emu.stay(loader, shortcut, stop).map_err(broke)?;
     let mut getters = vec![];
+    let mixing = crate::find::mixing(e);
     for (n, &(f, _)) in e.funcs.iter().enumerate() {
-        crate::at(3, n as f32 / e.funcs.len() as f32, format_args!("asking function {} of {} for its part", n + 1, e.funcs.len()));
+        crate::at(3, n as f32 / e.funcs.len() as f32 / 2.0, format_args!("asking function {} of {} for its part", n + 1, e.funcs.len()));
         if Instant::now() > stop {
             return Err((if getters.is_empty() { 0 } else { 4 }, slow().1));
         }
-        // some start counting at 1, and not every number has something
-        for (i, room_first) in [1, 0, 3].into_iter().flat_map(|i| [(i, false), (i, true)]) {
+        // some start counting at 1, and not every number has something. one that's only for a single section has to get the right one
+        let most = if mixing[n] { MISSES as u64 } else { 4 };
+        for (i, room_first) in [1, 0].into_iter().chain(2..most).flat_map(|i| [(i, false), (i, true)]) {
             if emu.get(f, i, room_first).map_err(broke)?.is_some() {
                 getters.push((f, room_first));
                 break;
             }
         }
     }
+    // still locked: the file itself, and what somebody would decrypt some more
+    let mut locked = vec![(0, meta.to_vec())];
     let half = crate::find::halfway(e, &getters.iter().map(|g| g.0).collect::<Vec<_>>());
-    let (half, getters): (Vec<_>, Vec<_>) = getters.into_iter().partition(|g| half.contains(&g.0));
+    let mut all = |bits: &mut Vec<Bit>, secs: &Sections| -> Result<(), (usize, String)> {
+        let mut size = 0;
+        for (n, &g) in getters.iter().enumerate() {
+            let part = if secs.is_empty() { 0.0 } else { n as f32 / getters.len() as f32 };
+            // one can take a while, so say every number it gets asked
+            let say = |i: u64| crate::at(3, 0.5 + part / 2.0, format_args!("getting all of its parts out of function {} of {}, number {i}", n + 1, getters.len()));
+            let got = walk(&mut emu, g, secs, meta.len(), stop, &say).map_err(broke)?.ok_or_else(slow)?;
+            size += got.iter().map(|b| b.1.len()).sum::<usize>();
+            if size > meta.len() * MOST {
+                return Err((4, "the game's own funcs give out way more than the file has, that can't be right".to_string()));
+            }
+            if half.contains(&g.0) { &mut locked } else { &mut *bits }.extend(got);
+        }
+        Ok(())
+    };
     let header = |bits: &[Bit]| {
         let all = bits.iter().filter(|b| b.0 == 0).map(|b| &b.1[..]);
         [meta].into_iter().chain(all).find_map(|b| Some((layout::sections(b, meta.len())?, b.to_vec())))
@@ -42,23 +62,11 @@ pub fn ask(e: &Elf, meta: &[u8], loader: u64, shortcut: bool, stop: Instant) -> 
     let mut top = header(&bits);
     if top.is_none() {
         // maybe there's a getter for that too
-        for &g in &getters {
-            bits.extend(walk(&mut emu, g, &[], meta.len(), stop).map_err(broke)?.ok_or_else(slow)?);
-        }
+        all(&mut bits, &[])?;
         top = header(&bits);
     }
     let (secs, top) = top.ok_or((0, "no getter opens the header".to_string()))?;
-    let mut all = |getters: &[(u64, bool)]| -> Result<Vec<Bit>, (usize, String)> {
-        let mut v = vec![];
-        for &g in getters {
-            v.extend(walk(&mut emu, g, &secs, meta.len(), stop).map_err(broke)?.ok_or_else(slow)?);
-        }
-        Ok(v)
-    };
-    bits.extend(all(&getters)?);
-    // still locked: the file itself, and what somebody would decrypt some more
-    let mut locked = all(&half)?;
-    locked.push((0, meta.to_vec()));
+    all(&mut bits, &secs)?;
 
     // what every section is, and how many bytes at its end nobody opened
     let mut have: Vec<Option<(&[u8], usize)>> = vec![None; secs.len()];
@@ -92,8 +100,8 @@ pub fn ask(e: &Elf, meta: &[u8], loader: u64, shortcut: bool, stop: Instant) -> 
     }
     let end = secs.iter().filter(|s| s.2 > 0).map(|s| s.1 + s.2).max().unwrap_or(0);
     // between sections there's nothing, so that stays 0
-    let mut file = vec![0; end.next_multiple_of(4)];
     let first = crate::elf::u32at(&top, 8) as usize;
+    let mut file = vec![0; end.max(first).next_multiple_of(4)];
     file[..first].copy_from_slice(&top[..first]);
     for (&(_, o, _), (b, _)) in secs.iter().zip(&have).filter_map(|(s, h)| Some((s, h.as_ref()?))) {
         file[o..o + b.len()].copy_from_slice(b);
@@ -114,16 +122,17 @@ pub fn ask(e: &Elf, meta: &[u8], loader: u64, shortcut: bool, stop: Instant) -> 
 }
 
 /// everything one getter opens. None = ran out of time
-fn walk(emu: &mut Emu, (f, room_first): (u64, bool), secs: &Sections, len: usize, stop: Instant) -> Result<Option<Vec<Bit>>, String> {
+fn walk(emu: &mut Emu, (f, room_first): (u64, bool), secs: &Sections, len: usize, stop: Instant, say: &dyn Fn(u64)) -> Result<Option<Vec<Bit>>, String> {
     let mut got: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
     // opens one section (or the whole file) in small steps: where that starts, how far we are, where it ends
     let mut home: Option<(usize, usize, usize)> = None;
     let mut last: Option<(usize, usize)> = None;
-    let (mut i, mut missed, mut jumped) = (0, 0, false);
+    let (mut i, mut missed, mut jumped, mut size) = (0, 0, false, 0);
     while missed <= MISSES {
         if Instant::now() > stop {
             return Ok(None);
         }
+        say(i);
         let hit = emu.get(f, i, room_first)?;
         i += 1;
         missed += 1;
@@ -150,8 +159,14 @@ fn walk(emu: &mut Emu, (f, room_first): (u64, bool), secs: &Sections, len: usize
         match got.get(&o) {
             Some(x) if *x != b => return Ok(Some(vec![])), // can't trust that one
             Some(_) => continue,
-            None => got.insert(o, b),
+            None => {
+                size += b.len();
+                got.insert(o, b)
+            }
         };
+        if size > len * 2 {
+            return Ok(Some(vec![])); // more than there is
+        }
         let Some((_, at, end)) = &mut home else {
             missed = if secs.iter().any(|s| s.1 == o && s.2 > 0) { 0 } else { missed };
             continue;

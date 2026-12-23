@@ -6,6 +6,9 @@ int main(int c, char **v) { static u8 file[1 << 20], out[1 << 20]; void *f = fop
   int fputc(int, void *), fclose(void *); u8 *hdr = file, *b = file;
 #else
 static u8 *hdr, *made[64];
+#ifndef SKIP
+#define SKIP 2
+#endif
 #endif
 #define AT(k) ((u32 *)hdr)[2 + (k) * STEP]
 #define LEN(k) ((u32 *)hdr)[3 + (k) * STEP]
@@ -19,6 +22,9 @@ static u8 *hdr, *made[64];
   for (u32 k = 0; k < COUNT; k++) for (u32 i = 0; i < LEN(k); i++) out[AT(k) + i] = b[AT(k) + i] ^ K(k, i);
 #ifdef HALF
   for (u32 k = 0; k < COUNT; k++) for (u32 i = 0; i < LEN(k); i++) out[AT(k) + i] ^= (u8)(i * 3 + 1);
+#endif
+#ifdef LATER
+  for (u32 i = 0; i < LEN(LATER); i++) out[AT(LATER) + i] ^= (u8)(i * 3 + 1);
 #endif
 #ifdef SMALL
   for (u32 i = 0, s = 0; i < LEN(2); i++) { out[AT(2) + i] = b[AT(2) + i] ^ SMALL_K(s, i - s); if (!b[AT(2) + i]) s = i + 1; }
@@ -42,7 +48,7 @@ NI int init(void) {
   u8 *h = malloc(HDR); for (u32 i = 0; i < HDR; i++) h[i] = m[i] ^ KEY(i); hdr = h;
 #endif
 #ifdef EAGER   // all but the strings right away
-  for (u32 k = 0; k < COUNT; k++) if (k != 2) section(k);
+  for (u32 k = 0; k < COUNT; k++) if (k != SKIP) section(k);
 #endif
   return 1; }
 // two that are no help: one only copies, one makes something else out of it
@@ -72,13 +78,35 @@ NI u8 *half(u32 k) { if (k >= COUNT || !LEN(k)) return 0; u32 n = LEN(k); u8 *o 
 #ifdef BEHIND   // the outer layer of the HIDEth section needs more than a number, so nobody can ask for that one
 NI u8 *inner(void) { u32 n = LEN(HIDE); u8 *o = malloc(n), *b = g + AT(HIDE); for (u32 i = 0; i < n; i++) o[i] = b[i] ^ (u8)(i * 3 + 1); return o; }
 NI void undo(u8 *o, int n) { for (int i = 0; i < n; i++) o[i] ^= K(HIDE, i); }
-NI u8 *outer(int a, int b, int c, u32 *how) { u8 *o = inner(); int n = how[7];
+NI u8 *middle(int a, int b, int c, u32 *how) { u8 *o = inner(); how[6]++; return o; }
+void (*volatile later)(u8 *, int) = undo;
+NI u8 *outer(int a, int b, int c, u32 *how) {
+#if BEHIND == 5
+  u8 *o = middle(a, b, c, how); int n = how[7];
+#else
+  u8 *o = inner(); int n = how[7];
+#endif
 #if BEHIND == 2
   undo(o, n);
+#elif BEHIND == 3   // not everybody uses xor
+  for (int i = 0; i < n; i++) o[i] -= K(HIDE, i);
+#elif BEHIND == 4
+  later(o, n);
+#elif BEHIND == 6   // no loop, one row is small enough
+  *(u64 *)o ^= *(u64 *)how;
 #else
   for (int i = 0; i < n; i++) o[i] ^= K(HIDE, i);
 #endif
   return o; }
+#endif
+#ifdef LATER   // init opens everything, but the LATERth section has one more layer that only comes off when somebody asks
+NI u8 *rest(u32 k) { if (k != LATER) return 0; u32 n = LEN(k); u8 *b = made[k];
+#if HOW == 2
+  u8 *o = b;
+#else
+  u8 *o = malloc(n);
+#endif
+  for (u32 i = 0; i < n; i++) o[i] = b[i] ^ (u8)(i * 3 + 1); return o; }
 #endif
 #ifdef WRONG   // same but with a key for something else
 NI u8 *wrong(u32 k) { if (k >= COUNT || !LEN(k)) return 0; u32 n = LEN(k); u8 *o = malloc(n), *b = g + AT(k); for (u32 i = 0; i < n; i++) o[i] = b[i] ^ (u8)(i * 3 + 1); return o; }

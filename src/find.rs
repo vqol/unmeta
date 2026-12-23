@@ -9,7 +9,7 @@ struct Func {
     /// same without the mix
     copies: usize,
     calls: Vec<usize>,
-    /// calls and loops that mix, in the order they're in. None = a loop
+    /// calls and what could be decrypting, in the order they're in. None = the second one
     steps: Vec<Option<usize>>,
 }
 
@@ -55,19 +55,45 @@ pub fn candidates(e: &Elf, max: usize) -> (Vec<u64>, usize) {
     (out, good)
 }
 
-/// getters that somebody calls and then decrypts some more, so what they give out is only halfway
+/// could it be decrypting something, itself or one call further down? one for every func
+fn mixes(fs: &[Func]) -> Vec<bool> {
+    let calls = |f: &Func, yes: &[bool]| f.calls.iter().any(|c| yes.get(*c) == Some(&true));
+    let own: Vec<bool> = fs.iter().map(|f| f.steps.contains(&None)).collect();
+    fs.iter().zip(&own).map(|(f, l)| *l || calls(f, &own)).collect()
+}
+
+/// same, for asking those a bit more
+pub fn mixing(e: &Elf) -> Vec<bool> {
+    mixes(&e.funcs.iter().map(|&(s, end)| look(e, s, end)).collect::<Vec<_>>())
+}
+
+/// getters that somebody calls and then decrypts some more, so what they give out is only halfway. says yes too often, that only costs a game
 pub fn halfway(e: &Elf, getters: &[u64]) -> HashSet<u64> {
     let fs: Vec<Func> = e.funcs.iter().map(|&(s, end)| look(e, s, end)).collect();
-    let getter = |i: usize| e.funcs.get(i).map(|f| f.0).filter(|f| getters.contains(f));
+    let mixes = mixes(&fs);
+    let known: HashSet<u64> = getters.iter().copied().collect();
+    // which getter's bytes a func hands back. a wrapper around a getter gives out the same thing
+    let mut gives: Vec<HashSet<u64>> = e.funcs.iter().map(|f| known.get(&f.0).copied().into_iter().collect()).collect();
     let mut out = HashSet::new();
-    for (me, f) in fs.iter().enumerate() {
-        // from the back, so we know what comes after a call. asking the next getter for something isn't decrypting some more
-        let mut more = false;
-        for s in f.steps.iter().rev() {
-            match *s {
-                Some(i) if getter(i).is_some() => out.extend(getter(i).filter(|_| more && i != me)),
-                Some(i) => more |= fs.get(i).is_some_and(|f| f.loops > 0),
-                None => more = true,
+    for _ in 0..3 {
+        let before = gives.clone();
+        for (me, f) in fs.iter().enumerate() {
+            // from the back, so we know what comes after a call. asking the next getter for something isn't decrypting some more
+            let mut more = false;
+            for s in f.steps.iter().rev() {
+                match s.map(|i| (i, before.get(i))) {
+                    Some((i, Some(g))) if !g.is_empty() => match more {
+                        true if i != me => out.extend(g),
+                        true => {}
+                        // a getter that asks another one has its own answer
+                        false if known.contains(&e.funcs[me].0) => {}
+                        // this one hands back everything, no telling what happens to it
+                        false if gives[me].len() > 64 => out.extend(g),
+                        false => gives[me].extend(g),
+                    },
+                    Some((i, _)) => more |= mixes.get(i) == Some(&true),
+                    None => more = true,
+                }
             }
         }
     }
@@ -80,6 +106,7 @@ fn look(e: &Elf, s: u64, end: u64) -> Func {
         return f;
     }
     let ins: Vec<u32> = (s..end).step_by(4).map(|a| u32at(&e.image, a as usize)).collect();
+    let (mut steps, mut looped) = (vec![], vec![false; ins.len()]);
     for (k, &i) in ins.iter().enumerate() {
         // plain `b` out of the func is a tail call
         let pc = s + k as u64 * 4;
@@ -88,11 +115,12 @@ fn look(e: &Elf, s: u64, end: u64) -> Func {
             let t = through_plt(e, t).unwrap_or(t);
             // real imports aren't a known func, but still count as a call
             f.calls.push(e.funcs.binary_search_by_key(&t, |x| x.0).unwrap_or(usize::MAX));
-            f.steps.push(f.calls.last().copied());
+            steps.push((k, f.calls.last().copied()));
         }
         // through a pointer, no telling where it goes. hooked and virtual funcs are always like that
         if i & 0xffff_fc1f == 0xd63f_0000 {
             f.calls.push(usize::MAX);
+            steps.push((k, None));
         }
         // short backwards branch = tight loop (plain `b` too, -O0 tests at the top)
         let back = if i >> 24 == 0x54 || (i >> 25) & 0x3f == 0x1a {
@@ -103,18 +131,25 @@ fn look(e: &Elf, s: u64, end: u64) -> Func {
             0
         };
         if (-96..0).contains(&back) {
-            let body = &ins[k.saturating_sub((-back) as usize)..k];
+            let from = k.saturating_sub((-back) as usize);
+            let body = &ins[from..k];
+            looped[from..k].fill(true);
             if body.iter().any(|&x| is_load(x)) && body.iter().any(|&x| is_store(x)) {
-                match body.iter().any(|&x| is_mix(x)) {
-                    true => {
-                        f.loops += 1;
-                        f.steps.push(None);
-                    }
+                let mix = body.iter().any(|&x| is_mix(x));
+                match mix {
+                    true => f.loops += 1,
                     false => f.copies += 1,
+                }
+                if mix || body.iter().any(|&x| is_sum(x)) {
+                    steps.push((k, None));
                 }
             }
         }
     }
+    // a small row doesn't need a loop. xor with 1 is only how you write "not"
+    steps.extend((0..ins.len()).filter(|&k| !looped[k] && is_mix(ins[k]) && ins[k] & 0x7fff_fc00 != 0x5200_0000).map(|k| (k, None)));
+    steps.sort_by_key(|x| x.0);
+    f.steps = steps.into_iter().map(|x| x.1).collect();
     f
 }
 
@@ -145,4 +180,8 @@ fn is_mix(i: u32) -> bool {
         || (i & 0xbfe0_fc00) == 0x2e20_1c00 // eor vector
         || (i & 0xffe0_8000) == 0xce00_0000 // eor3
         || (i & 0xffff_cc00) == 0x4e28_4800 // aese/aesd/aesmc/aesimc
+}
+/// add or sub with two registers, some ciphers use that. 64 bit is only ever addresses, and into nowhere is a compare
+fn is_sum(i: u32) -> bool {
+    (i & 0x9f00_0000) == 0x0b00_0000 && i & 31 != 31 || (i & 0x9f20_fc00) == 0x0e20_8400
 }
