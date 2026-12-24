@@ -1,0 +1,282 @@
+//! what the engine says about how far it is (the @ lines), for whoever shows that. the desktop app has its own in desktop/src/engine.rs,
+//! android in Engine.java. they have to stay the same
+use std::time::Instant;
+
+/// one step, and how long every little part of it took. that's what the squares are made of
+#[derive(Clone, Default)]
+pub struct Step {
+    pub name: String,
+    /// what all of its squares together are, like "the locked file"
+    pub what: String,
+    /// how much of it is done
+    pub part: f32,
+    /// seconds, in equal shares from the start of the step to its end
+    took: Vec<f32>,
+}
+
+/// how finely the time gets kept. there are never more squares than this in one step
+const SHARES: usize = 120;
+
+impl Step {
+    fn new(s: &str) -> Step {
+        let (name, what) = s.split_once('=').unwrap_or((s, "the work"));
+        Step { name: name.into(), what: what.into(), part: 0.0, took: vec![0.0; SHARES] }
+    }
+
+    /// that much time went into getting from here to there. no further than before = it's all from the share it's stuck on
+    fn add(&mut self, from: f32, to: f32, secs: f32) {
+        let share = |p: f32| ((p * SHARES as f32) as usize).min(SHARES - 1);
+        let (a, b) = (share(from), if to > from { ((to * SHARES as f32).ceil() as usize).clamp(share(from) + 1, SHARES) } else { share(from) + 1 });
+        self.took[a..b].iter_mut().for_each(|t| *t += secs / (b - a) as f32);
+    }
+
+    /// seconds that went into square i out of n
+    pub fn took(&self, i: usize, n: usize) -> f32 {
+        self.took.get(i * SHARES / n..(i + 1) * SHARES / n).map_or(0.0, |t| t.iter().sum())
+    }
+
+    pub fn total(&self) -> f32 {
+        self.took.iter().sum()
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Run {
+    made: String,
+    error: Option<String>,
+    /// (kind of file, how many)
+    pub locked: Vec<(String, usize)>,
+    pub got: Vec<String>,
+    pub left: usize,
+    /// how many ended up in the folder
+    pub files: usize,
+    /// the steps it goes through, which one it's on (from 0), and what it's doing there
+    pub steps: Vec<Step>,
+    pub step: usize,
+    pub furthest: usize,
+    /// when it last said something about that
+    since: Option<Instant>,
+    doing: String,
+    pub version: Option<String>,
+    pub plain: bool,
+    /// what it couldn't do, and what it needs for that
+    pub need: Vec<String>,
+    /// versions it can't tell apart
+    pub which: Vec<String>,
+    /// None = still going
+    pub ok: Option<bool>,
+    /// it won't say anything any more
+    pub over: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum State {
+    Looking,
+    Broken,
+    Looked,
+    Working,
+    Which,
+    Done,
+    Failed,
+}
+
+pub fn size(b: u64) -> String {
+    match b {
+        0..1000 => format!("{b} bytes"),
+        1000..1_000_000 => format!("{} KB", b / 1000),
+        _ => format!("{:.1} MB", b as f64 / 1e6),
+    }
+}
+
+fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+pub fn sentence(s: &str) -> String {
+    let mut c = s.chars();
+    let first = c.next().map_or(String::new(), |f| f.to_uppercase().collect());
+    // file names keep their small letter
+    let s = if s.starts_with("global-metadata") { s.to_string() } else { first + c.as_str() };
+    if s.is_empty() || s.ends_with('.') { s } else { s + "." }
+}
+
+impl Run {
+    pub fn line(&mut self, l: &str) {
+        let Some(l) = l.strip_prefix('@') else {
+            if let Some(e) = l.strip_prefix("error: ") {
+                self.error = Some(e.into());
+            }
+            return;
+        };
+        let (what, rest) = l.split_once(' ').unwrap_or((l, ""));
+        let (first, second) = rest.split_once(' ').unwrap_or((rest, ""));
+        let n = first.parse::<usize>().unwrap_or(0);
+        match what {
+            "made" => self.made = rest.into(),
+            "locked" => self.locked.push((second.into(), n)),
+            "stages" => self.steps = rest.split('|').map(Step::new).collect(),
+            "at" => {
+                let (part, doing) = second.split_once(' ').unwrap_or((second, ""));
+                let secs = self.since.replace(Instant::now()).map_or(0.0, |t| t.elapsed().as_secs_f32());
+                self.moved(n.saturating_sub(1), part.parse().unwrap_or(0.0) / 1000.0, secs);
+                self.doing = doing.into();
+            }
+            "left" => self.left = n,
+            "files" => self.files = n,
+            "plain" => self.plain = true,
+            "need" => self.need.push(sentence(rest)),
+            "which" => self.which = rest.split(' ').map(|s| s.into()).collect(),
+            "got" => {
+                self.version = second.strip_prefix("global-metadata.dat v").map(|v| v.into());
+                self.got.push(second.into());
+            }
+            _ => {}
+        }
+    }
+
+    /// it got to here, and that took this long
+    pub fn moved(&mut self, step: usize, part: f32, secs: f32) {
+        let same = step == self.step;
+        if let Some(s) = self.steps.get_mut(self.step) {
+            s.add(s.part, if same { part } else { s.part }, secs);
+        }
+        if step > self.furthest {
+            // only gets this far when everything before it worked out. squares it didn't need stay light
+            self.steps.iter_mut().take(step).for_each(|s| s.part = 1.0);
+            self.furthest = step;
+        }
+        if let Some(s) = self.steps.get_mut(step) {
+            s.part = part;
+        }
+        self.step = step;
+    }
+
+    /// the time since it last said something counts too, that's how a square gets darker while it's stuck
+    fn wait(&mut self, secs: f32) {
+        if let Some(s) = self.steps.get_mut(self.step) {
+            s.add(s.part, s.part, secs);
+        }
+    }
+
+    pub fn at_this_moment(&self) -> Run {
+        let mut r = self.clone();
+        if let (None, Some(t)) = (r.ok, r.since) {
+            r.wait(t.elapsed().as_secs_f32());
+        }
+        r
+    }
+
+    pub fn made(&self) -> String {
+        sentence(&self.made).trim_end_matches('.').into()
+    }
+
+    pub fn state(&self, unlocking: bool) -> State {
+        match (self.ok, unlocking) {
+            (None, false) => State::Looking,
+            (None, true) => State::Working,
+            (Some(true), false) => State::Looked,
+            (Some(false), false) => State::Broken,
+            _ if !self.which.is_empty() => State::Which,
+            (Some(true), true) => State::Done,
+            (Some(false), true) => State::Failed,
+        }
+    }
+
+    /// big words, small words
+    pub fn words(&self, state: State, any_locked: bool, folder: u64) -> (String, String) {
+        let (a, b) = match state {
+            State::Looking => ("Looking inside", "Checking what this app is made with and what's locked.".into()),
+            State::Broken => ("Can't open this", sentence(self.error.as_deref().unwrap_or("that's not an app"))),
+            State::Looked if self.locked.is_empty() => ("Nothing's locked", "None of the files in here look encrypted. You can still get all of its code.".into()),
+            State::Looked => {
+                let s: Vec<String> = self.locked.iter().map(|(k, n)| match k.as_str() {
+                    "global-metadata.dat" => k.clone(),
+                    "godot" => count(*n, "Godot file"),
+                    _ => count(*n, &format!(".{k} file")),
+                }).collect();
+                let (last, rest) = s.split_last().unwrap();
+                let all = if rest.is_empty() { last.clone() } else { format!("{} and {last}", rest.join(", ")) };
+                ("Locked", sentence(&format!("{all} {} encrypted", if self.locked.iter().map(|x| x.1).sum::<usize>() == 1 { "is" } else { "are" })))
+            }
+            State::Working => (if any_locked { "Unlocking" } else { "Getting the code" }, match self.steps.len() {
+                0 => "Starting".into(),
+                n => {
+                    let secs = self.steps.get(self.step).map_or(0, |s| s.total() as u64);
+                    let time = if secs < 3 { String::new() } else { format!(", {}:{:02}", secs / 60, secs % 60) };
+                    format!("Step {} of {n}, {}{time}", self.step + 1, self.doing)
+                }
+            }),
+            State::Which => ("Which one is it?", format!("It's decrypted, but it can be metadata v{}. They look the same inside, so pick the one this game's Unity version uses.", self.which.join(" or v"))),
+            State::Done => {
+                let n = self.got.len();
+                let head = match (n, self.left) {
+                    (0, _) => "Got the code",
+                    _ if self.plain => "Wasn't locked",
+                    (_, 0) => "Unlocked",
+                    _ => "Partly unlocked",
+                };
+                let unlocked = match &self.version {
+                    Some(v) => format!("Metadata v{v}, every check passed. "),
+                    None if n == 0 => String::new(),
+                    None => format!("{} unlocked, every one checked. ", count(n, "file")),
+                };
+                let left = if self.left > 0 { format!("{} {} still locked. ", self.left, if self.left == 1 { "is" } else { "are" }) } else { String::new() };
+                let need: String = self.need.iter().map(|n| format!("{n} ")).collect();
+                (head, format!("{unlocked}{left}{need}The folder has {}, {}.", count(self.files, "file"), size(folder)))
+            }
+            State::Failed => ("Couldn't unlock it", sentence(self.error.as_deref().unwrap_or("it stopped without saying why"))),
+        };
+        (a.into(), b)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run() -> Run {
+        let mut r = Run::default();
+        r.line("@stages Read=the app's files|Find=the game's functions|Decrypt=the locked file");
+        r
+    }
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.01
+    }
+
+    #[test]
+    fn time_lands_in_the_right_squares() {
+        let mut r = run();
+        r.moved(1, 0.0, 1.0);
+        assert!(near(r.steps[0].took(0, 6), 1.0) && r.steps[0].part == 1.0);
+        r.moved(1, 0.5, 3.0);
+        let f = |r: &Run, i| r.steps[1].took(i, 6);
+        assert!((0..3).all(|i| near(f(&r, i), 1.0)) && (3..6).all(|i| near(f(&r, i), 0.0)));
+        // stuck: only the square it's on gets darker
+        r.moved(1, 0.5, 2.0);
+        r.wait(2.0);
+        assert!(near(f(&r, 3), 4.0) && near(f(&r, 2), 1.0) && near(f(&r, 4), 0.0));
+        assert!(near(r.steps[1].total(), 7.0));
+    }
+
+    #[test]
+    fn going_back_keeps_what_it_found_out() {
+        let mut r = run();
+        r.moved(1, 0.2, 0.0);
+        r.moved(2, 0.0, 1.0);
+        r.moved(2, 0.4, 1.0);
+        // that one wasn't it, next function
+        r.moved(1, 0.3, 5.0);
+        assert!(r.steps[1].part == 0.3 && r.steps[2].part == 0.4 && near(r.steps[2].total(), 6.0));
+        r.moved(2, 0.0, 1.0);
+        assert!(r.steps[1].part == 0.3 && r.steps[2].part == 0.0 && near(r.steps[2].total(), 6.0));
+    }
+
+    #[test]
+    fn odd_lines_are_fine() {
+        let mut r = run();
+        for l in ["@at", "@at 0", "@at 99 5000 x", "@at 2 -7 x", "@at 2 9999 x", "@at 2 1000 x", "@at 2 0 x", "@at x y z"] {
+            r.line(l);
+            r.wait(1.0);
+        }
+    }
+}

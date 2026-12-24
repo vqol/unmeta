@@ -16,6 +16,7 @@ mod keys;
 mod layout;
 mod link;
 mod phone;
+pub mod progress;
 mod proof;
 mod res;
 mod schema;
