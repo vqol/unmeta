@@ -444,6 +444,12 @@ impl csharp::Names for Linked<'_> {
         let mine = self.s.rows("methods", ["owner", "name", "paramCount", "flags"]).filter(|m| m[0] == class);
         Some(mine.into_iter().any(|m| m[2] == 0 && m[3] & 0x10 == 0 && self.s.string(m[1]) == ".ctor"))
     }
+    fn is_sealed(&self, class: u32) -> bool {
+        self.s.row("typeDefinitions", class, ["flags"]).is_some_and(|r| r[0] & 0x100 != 0)
+    }
+    fn unboxed(&self, class: u32) -> Option<String> {
+        Some(self.letter(self.s.row("typeDefinitions", class, ["byval"])?[0])).filter(|l| !l.contains('?'))
+    }
     fn is_plain(&self, i: u32) -> bool {
         let Some([byval, parent]) = self.s.row("typeDefinitions", i, ["byval", "parent"]) else { return false };
         let up = self.types.as_ref().and_then(|t| self.def_of(t, self.type_place(parent)?)).and_then(|u| self.s.row("typeDefinitions", u, ["name"]));
@@ -1409,9 +1415,26 @@ impl Linked<'_> {
         let word = |a: u64| self.b.get(a as usize..a as usize + 4).map_or(0, |b| u32at(b, 0));
         let to = |t: u64| stubs.get(&t).copied().unwrap_or(t);
         let mut all = vec![];
+        let named: HashSet<u64> = self.methods.iter().flatten().copied().collect();
+        let mut opens = HashSet::new();
         for x in &self.e.exec {
             for at in (x.0.next_multiple_of(4)..x.1.min(self.b.len() as u64).saturating_sub(16)).step_by(4) {
                 let (a, b, c) = (word(at), word(at + 4), word(at + 8));
+                // what's in a box is right behind its first 16 bytes. add x0, x0, 16; ret
+                // the one that gets called can be a hop to the real one
+                if let Step::Call(t) = step(a, at) {
+                    let mut way = vec![t];
+                    while let (Some(&at), 0..=5) = (way.last(), way.len()) {
+                        match (stubs.get(&at).copied(), step(word(at), at)) {
+                            (Some(n), _) | (_, Step::Jump(n)) => way.push(n),
+                            _ => break,
+                        }
+                    }
+                    let real = way[way.len() - 1];
+                    if word(real) == 0x9100_4000 && word(real.wrapping_add(4)) == 0xd65f_03c0 {
+                        all.extend(way.into_iter().filter(|t| !named.contains(t) && opens.insert(*t)).map(|t| (t, "open")));
+                    }
+                }
                 // ldr w8, [x0, started]; cbz w8, over the ret; ret; b start
                 if a & 0xffff_ffe0 & !(1 << 10) == 0xb940_0000 | ((started as u32 & !4) / 4) << 10 && b & 0xffff_ffe0 == 0x3400_0040 && a & 31 == b & 31 && c == 0xd65f_03c0 && matches!(step(word(at + 12), at + 12), Step::Jump(t) if start.contains(&to(t))) {
                     all.push((at, "start"));

@@ -10,10 +10,10 @@ public class Tools
     Type1<T, T> field129; // 0x30
     public static T Pick<T>(T a); // no code
 
-    public Shade Method101<T>(Type1<T, T> param191)
+    public static int After<T>(object a)
     {
-        // not all c# yet: memory it reads without saying what's there
-        return (Shade)(ulong)(uint)((int)this * 104);
+        int num = (int)a;
+        return num + 1;
     }
 
     public int Room(int n)
@@ -21,9 +21,12 @@ public class Tools
         return pairs._size + n;
     }
 
-    public Enemy Method103(Type1<T, T> param193)
+    public static int Plain(object a)
     {
-        // not all c# yet: memory it reads without saying what's there
-        return (Enemy)(ulong)(uint)((int)this * 106);
+        if (a is int) {
+            int num = (int)a;
+            return num * 3;
+        }
+        return 7;
     }
 }

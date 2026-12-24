@@ -212,7 +212,7 @@ public class unmeta_ghidra extends GhidraScript {
             if (Arrays.asList("barrier", "is", "swap", "box").contains(l[2])) takes.add(new ParameterImpl("b", any, currentProgram));
             if (l[2].equals("swap")) takes.add(new ParameterImpl("c", any, currentProgram));
             f.setName(l[2] + "_" + l[1], SourceType.USER_DEFINED);
-            f.updateFunction(null, new ReturnParameterImpl(Arrays.asList("ready", "make", "is", "swap", "box").contains(l[2]) ? any : VoidDataType.dataType, currentProgram), takes, Function.FunctionUpdateType.DYNAMIC_STORAGE_FORMAL_PARAMS, true, SourceType.USER_DEFINED);
+            f.updateFunction(null, new ReturnParameterImpl(Arrays.asList("ready", "make", "is", "swap", "box", "open").contains(l[2]) ? any : VoidDataType.dataType, currentProgram), takes, Function.FunctionUpdateType.DYNAMIC_STORAGE_FORMAL_PARAMS, true, SourceType.USER_DEFINED);
         });
         // N = never comes back
         each(feed, "N", l -> {

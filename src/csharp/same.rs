@@ -83,6 +83,13 @@ impl Names for Fake {
     fn invoke(&self, kind: &str) -> Option<String> {
         (kind == "T_47").then(|| "inv_99".into())
     }
+    /// 48 = int, 49 = a struct, 50 = nobody can build on it
+    fn unboxed(&self, i: u32) -> Option<String> {
+        match i { 48 => Some("5".into()), 49 => Some("s49".into()), _ => None }
+    }
+    fn is_sealed(&self, i: u32) -> bool {
+        (48..=50).contains(&i)
+    }
     /// Type44(int a) { field160 = a; field161 = 7; }
     fn starter(&self, i: u32) -> Option<&Starter> {
         static ONE: std::sync::OnceLock<Option<Starter>> = std::sync::OnceLock::new();
@@ -125,8 +132,8 @@ impl Names for Fake {
     fn is_delegate(&self, _: &str) -> bool {
         false
     }
-    fn is_plain(&self, _: u32) -> bool {
-        false
+    fn is_plain(&self, i: u32) -> bool {
+        i == 48
     }
     fn is_error(&self, _: u32) -> bool {
         false
@@ -134,8 +141,8 @@ impl Names for Fake {
     fn is_object(&self, i: u32) -> bool {
         i == 41
     }
-    fn field_at(&self, _: u32, _: u32) -> Option<(u32, u32)> {
-        None
+    fn field_at(&self, k: u32, at: u32) -> Option<(u32, u32)> {
+        match (k, at) { (49, 16) => Some((180, 4)), (49, 20) => Some((181, 4)), _ => None }
     }
     fn empty_new(&self, i: u32) -> Option<bool> {
         (i == 44).then_some(false)
@@ -727,6 +734,61 @@ fn stored_code() {
     let (s, clean) = say("l = (long *)o; if (l == (long *)0x0) { return 1; } return m_7((T_30 *)l,2,0);");
     assert!(clean && s.contains("type30.Method7(2)") && !s.contains("long"), "{clean} {s}");
     for c in ["l = (long *)o; return *l;", "l = (long *)o; l = (long *)d; return m_7((T_30 *)l,2,0);", "l = (long *)o; return m_7((T_30 *)(l + 1),2,0);"] {
+        let (s, clean) = say(c);
+        assert!(!clean, "{s}");
+    }
+}
+
+#[test]
+fn out_of_the_box() {
+    let say = |body: &str| {
+        let d = translate(&format!("int m_1(T_33 *this,void *o,T_30 *a,T_30 **q,void *method)\n{{\n  long *l;\n  int *i;\n  uint *u;\n  float *f;\n  int n;\n  undefined4 k;\n  T_49 s;\n{body}\n}}\n"), 33, &Fake).unwrap();
+        (d.body.split_whitespace().collect::<Vec<_>>().join(" "), d.odd.is_empty())
+    };
+    let class = "*(long *)(*(long *)o + 0x40)";
+    let check = |k: u32| format!("if ({class} != *(long *)&cls_{k}->field_0x40) {{ stop_5(); }} ");
+    let open = |k: u32, rest: &str| say(&format!("{}{rest}", check(k)));
+    for (c, want) in [
+        ((48, "i = (int *)open_9(o); return *i;"), "(int)(Type48)thing"),
+        // a - in here would be somebody else's number
+        ((48, "u = (uint *)open_9(o); if (*u < 5) { return 1; } return 2;"), "(uint)num < 5"),
+        // one variable, two boxes
+        ((48, "i = (int *)open_9(o); n = *i; if (*(long *)(*(long *)a + 0x40) != *(long *)&cls_48->field_0x40) { stop_5(); } i = (int *)open_9(a); return n + *i;"), "(int)(Type48)type30"),
+        // pieces of a struct
+        ((49, "i = (int *)open_9(o); n = *(int *)((long)i + 4); return n + *i;"), "field181"),
+        ((49, "i = (int *)open_9(o); return i[1];"), "field181"),
+    ] {
+        let (s, clean) = open(c.0, c.1);
+        assert!(clean && s.contains(want) && !s.contains("throw"), "{clean} {s}");
+    }
+    for c in [
+        // no check at all, the check's for somebody else, and it only gets checked after
+        "i = (int *)open_9(o); return *i;".to_string(),
+        format!("{}i = (int *)open_9(a); return *i;", check(48)),
+        format!("i = (int *)open_9(o); {}return *i;", check(48)),
+        // 4 bytes with a dot out of an int, a place where there's no field, and nobody knows what 47 is
+        format!("{}f = (float *)open_9(o); if (*f < 1.5) {{ return 1; }} return 2;", check(48)),
+        format!("{}i = (int *)open_9(o); return i[2];", check(49)),
+        format!("{}i = (int *)open_9(o); return *i;", check(47)),
+        // somebody writes in there
+        format!("{}i = (int *)open_9(o); *i = 5; return *i;", check(48)),
+        // the check for null isn't a wrong class
+        format!("{}i = (int *)open_9(o); return *i;", check(48)).replace("stop_5", "stop_null_5"),
+    ] {
+        let (s, clean) = say(&c);
+        assert!(!clean, "{c}: {s}");
+    }
+    let (s, clean) = say("if (o != (void *)0x0 && *(long *)o == cls_48) { i = (int *)open_9(o); return *i; } return 0;");
+    assert!(clean && s.contains("if (thing is Type48)") && s.contains("(int)(Type48)thing"), "{clean} {s}");
+    for c in [
+        // others can be built on 47, so it's not the same question
+        "if (o != (void *)0x0 && *(long *)o == cls_47) { return 1; } return 0;",
+        // null isn't fine here, and here it's about somebody else
+        "if (*(long *)o == cls_48) { return 1; } return 0;",
+        "if (a != (T_30 *)0x0 && *(long *)o == cls_48) { return 1; } return 0;",
+        // not in there anymore
+        "if (o != (void *)0x0 && *(long *)o == cls_48) { n = 1; } i = (int *)open_9(o); return *i;",
+    ] {
         let (s, clean) = say(c);
         assert!(!clean, "{s}");
     }

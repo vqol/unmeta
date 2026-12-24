@@ -24,7 +24,7 @@ pub fn wanted(k: &X) -> Option<String> {
 /// `e = make_the_error(); throw e`
 pub fn makes_error(b: &[S]) -> bool {
     let [S::Do(X::Bin("=", e, call)), S::Do(stop @ X::Call(_, args)), ..] = b else { return false };
-    let ours = |f: &str| ["m_", "v_", "inv_", "same_", "generic_", "new_", "make_"].iter().any(|p| f.starts_with(p));
+    let ours = |f: &str| ["m_", "v_", "inv_", "unbox_", "isa_", "same_", "generic_", "new_", "make_"].iter().any(|p| f.starts_with(p));
     stops(&S::Do(stop.clone())) && args.first().map(bare_all) == Some(&**e) && matches!(bare_all(call), X::Call(f, a) if name(f).is_some_and(|f| !ours(f)) && a.iter().all(junk))
 }
 
@@ -40,6 +40,29 @@ pub fn changes(b: &[S], v: &X) -> bool {
     let mut yes = false;
     each(b, &mut |x| yes |= matches!(x, X::Bin(o, a, _) if power(o) == 1 && **a == *v) || matches!(x, X::Un("&" | "++" | "--", a) | X::Post(a, _) if **a == *v));
     yes
+}
+
+/// `*(long *)(*v + 0x40)`: v. every class says in there what it's a kind of, for an enum that's still the enum
+fn inside(x: &X) -> Option<&X> {
+    let X::Un("*", x) = bare_all(x) else { return None };
+    match bare_all(x) {
+        X::Bin("+", k, n) if matches!(&**n, X::Num(n) if count(n) == Some(0x40)) => Some(bare_all(k)),
+        X::Un("&", x) => match &**x {
+            X::Dot(k, f) if f == "field_0x40" => Some(bare_all(k)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+/// (what's asked, which class, is it the same)
+fn boxed_as(c: &X) -> Option<(&X, u32, bool)> {
+    let X::Bin(o @ ("==" | "!="), a, k) = c else { return None };
+    let of = match inside(a)? {
+        X::Un("*", v) => v,
+        X::Dot(v, f) if f == "klass" => v,
+        _ => return None,
+    };
+    Some((bare_all(of), id(name(inside(k)?)?, "cls_")?, *o == "=="))
 }
 
 fn jumps(b: &[S]) -> bool {
@@ -284,7 +307,7 @@ impl Work<'_> {
                 let S::Do(X::Bin("=", r, to)) = &b[i - 1] else { continue };
                 let (Some(rn), X::Call(f, args)) = (name(r), bare_all(to)) else { continue };
                 let [obj, k, X::Num(slot)] = &args[..] else { continue };
-                let (true, Some(kind), Some(slot)) = (name(f).is_some_and(|f| !["m_", "v_", "inv_", "same_", "generic_", "new_", "is_", "swap_", "box_", "ready_", "start_", "make_", "barrier_", "check_", "stop_"].iter().any(|p| f.starts_with(p))), wanted(k), count(slot)) else { continue };
+                let (true, Some(kind), Some(slot)) = (name(f).is_some_and(|f| !["m_", "v_", "inv_", "unbox_", "isa_", "same_", "generic_", "new_", "is_", "swap_", "box_", "ready_", "start_", "make_", "barrier_", "check_", "stop_"].iter().any(|p| f.starts_with(p))), wanted(k), count(slot)) else { continue };
                 let (r, of, k) = ((**r).clone(), bare_all(obj).clone(), bare_all(k).clone());
                 let mut from = i - 1;
                 let mut to = i;
@@ -452,6 +475,288 @@ impl Work<'_> {
                 args[1] = (**v).clone();
             }
         });
+    }
+
+    /// `if (thing != null && thing.klass == Coin)` is `if (thing is Coin)`, when nothing can be built on a coin. in there it's clear what comes out of the box.
+    /// known = the things that aren't null, and what they are when that's known too
+    fn kinds_of(&self, b: &mut [S], known: &[(X, Option<u32>)]) {
+        type Known = Vec<(X, Option<u32>)>;
+        let mut known = known.to_vec();
+        // what a question says when the answer's yes, or no
+        fn says(c: &X, yes: bool, out: &mut Known) {
+            match c {
+                X::Bin(o, a, b) if *o == if yes { "&&" } else { "||" } => {
+                    says(a, yes, out);
+                    says(b, yes, out);
+                }
+                X::Un("!", c) => says(c, !yes, out),
+                X::Bin(o, v, z) if *o == if yes { "!=" } else { "==" } && zero(z) && name(bare_all(v)).is_some() => out.push((bare_all(v).clone(), None)),
+                X::Bin("==" | "!=", ..) => if let Some((v @ X::Name(_), k, same)) = boxed_as(c) {
+                    out.extend((same == yes).then(|| (v.clone(), Some(k))));
+                },
+                X::Call(f, args) if yes => if let (Some(k), Some(v @ X::Name(_))) = (name(f).and_then(|f| id(f, "isa_")), args.first()) {
+                    out.push((v.clone(), Some(k)));
+                },
+                _ => {}
+            }
+        }
+        // (thing, class, is it one) for `thing.klass == Coin`
+        fn asks<'a>(n: &dyn Names, x: &'a X) -> Option<(&'a X, u32, bool)> {
+            let X::Bin(o @ ("==" | "!="), of, k) = x else { return None };
+            let of = match bare_all(of) {
+                X::Un("*", v) => bare_all(v),
+                X::Dot(v, f) if f == "klass" => bare_all(v),
+                _ => return None,
+            };
+            let k = id(name(bare_all(k))?, "cls_").filter(|k| n.is_sealed(*k))?;
+            quiet(of).then_some((of, k, *o == "=="))
+        }
+        let isa = |v: &X, k: u32, yes: bool| {
+            let is = X::Call(Box::new(X::Name(format!("isa_{k}"))), vec![v.clone()]);
+            if yes { is } else { X::Un("!", Box::new(is)) }
+        };
+        for s in b {
+            // in a loop it could have changed the round before
+            let here = std::slice::from_ref(s);
+            known.retain(|(v, _)| !changes(here, v));
+            let mut ask = |x: &mut X| {
+                let new = match x {
+                    X::Bin(o @ ("&&" | "||"), a, k) => {
+                        let (X::Bin(o1, v, z), Some((of, k, yes))) = (&**a, asks(self.n, k)) else { return };
+                        if !zero(z) || bare_all(v) != of || yes != (*o == "&&") || *o1 != if yes { "!=" } else { "==" } {
+                            return;
+                        }
+                        isa(of, k, yes)
+                    }
+                    _ => match asks(self.n, x) {
+                        Some((of, k, yes)) if known.iter().any(|(v, _)| v == of) => isa(of, k, yes),
+                        _ => return,
+                    },
+                };
+                *x = new;
+            };
+            match s {
+                S::Do(x) | S::If(x, ..) | S::While(x, _) | S::Switch(x, _) | S::Return(Some(x)) => change_x(x, &mut ask),
+                _ => {}
+            }
+            match s {
+                S::If(c, a, b) => {
+                    let (mut y, mut n) = (known.clone(), known.clone());
+                    says(c, true, &mut y);
+                    says(c, false, &mut n);
+                    self.kinds_of(a, &y);
+                    self.kinds_of(b, &n);
+                    let over = |b: &[S]| matches!(b.last(), Some(S::Return(_) | S::Goto(_) | S::Break | S::Continue)) || b.last().is_some_and(stops);
+                    if over(a) && b.is_empty() {
+                        known = n;
+                    }
+                }
+                S::While(_, b) | S::Switch(_, b) | S::Until(b, _) | S::For(_, _, _, b) | S::Each(_, _, b) => self.kinds_of(b, &known),
+                // anybody can jump here
+                S::Label(_) | S::Case(_) => known.clear(),
+                S::Do(X::Bin("=", _, to)) => {
+                    let Some((v, k)) = own_call(to, "open_").and_then(|a| if let [x] = a { known.iter().find(|k| k.0 == *bare_all(x) && k.1.is_some()) } else { None }) else { continue };
+                    **to = X::Call(Box::new(X::Name(format!("open_in_{}", k.unwrap_or(0)))), vec![v.clone()]);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// one variable for several boxes that have nothing to do with each other: everybody gets their own
+    fn apart(&mut self, b: &mut Vec<S>) {
+        let mut all = vec![];
+        each(b, &mut |x| if let X::Bin("=", p, to) = x {
+            if own_call(to, "open_").is_some() && !all.contains(&**p) && name(p).is_some_and(|p| self.kinds.contains_key(p) && !self.given.contains(p)) {
+                all.push((**p).clone());
+            }
+        });
+        for me in all {
+            let writes = |s: &S| matches!(s, S::Do(X::Bin("=", p, _)) if **p == me);
+            // from one write to the next in the same list, or to its end
+            let end = |b: &[S], i: usize| (i + 1..b.len()).find(|k| writes(&b[*k])).unwrap_or(b.len());
+            let (mut seen, mut parts, mut fine) = (0, 0, true);
+            lists(b, &mut |b| for i in 0..b.len() {
+                if writes(&b[i]) {
+                    let part = &b[i + 1..end(b, i)];
+                    fine &= !changes(part, &me);
+                    // nobody gets in from somewhere else
+                    lists_ref(part, &mut |s| fine &= !matches!(s, S::Case(_) | S::Label(_)));
+                    // what the next one gets made of still belongs to this one
+                    let next = b.get(end(b, i)).map_or(0, |s| uses(std::slice::from_ref(s), &me) - 1);
+                    seen += 1 + uses(part, &me) + next;
+                    parts += 1;
+                }
+            });
+            if !fine || parts < 2 || seen != uses(b, &me) {
+                continue;
+            }
+            let old = name(&me).unwrap().to_string();
+            let mut n = 0;
+            lists(b, &mut |b| {
+                let all: Vec<usize> = (0..b.len()).filter(|i| writes(&b[*i])).collect();
+                for (k, &i) in all.iter().enumerate() {
+                    n += 1;
+                    let new = X::Name(format!("{old}r{n}"));
+                    let to = all.get(k + 1).copied().unwrap_or(b.len());
+                    let mut put = |x: &mut X| if *x == me { *x = new.clone() };
+                    change(&mut b[i + 1..to], &mut put);
+                    if let Some(S::Do(X::Bin("=", _, x))) = b.get_mut(to) {
+                        change_x(x, &mut put);
+                    }
+                    if let S::Do(X::Bin("=", p, _)) = &mut b[i] {
+                        **p = new.clone();
+                    }
+                }
+            });
+            for k in 1..=n {
+                let kind = self.kinds[&old].clone();
+                self.kinds.insert(format!("{old}r{k}"), kind);
+            }
+        }
+    }
+
+    /// `if (thing's class isn't int) throw; p = open(thing); n = *p` is `n = (int)thing`
+    pub(super) fn opens(&mut self, b: &mut Vec<S>) {
+        /// the ones for something else say so
+        fn wrong(s: &S) -> bool {
+            matches!(s, S::Do(X::Call(f, args)) if args.is_empty() && name(f).is_some_and(|f| f.strip_prefix("stop_").is_some_and(|f| f.bytes().all(|c| c.is_ascii_digit()))))
+        }
+        fn size(k: &str) -> usize {
+            match k {
+                "bool" | "char" | "byte" | "sbyte" | "undefined" | "undefined1" => 1,
+                "short" | "ushort" | "undefined2" => 2,
+                "int" | "uint" | "float" | "undefined4" => 4,
+                "long" | "ulong" | "longlong" | "ulonglong" | "double" | "undefined8" => 8,
+                _ => 0,
+            }
+        }
+        /// `*p`, `p[1]`, `*(int *)((long)p + 4)`: all of what was in the box, or the field that's there. old = what p was called before
+        fn read(n: &dyn Names, x: &X, me: &X, old: &str, kind: &str) -> Option<X> {
+            let old = old.strip_suffix('*')?;
+            let num = |n: &X| if let X::Num(n) = n { count(n) } else { None };
+            let (at, k) = match x {
+                X::At(p, i) if **p == *me => ((num(i)?, size(old) as u64), old),
+                X::Un("*", a) => {
+                    let (a, k) = if let X::Cast(k, a) = &**a { (&**a, k.strip_suffix('*')?) } else { (&**a, old) };
+                    (match a {
+                        a if a == me => (0, 1),
+                        X::Bin("+", p, i) if **p == *me => (num(i)?, size(old) as u64),
+                        X::Bin("+", p, i) if matches!(&**p, X::Cast(l, p) if l == "long" && **p == *me) => (num(i)?, 1),
+                        _ => return None,
+                    }, k)
+                }
+                _ => return None,
+            };
+            let at = at.0.checked_mul(at.1).filter(|n| (at.0 == 0 || at.1 > 0) && *n < 1 << 16)? as u32;
+            let (new, kind) = if k == kind && at == 0 {
+                return Some(me.clone());
+            } else if let Some(class) = id(kind, "T_") {
+                // where fields are counts from the start of the box
+                let (f, big) = n.field_at(class, at + 16)?;
+                (size(k) == big as usize).then_some(())?;
+                (X::Dot(Box::new(me.clone()), format!("f_{f}")), c_kind(&n.field(f)?.1)?)
+            } else {
+                (at == 0 && size(k) > 0 && size(k) == size(kind)).then_some((me.clone(), kind.to_string()))?
+            };
+            let dots = |k: &str| k == "float" || k == "double";
+            Some(if k == kind || k.starts_with("undefined") || kind == "bool" {
+                new
+            } else if dots(k) != dots(&kind) || kind.ends_with('*') {
+                return None;
+            } else {
+                X::Cast(k.into(), Box::new(new))
+            })
+        }
+        // `if (it is) { .. return } throw` the other way around first
+        lists(b, &mut |b| {
+            if let [.., S::If(c, yes, no), end] = &b[..] {
+                if no.is_empty() && wrong(end) && matches!(yes.last(), Some(S::Return(_) | S::Goto(_) | S::Break | S::Continue)) && boxed_as(c).is_some_and(|a| a.2) {
+                    let (Some(end), Some(S::If(X::Bin(_, a, k), yes, _))) = (b.pop(), b.pop()) else { return };
+                    b.push(S::If(X::Bin("!=", a, k), vec![end], vec![]));
+                    b.extend(yes);
+                }
+            }
+        });
+        self.apart(b);
+        self.kinds_of(b, &[]);
+        /// (the class, where what's in it goes, is there a check in front)
+        fn one<'a>(b: &'a [S], i: usize) -> Option<(u32, &'a X, bool)> {
+            if let S::Do(X::Bin("=", p, to)) = b.get(i)? {
+                if let (X::Call(f, args), Some(_)) = (bare_all(to), name(p)) {
+                    if let (Some(k), [x]) = (name(f).and_then(|f| id(f, "open_in_")), &args[..]) {
+                        return quiet(x).then_some((k, p, false));
+                    }
+                }
+            }
+            let (S::If(c, yes, no), S::Do(X::Bin("=", p, to))) = (b.get(i)?, b.get(i + 1)?) else { return None };
+            let (v, k, same) = boxed_as(c)?;
+            let ([stop], [], false) = (&yes[..], &no[..], same) else { return None };
+            // it could already say which one
+            let X::Call(f, args) = bare_all(to) else { return None };
+            let ([x], Some(f)) = (&args[..], name(f)?.strip_prefix("open_")) else { return None };
+            if !f.bytes().all(|c| c.is_ascii_digit()) && id(f, "in_") != Some(k) {
+                return None;
+            }
+            (wrong(stop) && bare_all(x) == v && quiet(v) && name(p).is_some()).then_some((k, p, true))
+        }
+        let mut found: HashMap<String, (usize, Option<String>)> = HashMap::new();
+        lists(b, &mut |b| for i in 0..b.len() {
+            // that one went with the check in front of it
+            if i > 0 && one(b, i - 1).is_some_and(|o| o.2) {
+                continue;
+            }
+            if let Some((k, p, _)) = one(b, i) {
+                let kind = self.n.unboxed(k).and_then(|l| c_kind(&l)).filter(|k| !k.ends_with('*'));
+                let all = found.entry(name(p).unwrap().into()).or_insert((0, kind.clone()));
+                all.0 += 1;
+                if all.1 != kind { all.1 = None }
+            }
+        });
+        found.retain(|v, (n, kind)| {
+            let (Some(kind), Some(old)) = (kind, self.kinds.get(v)) else { return false };
+            let me = X::Name(v.clone());
+            let (mut writes, mut reads, mut into) = (0, 0, false);
+            // something going in the box changes it for everybody who has it
+            let mut there = |x: &X| each_x(x, &mut |x| into |= *x == me);
+            each(b, &mut |x| match x {
+                X::Bin("=", a, _) if **a == me => writes += 1,
+                X::Bin(o, a, _) if power(o) == 1 => there(a),
+                X::Un("&" | "++" | "--", a) | X::Post(a, _) => there(a),
+                x => reads += read(self.n, x, &me, old, kind).is_some() as usize,
+            });
+            !into && !self.given.contains(v) && writes == *n && writes + reads == uses(b, &me)
+        });
+        lists(b, &mut |b| {
+            let mut i = 0;
+            while i < b.len() {
+                if let Some((k, _, check)) = one(b, i).filter(|o| name(o.1).is_some_and(|p| found.contains_key(p))) {
+                    if check {
+                        b.remove(i);
+                    }
+                    if let S::Do(X::Bin("=", _, to)) = &mut b[i] {
+                        if let X::Call(_, args) = bare_all(to) {
+                            **to = X::Call(Box::new(X::Name(format!("unbox_{k}"))), vec![bare_all(&args[0]).clone()]);
+                        }
+                    }
+                }
+                i += 1;
+            }
+        });
+        change(b, &mut |x| {
+            if !matches!(x, X::Un("*", _) | X::At(..)) {
+                return;
+            }
+            let mut v = None;
+            each_x(x, &mut |x| v = v.take().or_else(|| name(x).filter(|n| found.contains_key(*n)).map(String::from)));
+            let Some((v, Some((_, Some(kind))))) = v.as_ref().map(|v| (v, found.get(v))) else { return };
+            if let Some(new) = self.kinds.get(v).and_then(|old| read(self.n, x, &X::Name(v.clone()), old, kind)) {
+                *x = new;
+            }
+        });
+        for (v, (_, kind)) in found {
+            self.kinds.extend(kind.map(|k| (v, k)));
+        }
     }
 
     /// before something goes in a list there's a check that it fits. c# does that by itself, so when it really goes in there nobody wrote this one

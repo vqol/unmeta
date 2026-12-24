@@ -53,6 +53,8 @@ struct Run<'a> {
     has: Option<(String, String)>,
     /// it stopped because something isn't the class it wanted
     class: bool,
+    /// which class a thing turned out to be
+    boxes: HashMap<String, u32>,
 }
 
 fn num(n: i64) -> V {
@@ -119,6 +121,12 @@ impl Run<'_> {
         V::A(s, 0)
     }
     fn same(&mut self, a: &V, b: &V) -> bool {
+        // what the class of something says it's a kind of, and the same for one we know: is it one of those
+        if let (V::A(x, 0), V::A(y, 0)) = (a, b) {
+            if let (Some(of), Some(k)) = (x.strip_prefix('(').and_then(|x| x.strip_suffix("+64).klass")).or(x.strip_suffix(".field_0x40").filter(|x| x.ends_with(".klass"))), y.strip_suffix(".field_0x40").filter(|y| y.starts_with("cls_"))) {
+                return self.same(&V::A(of.into(), 0), &V::A(k.into(), 0));
+            }
+        }
         match (a, b) {
             (V::A(x, n), V::A(y, m)) if x.ends_with(".klass") != y.ends_with(".klass") && !x.is_empty() && !y.is_empty() => {
                 // the list of interfaces every class has is at 0xb0
@@ -131,6 +139,9 @@ impl Run<'_> {
                     return yes;
                 }
                 let yes = n == m && self.roll(&if x < y { format!("{x} is {y}") } else { format!("{y} is {x}") }, 8) > 0;
+                if let (Some(of), Some(k), true) = (x.strip_suffix(".klass"), id(y, "cls_"), yes) {
+                    self.boxes.insert(of.into(), k);
+                }
                 self.class |= !yes;
                 yes
             }
@@ -174,6 +185,9 @@ impl Run<'_> {
             // what something is never changes
             P::In(a, f) if f == "items" => V::A(format!("{a}.items"), 0),
             P::In(a, f) if f == "klass" => V::A(format!("{a}.klass"), 0),
+            // nobody writes in a box
+            P::In(a, f) if f == "boxed" || f.starts_with("boxed.") => V::A(format!("{a}.{f}"), 0),
+            P::In(a, f) if f == "field_0x40" && a.starts_with("cls_") => V::A(format!("{a}.field_0x40"), 0),
             P::In(a, f) => {
                 let k = format!("{a}.{f}");
                 self.mem.get(&k).cloned().unwrap_or(V::A(format!("{k}@{}", self.calls), 0))
@@ -198,7 +212,38 @@ impl Run<'_> {
     fn far_field(&self, (s, k, at): (String, u32, u32), size: u32) -> Result<P, No> {
         self.n.field_at(k, at).filter(|f| f.1 == size).map(|f| P::In(s, format!("f_{}", f.0))).ok_or(No::Skip("memory after something"))
     }
+    /// a piece of what's in a box: `p[1]`, `*(int *)((long)p + 4)`
+    fn piece(&mut self, x: &X) -> Result<Option<P>, No> {
+        let big = |k: &str| match k { "long" | "ulong" | "longlong" | "ulonglong" | "double" | "undefined8" => 8, "int" | "uint" | "float" | "undefined4" => 4, "short" | "ushort" | "undefined2" => 2, "bool" | "byte" | "sbyte" | "char" | "undefined" | "undefined1" => 1, k if k.ends_with('*') => 8, _ => 0u32 };
+        let of = |me: &Self, x: &X| match x { X::Cast(k, _) => Some(k.clone()), X::Name(v) => me.kinds.get(v).cloned(), _ => None };
+        let (p, at, k) = match x {
+            X::At(p, i) => (&**p, Some(&**i), of(self, p)),
+            X::Un("*", a) => {
+                let k = of(self, a);
+                let a = if let X::Cast(_, a) = &**a { a } else { a };
+                match &**a {
+                    X::Bin("+", p, i) => (&**p, Some(&**i), k.or(of(self, p))),
+                    a => (a, None, k),
+                }
+            }
+            _ => return Ok(None),
+        };
+        let step = of(self, p).map_or(0, |k| if k == "long" { 1 } else { big(&k[..k.len().saturating_sub(1)]) });
+        let Some(V::At(P::In(obj, b))) = name(bare_all(p)).and_then(|p| self.vars.get(p)).cloned() else { return Ok(None) };
+        let Some(class) = self.boxes.get(&obj).copied().filter(|_| b == "boxed") else { return Ok(None) };
+        let k = k.unwrap_or_default();
+        let k = &k[..k.len().saturating_sub(1)];
+        let at = match at { None => 0, Some(X::Num(n)) => n.strip_prefix("0x").map_or(n.parse().ok(), |h| u32::from_str_radix(h, 16).ok()).and_then(|n| n.checked_mul(step)).ok_or(No::Skip("memory after something"))?, _ => return Err(No::Skip("memory after something")) };
+        if at == 0 && (k == format!("T_{class}") || !self.n.unboxed(class).is_some_and(|l| l.starts_with('s'))) {
+            return Ok(None);
+        }
+        let f = self.n.field_at(class, at + 16).filter(|f| f.1 == big(k)).ok_or(No::Skip("memory after something"))?;
+        Ok(Some(P::In(obj, format!("boxed.f_{}", f.0))))
+    }
     fn place(&mut self, x: &X) -> Result<P, No> {
+        if let Some(p) = self.piece(x)? {
+            return Ok(p);
+        }
         if let Some(at) = self.far(x) {
             return self.far_field(at, 8);
         }
@@ -543,6 +588,26 @@ impl Run<'_> {
             self.class |= !yes;
             return Ok(if yes { x } else { num(0) });
         }
+        if let (true, [v]) = (n.starts_with("open_"), args) {
+            let v = self.x(v)?;
+            // sometimes the feed's own check already went away
+            if let Some(k) = id(&n, "open_in_") {
+                self.boxes.insert(say(&v), k);
+            }
+            return Ok(V::At(P::In(self.thing(&v)?, "boxed".into())));
+        }
+        if let (Some(k), [v]) = (id(&n, "isa_"), args) {
+            let v = self.x(v)?;
+            return Ok(num((!self.same(&v, &num(0)) && self.same(&V::A(format!("{}.klass", say(&v)), 0), &V::A(format!("cls_{k}"), 0))) as i64));
+        }
+        if let (Some(k), [v]) = (id(&n, "unbox_"), args) {
+            let v = self.x(v)?;
+            let v = self.thing(&v)?;
+            if !self.same(&V::A(format!("{v}.klass"), 0), &V::A(format!("cls_{k}"), 0)) {
+                return Err(No::Throw);
+            }
+            return self.load(&P::In(v, "boxed".into()));
+        }
         if let (true, [k, v]) = (n.starts_with("box_"), args) {
             let k = self.x(k)?;
             let v = match bare_all(v) {
@@ -562,7 +627,7 @@ impl Run<'_> {
             return Ok(now);
         }
         // the helper that finds an interface's slots
-        if let (false, [x, k, X::Num(slot)]) = (n.is_empty() || ["m_", "v_", "inv_", "generic_", "same_", "new_", "make_"].iter().any(|p| n.starts_with(p)), args) {
+        if let (false, [x, k, X::Num(slot)]) = (n.is_empty() || ["m_", "v_", "inv_", "unbox_", "isa_", "generic_", "same_", "new_", "make_"].iter().any(|p| n.starts_with(p)), args) {
             if let (V::A(x, 0), V::A(k, 0)) = (self.x(x)?, self.x(k)?) {
                 if k.starts_with("cls_") || k.starts_with("typ_") {
                     return Ok(V::A(format!("found {x} {k} {slot}"), 0));
@@ -943,7 +1008,7 @@ type Said = Result<Vec<String>, &'static str>;
 fn run(n: &dyn Names, b: &[S], kinds: &HashMap<String, String>, given: &HashSet<String>, seed: u64) -> (Said, bool) {
     let mut order = vec![];
     loop {
-        let mut r = Run { n, kinds, given, vars: HashMap::new(), mem: HashMap::new(), said: vec![], calls: 0, made: vec![], built: vec![], order: order.clone(), worth: HashMap::new(), steps: 0, seed, has: None, class: false };
+        let mut r = Run { n, kinds, given, vars: HashMap::new(), mem: HashMap::new(), said: vec![], calls: 0, made: vec![], built: vec![], order: order.clone(), worth: HashMap::new(), steps: 0, seed, has: None, class: false, boxes: HashMap::new() };
         let end = match r.body(b, 0) {
             Ok(Go::Back(v)) => format!("back {v}"),
             Ok(Go::Jump(_)) => return (Err("a jump into something"), false),

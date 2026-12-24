@@ -44,6 +44,14 @@ pub trait Names {
     fn invoke(&self, _kind: &str) -> Option<String> {
         None
     }
+    /// nothing can be built on top of this one
+    fn is_sealed(&self, _class: u32) -> bool {
+        false
+    }
+    /// what comes out of a box of class 5, as a letter
+    fn unboxed(&self, _class: u32) -> Option<String> {
+        None
+    }
     /// type number 5 -> List<int>
     fn type_name(&self, i: u32) -> Option<String>;
     /// what's in that field when it's the type at 5, so with its <T>s filled in
@@ -799,7 +807,7 @@ fn zero(x: &X) -> bool {
 
 /// il2cpp's own helpers. they never have a name
 fn helper(x: &X) -> bool {
-    matches!(x, X::Call(f, _) if name(f).is_some_and(|n| !["m_", "v_", "inv_", "generic_", "same_", "new_", "NEON_", "SUB", "ZEXT", "SEXT", "CONCAT", "Math"].iter().any(|p| n.starts_with(p))))
+    matches!(x, X::Call(f, _) if name(f).is_some_and(|n| !["m_", "v_", "inv_", "unbox_", "isa_", "generic_", "same_", "new_", "NEON_", "SUB", "ZEXT", "SEXT", "CONCAT", "Math"].iter().any(|p| n.starts_with(p))))
 }
 
 /// which method this calls. the ones with <T>s share their code, the last thing they get says which one it is. and the code has to be the same
@@ -1007,6 +1015,7 @@ impl Work<'_> {
             self.checked_casts(b);
             b.retain(|s| !matches!(s, S::If(X::Num(_), yes, no) if yes.is_empty() && no.is_empty()));
         });
+        self.opens(b);
         lists(b, &mut |b| turned(b, false));
         lists(b, &mut |b| {
             // else behind a throw isn't one
@@ -1639,6 +1648,8 @@ impl Work<'_> {
             X::Call(f, args) => match name(f)? {
                 "Math.Max" => "int".into(),
                 f if f.starts_with("box_") => c_kind("o")?,
+                f if f.starts_with("isa_") => "bool".into(),
+                f if f.starts_with("unbox_") => c_kind(&self.n.unboxed(id(f, "unbox_")?)?)?,
                 f if f.starts_with("is_") => calls::wanted(args.get(1)?)?,
                 f if f.starts_with("swap_") => if let X::Un("&", to) = args.first()? { self.kind(to)? } else { return None },
                 f if f.starts_with("new_arr_a") => format!("A_{}*", &f[9..]),
@@ -1657,6 +1668,25 @@ impl Work<'_> {
             X::Bin("==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||", ..) | X::Un("!", _) => "bool".into(),
             _ => return None,
         })
+    }
+
+    /// T_5 -> int, when that's what 5 is
+    fn basic_name(&self, kind: &str) -> Option<String> {
+        Some(match &self.short(id(kind, "T_")?)[..] {
+            "Int32" => "int",
+            "UInt32" => "uint",
+            "Int64" => "long",
+            "UInt64" => "ulong",
+            "Int16" => "short",
+            "UInt16" => "ushort",
+            "Byte" => "byte",
+            "SByte" => "sbyte",
+            "Boolean" => "bool",
+            "Char" => "char",
+            "Single" => "float",
+            "Double" => "double",
+            _ => return None,
+        }.into())
     }
 
     /// ghidra makes something a `long *` as soon as somebody looks at its class. when nobody does that anymore it's just what went in there
@@ -2233,24 +2263,28 @@ impl Work<'_> {
                     let s = format!("{} as {}", self.x(x, 9, names), self.spell(&kind));
                     return if outer > 8 { format!("({s})") } else { s };
                 }
+                if let (Some(k), [v]) = (name(f).and_then(|f| id(f, "isa_")), &args[..]) {
+                    let kind = format!("T_{k}");
+                    let s = format!("{} is {}", self.x(v, 9, names), self.basic_name(&kind).unwrap_or_else(|| self.spell(&kind)));
+                    return if outer > 8 { format!("({s})") } else { s };
+                }
+                if let (Some(k), [v]) = (name(f).and_then(|f| id(f, "unbox_")), &args[..]) {
+                    let kind = format!("T_{k}");
+                    let v = self.x(v, 13, names);
+                    let s = match self.basic_name(&kind) {
+                        // it stays in something that's a ushort in here
+                        Some(b) if b == "char" => format!("(char){v}"),
+                        Some(b) => format!("({b}){v}"),
+                        // what's in an enum is a number
+                        None if self.n.is_plain(k) => format!("({})({}){v}", self.kind(whole).unwrap_or_default(), self.spell(&kind)),
+                        None => format!("({}){v}", self.spell(&kind)),
+                    };
+                    return if outer > 13 { format!("({s})") } else { s };
+                }
                 if let Some([k, v]) = calls::own_call(whole, "box_") {
                     if !matches!(v, X::Un("&", _)) {
                         let kind = calls::wanted(k).unwrap_or_default().replace('*', "");
-                        let kind = match id(&kind, "T_").map(|k| self.short(k)).as_deref() {
-                            Some("Int32") => "int".into(),
-                            Some("UInt32") => "uint".into(),
-                            Some("Int64") => "long".into(),
-                            Some("UInt64") => "ulong".into(),
-                            Some("Int16") => "short".into(),
-                            Some("UInt16") => "ushort".into(),
-                            Some("Byte") => "byte".into(),
-                            Some("SByte") => "sbyte".into(),
-                            Some("Boolean") => "bool".into(),
-                            Some("Char") => "char".into(),
-                            Some("Single") => "float".into(),
-                            Some("Double") => "double".into(),
-                            _ => kind,
-                        };
+                        let kind = self.basic_name(&kind).unwrap_or(kind);
                         let v = if self.kind(v).as_ref() == Some(&kind) { self.x(v, 13, names) } else { format!("({}){}", self.spell(&kind), self.x(v, 13, names)) };
                         return if outer > 13 { format!("((object){v})") } else { format!("(object){v}") };
                     }
@@ -2469,6 +2503,8 @@ fn implied(n: &dyn Names, c: &X, rest: &[S]) -> bool {
     match c {
         X::Bin("==", x, z) if zero(z) => surely(rest, x, &|y| match y {
             X::Dot(a, _) => a == x,
+            // (int)x
+            X::Call(f, args) if name(f).is_some_and(|f| f.starts_with("unbox_")) => args.first().map(bare_all) == Some(bare_all(x)),
             // x.Method(), a static one doesn't care
             X::Call(f, args) => who(n, f, args).is_some_and(|m| !m.fixed) && args.first().is_some_and(|a| *a == **x || matches!(a, X::Cast(k, a) if k.ends_with('*') && *a == *x)),
             _ => false,
