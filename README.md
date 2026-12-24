@@ -78,6 +78,9 @@ there's a **phone app** too. `android/build.sh` makes an app that lists what you
 ## in the terminal
 
 ```
+# nothing behind it: a screen to pick an app, watch it unlock and look through the files
+unmeta
+
 # just look: what it's made with, and which files in it are encrypted
 unmeta app.apk
 
