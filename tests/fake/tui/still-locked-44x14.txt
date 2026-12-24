@@ -1,0 +1,14 @@
+
+   ! the game's own code is still …  1:14
+     global-metadata.dat didn't open:
+     couldn't place every section, got as
+     that file says what everything in
+     the game is called, so without it
+     everything that wasn't locked is
+     saved. the folder has 214 files,
+   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+      · config.bin                  4 KB
+      · levels.json                18 KB
+
+         o open the folder   q quit

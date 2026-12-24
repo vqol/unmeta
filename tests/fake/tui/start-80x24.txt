@@ -1,0 +1,24 @@
+        ▄▄▄▄▄▄▄
+      ▄▄▄▄▄▄▄▄▄▄▄▄▄▄
+    ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄
+   ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄                                           ▟
+   ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄     ▟     ▙   ▟   ▙   ▟   ▄▟   ▙ ▗▟ ▄ ▙▖     ▌▗▟▗▄▖ ▖
+    ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄                                    ▄▄▄         ▄▄▄▄
+    ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄
+    ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄     ▖ ▙▄▗                        ▄ ▙▄▟ ▘  ▖ ▄▖▖ ▙▄▗
+     ▄▄▄▄▄▄▄▄▄▄▄▄▄▄
+          ▄▄▄▄▄▄▄
+
+   ❯ ▏drop an app in here, or type where it is
+   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+    ▸ made-up-game.apk            ~/Downloads         148.2 MB     just now
+      example-notes.apk           ~/apps               12.4 MB   2 days ago
+      test-one.xapk               .                    88.0 MB    yesterday
+      fake-puzzle.apk             .                    31.7 MB  3 weeks ago
+      sample-chat.apk             ~/Downloads          54.9 MB   5 days ago
+      from a phone                                              usb or wifi
+
+
+
+             enter open   ↑↓ pick   tab finish the path   esc quit

@@ -1,0 +1,24 @@
+
+                          │
+        ▄▄▄▄▄▄▄           │  ❯ ▏drop an app in here, or type where it is
+      ▄▄▄▄▄▄▄▄▄▄▄▄▄▄      │  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄     │
+   ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄    │   opened before
+   ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄    │   ▸ made-up-game.apk       148.2 MB     just now
+    ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄    │     example-notes.apk       12.4 MB   2 days ago
+    ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄    │
+    ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄    │   in this folder
+     ▄▄▄▄▄▄▄▄▄▄▄▄▄▄       │     test-one.xapk           88.0 MB    yesterday
+          ▄▄▄▄▄▄▄         │     fake-puzzle.apk         31.7 MB  3 weeks ago
+                          │
+          unmeta          │   in downloads
+          0.1.0           │     sample-chat.apk         54.9 MB   5 days ago
+                          │
+                          │   somewhere else
+                          │     from a phone                     usb or wifi
+                          │
+                          │
+                          │
+                          │
+
+             enter open   ↑↓ pick   tab finish the path   esc quit

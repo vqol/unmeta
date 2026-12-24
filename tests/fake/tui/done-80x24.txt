@@ -1,0 +1,24 @@
+
+   ! partly unlocked  made-up-game.apk                                   1:14
+     2 files unlocked, every one checked. 2 are still locked. the folder has
+     214 files, 48.3 MB
+     2 files only look encrypted, no key in the app opens them
+   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+    ▾ assets                    │ dump.cs                              2.4 MB
+      ▾ bin/Data/Managed        │
+        ● global-metad… 8.4 MB  │  1  // MadeUp.dll
+      ● config.bin        4 KB  │  2  namespace MadeUp.Example
+      · levels.json      18 KB  │  3  {
+    ▸ lib                       │  4      public class Player : MonoBehaviour
+    ▸ res                       │  5      {
+    · classes.dex       6.1 MB  │  6          // fields
+    · dump.cs           2.4 MB  │  7          private int health; // 0x18
+    · script.json       5.9 MB  │  8          public string title = "made up…
+                                │  9          private float speed = 4.5f; //…
+                                │ 10
+                                │ 11          // methods
+                                │ 12          public void Hit(int by) { } //…
+                                │ 13          private void Update() { } // 0…
+
+      o open the folder   c copy the log   s save the log   l log   q quit

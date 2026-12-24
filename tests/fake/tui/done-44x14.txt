@@ -1,0 +1,14 @@
+
+   ! partly unlocked  made-up-gam…   1:14
+     2 files unlocked, every one checked.
+     2 are still locked. the folder has
+     2 files only look encrypted, no key
+     in the app opens them
+   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+    ▸ res
+    · classes.dex                 6.1 MB
+    · dump.cs                     2.4 MB
+    · script.json                 5.9 MB
+
+         o open the folder   q quit

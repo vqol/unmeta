@@ -20,6 +20,15 @@ sha2 = "0.10"
 texture2ddecoder = "0.1.2"
 unicorn-engine = { version = "2", default-features = false, features = ["arch_aarch64"] }
 
+# the screen for `unmeta` with nothing behind it (src/tui). phones have their own app. crossterm is there for the keys, the mouse and
+# windows, everything that gets drawn is our own
+[target.'cfg(not(target_os = "android"))'.dependencies]
+crossterm = { version = "0.29", default-features = false, features = ["bracketed-paste", "events", "windows"] }
+unicode-width = "0.2"
+
+[target.'cfg(all(unix, not(target_os = "android")))'.dependencies]
+libc = "0.2"
+
 # still panics on number overflows, that's what debug is for. but without this the tests take so long they hit their own time limits
 [profile.dev]
 opt-level = 1

@@ -26,6 +26,8 @@ mod smali;
 pub mod sound;
 mod source;
 mod threads;
+#[cfg(not(target_os = "android"))]
+mod tui;
 mod unlock;
 pub mod update;
 mod xml;
@@ -367,6 +369,10 @@ pub fn run(mut args: Vec<String>) {
     SOURCE.store(args.iter().any(|a| a == "--source"), Relaxed);
     let a: Vec<&String> = args.iter().filter(|a| !matches!(a.as_str(), "-v" | "--ui" | "--look" | "--skip-locked" | "--readable" | "--smali" | "--assets" | "--source")).collect();
     if a.is_empty() {
+        #[cfg(not(target_os = "android"))]
+        if args.is_empty() && tui::fits() {
+            exit(tui::run());
+        }
         eprintln!("usage: unmeta <any.apk>    (just says what's in there. several split ones: add --look)\n       unmeta <any.apk>... <folder> [-v] [-t minutes] [-m version] [--skip-locked]    (everything it runs, unlocked)\n           that folder can have more in it: --readable (listings), --smali (java code you can change), --source (.java and .cs, needs jadx and ghidra), --assets (pictures, models, sounds)\n       unmeta <unity game.apk>... <out.dat> [-v] [-t minutes] [-m version]\n       unmeta <any other app.apk>... <out.zip> [-v] [-t minutes]\n       unmeta <libil2cpp.so> <global-metadata.dat> <out.dat> [-v] [-m version]\n       unmeta build <folder from --smali> <out.apk>    (puts it back together with what you changed, and signs it. a folder with only .smali: <out.dex>)\n       unmeta adb    (straight from a phone)\n       unmeta --update    (is there a newer one?)");
         exit(2)
     }

@@ -1,0 +1,24 @@
+
+                                                     ▟
+               ▟     ▙   ▟   ▙   ▟   ▄▟   ▙ ▗▟ ▄ ▙▖     ▌▗▟▗▄▖ ▖
+                                              ▄▄▄         ▄▄▄▄
+
+               ▖ ▙▄▗                        ▄ ▙▄▟ ▘  ▖ ▄▖▖ ▙▄▗
+
+  made-up-game.apk
+  made with Unity (il2cpp)
+  global-metadata.dat is encrypted
+
+    readable code              ●━━  a listing next to the code
+  ▸ source                     ●━━  real .java and .cs, can take a while
+    pictures, models, sounds   ●━━  everything it shows and plays
+    smali                      ●━━  java code you can change and pack again
+    give up after              3 min   10 min   30 min
+    save it to                 ~/made-up-game
+
+                                       go
+
+
+
+
+                  enter go   space switch   ↑↓ pick   esc back

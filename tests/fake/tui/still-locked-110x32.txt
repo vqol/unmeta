@@ -1,0 +1,32 @@
+
+   ! the game's own code is still locked  made-up-game.apk                                             1:14
+     global-metadata.dat didn't open: couldn't place every section, got as far as string (2 of 41)
+     that file says what everything in the game is called, so without it there's no c#
+     everything that wasn't locked is saved. the folder has 214 files, 48.3 MB
+   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+    ▾ assets                            │ levels.json                                                 18 KB
+      ▾ bin/Data/Managed                │
+      · config.bin                4 KB  │  1  {
+      · levels.json              18 KB  │  2    "made up": true,
+    ▸ lib                               │  3    "levels": [1, 2, 3]
+    ▸ res                               │  4  }
+    · classes.dex               6.1 MB  │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+
+             o open the folder   c copy the log   s save the log   l log   n another one   q quit

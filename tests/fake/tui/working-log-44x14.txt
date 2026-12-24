@@ -1,0 +1,14 @@
+                   unmeta             0:59
+
+         unlocking made-up-game.apk
+    step 3 of 6, running the game's own
+                loader, 0:15
+      ▇▇    ▇▇    ▇▇    ▇▇    ▇▇    ▇▇
+      ▇▇    ▇▇    ▇▇    ▇▇    ▇▇    ▇▇
+      ▇▇    ▇▇    ▇▇    ▇▇    ▇▇    ▇▇
+
+                decrypt
+            0:41  0:15
+
+
+ l hide the log   c copy the log   esc stop

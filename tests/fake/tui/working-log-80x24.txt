@@ -1,0 +1,24 @@
+                                     unmeta                               0:59
+
+                           unlocking made-up-game.apk
+                step 3 of 6, running the game's own loader, 0:15
+
+      ▇▇ ▇▇ ▇▇    ▇▇ ▇▇ ▇▇    ▇▇ ▇▇ ▇▇    ▇▇ ▇▇ ▇▇    ▇▇ ▇▇ ▇▇    ▇▇ ▇▇ ▇▇
+      ▇▇ ▇▇ ▇▇    ▇▇ ▇▇ ▇▇    ▇▇ ▇▇ ▇▇    ▇▇ ▇▇ ▇▇    ▇▇ ▇▇ ▇▇    ▇▇ ▇▇ ▇▇
+      ▇▇ ▇▇ ▇▇    ▇▇ ▇▇ ▇▇    ▇▇ ▇▇ ▇▇    ▇▇ ▇▇ ▇▇    ▇▇ ▇▇ ▇▇    ▇▇ ▇▇ ▇▇
+
+        read        find       decrypt     rebuild      save       assets
+                    0:41        0:15
+
+  made with: Unity (il2cpp)
+  global-metadata.dat is encrypted
+  metadata is 8421376 bytes, starts with [5e, 11, 90, a2, 7c], 99% looks enc…
+  61240 functions, 38 could be the loader
+  loader at 0x1a2b3c (guess #7), it opened "global-metadata.dat"
+    file handed over early
+    piece 0x1000 len 0x20000, 130561 bytes changed
+    piece 0x21000 len 0x4000, 16320 bytes changed
+
+
+
+          l hide the log   c copy the log   s save the log   esc stop

@@ -1,0 +1,14 @@
+                   unmeta
+
+  ❯ ▏drop an app in here, or type where i…
+  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+   ▸ made-up-game.apk
+     example-notes.apk
+     test-one.xapk
+     fake-puzzle.apk
+     sample-chat.apk
+     from a phone
+
+
+      enter open   ↑↓ pick   esc quit

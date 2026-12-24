@@ -1,0 +1,14 @@
+                   unmeta
+
+  made-up-game.apk
+  made with Unity (il2cpp)
+  global-metadata.dat is encrypted
+
+    readable code              ●━━
+  ▸ source                     ●━━
+    pictures, models, sounds   ●━━
+    smali                      ●━━
+    give up after              3  10  30 min
+    save it to                 …e-up-game
+                     go
+     enter go   space switch   esc back
