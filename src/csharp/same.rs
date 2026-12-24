@@ -53,7 +53,13 @@ impl Names for Fake {
         Some((format!("field{i}"), of.into(), 33, false))
     }
     fn method(&self, i: u32) -> Option<Method> {
-        Some(Method { name: format!("Method{i}"), owner: 30, fixed: false, takes: 1, kinds: vec![], back: "5".into(), open: false, prop: None, of: None })
+        // Method81(ref int), Method82(out struct 40), Method83(struct 40), Method84() of struct 40, Method85(ref some enum)
+        if (81..=85).contains(&i) {
+            let (kinds, ways) = [("p5", Some("ref")), ("ps40", Some("out")), ("s40", None), ("", None), ("p5", Some("?"))][i as usize - 81];
+            let takes = (i != 84) as usize;
+            return Some(Method { name: format!("Method{i}"), owner: 40, fixed: i != 84, takes, kinds: vec![kinds.into(); takes], ways: vec![ways; takes], back: "5".into(), open: false, prop: None, of: None });
+        }
+        Some(Method { name: format!("Method{i}"), owner: 30, fixed: false, takes: 1, kinds: vec![], ways: vec![], back: "5".into(), open: false, prop: None, of: None })
     }
     fn generic(&self, _: u32) -> Option<(Method, u64)> {
         None
@@ -61,7 +67,19 @@ impl Names for Fake {
     fn type_name(&self, _: u32) -> Option<String> {
         None
     }
+    fn way(&self, p: u32) -> Option<&'static str> {
+        (p == 801).then_some("ref")
+    }
+    fn is_struct(&self, i: u32) -> bool {
+        i == 40
+    }
+    fn is_propertys(&self, f: u32) -> bool {
+        f == 161
+    }
     fn param(&self, i: u32) -> Option<(String, String)> {
+        if i == 801 {
+            return Some(("some".into(), "p5".into()));
+        }
         Some((format!("param{i}"), "5".into()))
     }
     fn class(&self, i: u32) -> Option<String> {
@@ -533,7 +551,7 @@ fn break_it(b: &mut Vec<S>, s: &mut u64) {
 const MORE: &str = include_str!("../../tests/fake/loops.txt");
 
 fn text(b: &[S], kinds: &HashMap<String, String>) -> String {
-    let mut w = Work { n: &Fake, kinds: kinds.clone(), odd: BTreeSet::new(), taken: HashSet::new(), class: 33, given: HashSet::new(), me: None };
+    let mut w = Work { n: &Fake, kinds: kinds.clone(), odd: BTreeSet::new(), taken: HashSet::new(), class: 33, given: HashSet::new(), me: None, refs: HashSet::new() };
     let mut out = String::new();
     w.lines(b, 0, &HashMap::new(), &mut out);
     out
@@ -553,7 +571,7 @@ fn does_the_same_as_before() {
             for _ in 0..mistakes % 4 {
                 break_it(&mut b, &mut s);
             }
-            let mut w = Work { n: &Fake, kinds: kinds.clone(), odd: BTreeSet::new(), taken: HashSet::new(), class: 33, given: given.clone(), me: None };
+            let mut w = Work { n: &Fake, kinds: kinds.clone(), odd: BTreeSet::new(), taken: HashSet::new(), class: 33, given: given.clone(), me: None, refs: HashSet::new() };
             let mut new = b.clone();
             w.clean(&mut new);
             changed += (new != b) as usize;
@@ -578,15 +596,50 @@ fn does_the_same_as_before() {
 fn a_pointer_to_a_field_goes_away() {
     let c = "\nvoid m_1(T_33 *this,void *method)\n\n{\n  T_31 **a;\n  T_31 *b;\n  \n  a = &this->f_153;\n  *a = (T_31 *)0x0;\n  barrier_1(a,0);\n  b = *a;\n  a = &this->f_157;\n  *a = b;\n  barrier_1(a,b);\n  if (*a != (T_31 *)0x0) {\n    this->f_167 = *a;\n  }\n  return;\n}\n";
     let (mut b, kinds, given) = read(c).unwrap();
-    let mut w = Work { n: &Fake, kinds, odd: BTreeSet::new(), taken: HashSet::new(), class: 33, given, me: None };
+    let mut w = Work { n: &Fake, kinds, odd: BTreeSet::new(), taken: HashSet::new(), class: 33, given, me: None, refs: HashSet::new() };
     w.clean(&mut b);
     let out = text(&b, &w.kinds);
     assert!(!out.contains('*') && !out.contains('&'), "{out}");
     // the thing it's in is another one by then, so it has to stay
     let c = "\nvoid m_1(T_33 *this,void *method)\n\n{\n  T_31 **a;\n  T_33 *b;\n  \n  b = this;\n  a = &b->f_153;\n  b = (T_33 *)m_7(this);\n  *a = (T_31 *)0x0;\n  a = &b->f_157;\n  *a = (T_31 *)0x0;\n  return;\n}\n";
     let (mut b, kinds, given) = read(c).unwrap();
-    let mut w = Work { n: &Fake, kinds, odd: BTreeSet::new(), taken: HashSet::new(), class: 33, given, me: None };
+    let mut w = Work { n: &Fake, kinds, odd: BTreeSet::new(), taken: HashSet::new(), class: 33, given, me: None, refs: HashSet::new() };
     w.clean(&mut b);
     let out = text(&b, &w.kinds);
     assert!(out.contains("a = &b.field153;\nb = Type30.Method7(this);\n*a = null;"), "{out}");
+}
+
+#[test]
+fn refs() {
+    let say = |body: &str| {
+        let d = translate(&format!("int m_1(T_33 *this,int *p_801,void *method)\n{{\n  int n;\n  float f;\n  T_40 s;\n  T_41 o;\n  int *q;\n{body}\n}}\n"), 33, &Fake).unwrap();
+        (d.body.split_whitespace().collect::<Vec<_>>().join(" "), d.odd.is_empty())
+    };
+    for (c, want) in [
+        ("n = 5; m_81(&n,0); return n;", "Type40.Method81(ref num);"),
+        ("m_81(&this->f_160,0); return 1;", "Type40.Method81(ref field160);"),
+        ("m_82(&s,0); return m_84(&s,0);", "Type40.Method82(out type40); return type40.Method84();"),
+        ("m_82(&s,0); m_83(&s,0); return 1;", "Type40.Method83(type40);"),
+        ("q = p_801; *q = 3; return 1;", "some = 3; return 1;"),
+        // its own ref: what's in it, and handing it on
+        ("*p_801 = 3; m_81(p_801,0); return *p_801;", "some = 3; Type40.Method81(ref some); return some;"),
+    ] {
+        let (s, clean) = say(c);
+        assert!(clean && s.contains(want), "{clean} {s}");
+    }
+    for c in [
+        // not exactly what it wants
+        "f = 1.0; m_81(&f,0); return 1;", "m_82(&o,0); return 1;", "m_83(&o,0); return 1;", "return m_84(&o,0);",
+        // a number, not a ref to one
+        "n = 5; m_81(n,0); return n;",
+        // it says int, but it's an enum
+        "n = 5; m_85(&n,0); return n;",
+        // that's a property
+        "m_81(&this->f_161,0); return 1;",
+        // where it is, not what's in there
+        "this->f_160 = p_801; return 1;", "p_801 = p_801 + 1; return *p_801;",
+    ] {
+        let (s, clean) = say(c);
+        assert!(!clean, "{s}");
+    }
 }

@@ -55,6 +55,17 @@ pub trait Names {
     fn comes_from(&self, a: u32, b: u32) -> bool;
     /// the field that's that far into one of these, and how many bytes it has. None when there's not exactly one
     fn field_at(&self, class: u32, at: u32) -> Option<(u32, u32)>;
+    /// ref, out or in, when that's how the method gets this one
+    fn way(&self, _param: u32) -> Option<&'static str> {
+        None
+    }
+    fn is_struct(&self, _class: u32) -> bool {
+        false
+    }
+    /// what an `int Lives { get; set; }` keeps it in. nobody can write its name, and a property can't be a ref
+    fn is_propertys(&self, _field: u32) -> bool {
+        false
+    }
     /// the fields of a List: what's in it, how many, and how often it changed
     fn list(&self) -> Option<[u32; 3]> {
         None
@@ -76,6 +87,8 @@ pub struct Method {
     pub takes: usize,
     /// what kind of thing each of those is
     pub kinds: Vec<String>,
+    /// ref, out or in
+    pub ways: Vec<Option<&'static str>>,
     pub back: String,
     /// a child can have its own one of these
     pub open: bool,
@@ -762,6 +775,8 @@ struct Work<'a> {
     given: HashSet<String>,
     /// which method this is
     me: Option<u32>,
+    /// the ones it got as a ref, that stay what they are the whole time
+    refs: HashSet<String>,
 }
 
 /// what comes out for one method
@@ -850,12 +865,13 @@ pub fn translate(c: &str, class: u32, n: &dyn Names) -> Option<Done> {
     }
     let (mut b, kinds, given) = read(c)?;
     let me = c.split_once('(').and_then(|x| id(x.0.rsplit(|c: char| c.is_whitespace() || c == '*').next()?, "m_"));
-    let mut w = Work { n, kinds, odd: BTreeSet::new(), taken: HashSet::new(), class, given, me };
+    let mut w = Work { n, kinds, odd: BTreeSet::new(), taken: HashSet::new(), class, given, me, refs: HashSet::new() };
     #[cfg(test)]
     let before = (b.clone(), w.kinds.clone());
     w.clean(&mut b);
     #[cfg(test)]
     let after = (b.clone(), w.kinds.clone());
+    w.find_refs(&b);
     w.in_pieces(&b);
     let (base, starts) = w.constructor(&mut b);
     let mut names = w.names(&mut b);
@@ -1733,6 +1749,83 @@ impl Work<'_> {
         all.iter().map(|x| self.x(x, 1, names)).collect::<Vec<_>>().join(", ")
     }
 
+    /// Int32 is int
+    fn basic(&self, class: u32) -> Option<&'static str> {
+        if !self.n.is_plain(class) {
+            return None;
+        }
+        Some(match &self.short(class)[..] {
+            "Int32" => "int",
+            "UInt32" => "uint",
+            "Int64" => "long",
+            "UInt64" => "ulong",
+            "Int16" => "short",
+            "UInt16" => "ushort",
+            "Byte" => "byte",
+            "SByte" => "sbyte",
+            "Boolean" => "bool",
+            "Single" => "float",
+            "Double" => "double",
+            _ => return None,
+        })
+    }
+
+    /// a variable, a field or something in an array: what a ref can be to
+    fn is_place(&self, x: &X) -> bool {
+        match x {
+            X::Name(n) => n != "this" && self.kinds.contains_key(n),
+            X::Dot(_, f) => id(f, "f_").is_some_and(|f| !self.n.is_propertys(f)),
+            X::At(..) => self.kind(x).is_some(),
+            _ => false,
+        }
+    }
+
+    fn find_refs(&mut self, b: &[S]) {
+        let all: Vec<String> = self.given.iter().filter(|v| id(v, "p_").and_then(|p| self.n.way(p)).is_some_and(|w| w != "?")).cloned().collect();
+        for v in all {
+            let me = X::Name(v.clone());
+            // what's in there, a part of it, or handing it on. anything else is about where it is, c# has no word for that
+            let (mut good, mut set) = (0, false);
+            each(b, &mut |x| match x {
+                X::Dot(a, _) | X::Un("*", a) if **a == me => good += 1,
+                X::Call(_, args) => good += args.iter().filter(|a| **a == me).count(),
+                X::Bin(o, a, _) if power(o) == 1 && **a == me => set = true,
+                _ => {}
+            });
+            if !set && good == uses(b, &me) {
+                self.refs.insert(v);
+            } else {
+                self.odd("memory it reads without saying what's there");
+            }
+        }
+    }
+
+    /// (what kind, how), when it's one of the method's own refs
+    fn given_as(&self, v: &str) -> Option<(String, &'static str)> {
+        let p = id(v, "p_").filter(|_| self.refs.contains(v))?;
+        // the compiler makes some without a name
+        self.n.param(p).filter(|p| !p.0.is_empty()).and_then(|(_, k)| Some((k, self.n.way(p)?)))
+    }
+
+    /// `&x` is `ref x` when the method wants one, and x is exactly that kind
+    fn as_ref(&mut self, x: &X, letter: &str, way: Option<&'static str>, names: &HashMap<String, String>) -> X {
+        let of = letter.strip_prefix('p').unwrap_or("");
+        let is = |me: &Self, x: &X, letter: &str| me.is_place(x) && me.kind(x).is_some_and(|k| {
+            c_kind(letter).is_some_and(|c| c == k || id(&k, "T_").and_then(|k| me.basic(k)) == Some(&c))
+        });
+        match (x, way) {
+            (X::Un("&", a), Some(way)) if way != "?" && is(self, a, of) => X::Text(format!("{way} {}", self.x(a, 13, names))),
+            // a big struct goes by where it is, and it's a copy nobody looks at after
+            (X::Un("&", a), None) if letter.starts_with('s') && matches!(&**a, X::Name(_)) && is(self, a, letter) => (**a).clone(),
+            (X::Name(v), Some(way)) if self.given_as(v).is_some_and(|(k, had)| k == letter && (had != "in" || way == "in")) => X::Text(format!("{way} {}", self.x(x, 13, names))),
+            (_, Some(_)) => {
+                self.odd("memory it reads without saying what's there");
+                x.clone()
+            }
+            _ => x.clone(),
+        }
+    }
+
     /// `this.name` only when there's something else with that name around
     fn mine(&self, n: String) -> String {
         if self.taken.contains(&n) { format!("this.{n}") } else { n }
@@ -1785,6 +1878,8 @@ impl Work<'_> {
             }
             X::Num(n) => number(n),
             X::Text(s) => s.clone(),
+            // the whole thing the method is on, or got as a ref
+            X::Un("*", a) if matches!(&**a, X::Name(n) if n == "this" && self.n.is_struct(self.class) || self.given_as(n).is_some()) => self.x(a, outer, names),
             X::Un(o, a) => {
                 if matches!(*o, "*" | "&") {
                     self.odd("memory it reads without saying what's there");
@@ -1851,6 +1946,10 @@ impl Work<'_> {
                         }
                     }
                     self.odd("leftovers from the machine code");
+                }
+                // the number inside of an int is the int
+                if !fixed && name(a) != Some("this") && self.basic(owner).is_some() && self.kind(a).is_some_and(|k| k == format!("T_{owner}")) {
+                    return self.x(a, outer, names);
                 }
                 if self.n.list().is_some_and(|l| l.iter().any(|i| id(f, "f_") == Some(*i))) {
                     self.odd("the inside of a list");
@@ -1952,13 +2051,19 @@ impl Work<'_> {
                 }
                 let args = &args[..args.len() - 1];
                 let (of, args) = if m.fixed { (None, args) } else { (args.first(), &args[1.min(args.len())..]) };
-                let args: Vec<X> = args.iter().enumerate().map(|(i, x)| if m.kinds.get(i).is_some_and(|k| k == "f") { half(x) } else { x.clone() }).collect();
+                let args: Vec<X> = args.iter().enumerate().map(|(i, x)| match (m.kinds.get(i), m.ways.get(i).copied().flatten()) {
+                    (Some(k), None) if k == "f" => half(x),
+                    (Some(k), way) => self.as_ref(x, k, way, names),
+                    _ => x.clone(),
+                }).collect();
                 let args = &args[..];
                 let to = match of {
                     None if m.of.is_some() => m.of.clone().unwrap_or_default() + ".",
                     None if m.owner == self.class => String::new(),
                     None => self.short(m.owner) + ".",
                     Some(X::Name(n)) if n == "this" => String::new(),
+                    // c# hands over where a struct is by itself
+                    Some(X::Un("&", x)) if m.of.is_none() && self.is_place(x) && self.kind(x).is_some_and(|k| k == format!("T_{}", m.owner) || self.basic(m.owner) == Some(&k)) => self.x(x, TOP, names) + ".",
                     // everything its parents can do, it can do too
                     Some(X::Cast(k, x)) if id(k.trim_end_matches('*'), "T_") == Some(m.owner) && self.kind(x).and_then(|k| id(k.strip_suffix('*')?, "T_")).is_some_and(|k| self.n.comes_from(k, m.owner)) => match name(x) {
                         // it would run its own one otherwise

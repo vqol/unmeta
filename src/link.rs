@@ -218,6 +218,15 @@ fn types_table(b: &[u8], s: &Solved) -> Option<Types> {
     hit
 }
 
+/// the first bits of a type are what the parameter said: 1 = in, 2 = out, both = a normal ref
+fn way(bits: u32) -> &'static str {
+    match bits & 3 {
+        1 => "in",
+        2 => "out",
+        _ => "ref",
+    }
+}
+
 impl csharp::Names for Linked<'_> {
     fn field(&self, i: u32) -> Option<(String, String, u32, bool)> {
         let [name, of] = self.s.row("fields", i, ["name", "type"])?;
@@ -227,8 +236,10 @@ impl csharp::Names for Linked<'_> {
     }
     fn method(&self, i: u32) -> Option<csharp::Method> {
         let [name, owner, flags, takes, back, p0] = self.s.row("methods", i, ["name", "owner", "flags", "paramCount", "return", "params"])?;
-        let kinds = (0..takes).map_while(|k| self.s.row("parameters", p0.checked_add(k)?, ["type"])).map(|r| self.letter_fine(r[0])).collect();
-        Some(csharp::Method { name: self.s.string(name), owner, fixed: flags & 0x10 != 0, takes: takes as usize, kinds, back: self.letter_fine(back), open: flags & 0x40 != 0, prop: self.props.get(&i).cloned(), of: None })
+        let params: Vec<u32> = (0..takes).map_while(|k| self.s.row("parameters", p0.checked_add(k)?, ["type"])).map(|r| r[0]).collect();
+        let kinds = params.iter().map(|p| self.letter_fine(*p)).collect();
+        let ways = params.iter().map(|p| self.way_of(*p)).collect();
+        Some(csharp::Method { name: self.s.string(name), owner, fixed: flags & 0x10 != 0, takes: takes as usize, kinds, ways, back: self.letter_fine(back), open: flags & 0x40 != 0, prop: self.props.get(&i).cloned(), of: None })
     }
     fn generic(&self, i: u32) -> Option<(csharp::Method, u64)> {
         let g = self.generics.as_ref()?;
@@ -295,6 +306,15 @@ impl csharp::Names for Linked<'_> {
             "G" => self.def_of(self.types.as_ref()?, n as u64),
             _ => self.def_of(self.types.as_ref()?, self.type_place(n)?),
         }
+    }
+    fn way(&self, p: u32) -> Option<&'static str> {
+        self.way_of(self.s.row("parameters", p, ["type"])?[0])
+    }
+    fn is_struct(&self, class: u32) -> bool {
+        self.s.row("typeDefinitions", class, ["bits"]).is_some_and(|r| r[0] & 1 != 0)
+    }
+    fn is_propertys(&self, field: u32) -> bool {
+        self.s.row("fields", field, ["name"]).is_some_and(|r| self.own_name(&self.s.string(r[0])) != self.s.string(r[0]))
     }
     fn list(&self) -> Option<[u32; 3]> {
         *self.list.get_or_init(|| {
@@ -518,7 +538,7 @@ impl Linked<'_> {
             0x1d => next(inside) + "[]",
             _ => "?".into(),
         };
-        if bits & t.by_ref != 0 { format!("ref {name}") } else { name }
+        if bits & t.by_ref != 0 { format!("{} {name}", way(bits)) } else { name }
     }
 
     /// same as il2cppdumper's, so the ghidra and ida scripts that come with it can read it
@@ -664,7 +684,7 @@ impl Linked<'_> {
                     return None;
                 }
                 // Thing<int> instead of Thing<T>, and the number if that one got one
-                structs.get(d as usize)?.replace(&c_name(&self.type_name(d)), &c_name(name.strip_prefix("ref ").unwrap_or(&name)))
+                structs.get(d as usize)?.replace(&c_name(&self.type_name(d)), &c_name(["ref ", "out ", "in "].iter().find_map(|w| name.strip_prefix(w)).unwrap_or(&name)))
             }
             0x16 => "System_TypedReference".into(),
             0x18 => "System_IntPtr".into(),
@@ -1563,6 +1583,18 @@ impl Linked<'_> {
     }
 
     /// same as letter, but List<int> isn't just any object
+    /// ref, out or in. `?` = a ref to an enum, a char or an IntPtr: our letters call those a number, and for a ref it has to be the real thing
+    fn way_of(&self, i: u32) -> Option<&'static str> {
+        let (t, at) = (self.types.as_ref()?, self.type_place(i)?);
+        let bits = u32at(self.b, at as usize + 8);
+        let number = || match bits >> 16 & 0xff {
+            0x03 | 0x18 | 0x19 => true,
+            0x11 | 0x12 => self.s.row("typeDefinitions", u64at(self.b, at as usize) as u32, ["bits"]).is_some_and(|r| r[0] & 2 != 0),
+            _ => false,
+        };
+        (bits & t.by_ref != 0).then(|| if number() { "?" } else { way(bits) })
+    }
+
     fn letter_fine(&self, i: u32) -> String {
         self.type_place(i).map_or("?".into(), |at| self.letter_in(at, 0, None, true))
     }
