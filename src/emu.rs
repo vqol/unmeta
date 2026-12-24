@@ -1142,7 +1142,23 @@ impl<'a> Start<'a> {
         // decrypt than a small one, and watching memory is ~3x slower again. bounded by the time left for the whole search
         let remaining = deadline.saturating_duration_since(Instant::now()).as_micros() as u64;
         let micros = per_try_micros(self.meta.len(), how.watch, remaining);
-        let end = uc.emu_start(LOAD_BASE + entry, DONE, micros, 0);
+        // for tests: a computer that's this slow
+        let micros = std::env::var("UNMETA_TRY").ok().and_then(|n| n.parse::<u64>().ok()).map_or(micros, |ms| ms.saturating_mul(1000).clamp(1, micros));
+        let mut begin = Instant::now();
+        let mut end = uc.emu_start(LOAD_BASE + entry, DONE, micros, 0);
+        // a slow computer isn't the game's fault: as long as more of the file keeps getting unlocked it can go on
+        let mut part = micros;
+        let mut done = 0.0;
+        while end.is_ok() && begin.elapsed().as_micros() as u64 >= part && uc.get_data().note.is_empty() && Instant::now() < deadline {
+            let (pc, now) = (uc.reg_read(R::PC).unwrap_or(DONE), unlocked(&uc));
+            if pc == DONE || now <= done || now >= 1.0 {
+                break;
+            }
+            done = now;
+            part = (micros / 3).min(deadline.saturating_duration_since(Instant::now()).as_micros() as u64).max(1);
+            begin = Instant::now();
+            end = uc.emu_start(pc, DONE, part, 0);
+        }
         crate::at(3, unlocked(&uc), "the game's own loader is done");
         let raw_pc = uc.reg_read(R::PC).unwrap_or(0);
         let pc = if raw_pc >= LOAD_BASE && raw_pc < LOAD_BASE + self.e.image.len() as u64 { raw_pc - LOAD_BASE } else { raw_pc };

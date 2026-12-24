@@ -877,6 +877,20 @@ fn keeps_talking_while_its_busy() {
     assert!(said.contains(" million steps"), "{said}");
 }
 
+/// a try only gets so long, but one that's getting somewhere isn't cut off because the computer is slow
+#[test]
+fn slow_computer() {
+    let want = &clean().1;
+    exact(build("slower", "in_place", &["-O1", "-DSLOW=1500"], &xor(want)), want);
+    let p = |n: &str| format!("{}/slower/{n}", env!("CARGO_TARGET_TMPDIR"));
+    let _ = fs::remove_file(p("out.dat"));
+    let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).env("UNMETA_TRY", "700").args([p("game.so"), p("meta.dat"), p("out.dat"), "--ui".into()]).output().unwrap();
+    assert!(o.status.success() && fs::read(p("out.dat")).unwrap() == *want, "{o:?}");
+    // the first one is enough, it doesn't have to start over
+    let said = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(said.matches("@at 3 0 ").count() == 1, "{said}");
+}
+
 /// with several cores the answers come in any order, that can't change anything: same loader, same bytes, same things said
 fn same_with_more_cores(name: &str, want: &[u8]) -> Vec<String> {
     let p = |n: &str| format!("{}/{name}/{n}", env!("CARGO_TARGET_TMPDIR"));
