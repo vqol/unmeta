@@ -29,6 +29,7 @@ pub struct Linked<'a> {
     first_slot: OnceLock<Option<u64>>,
     starters: OnceLock<HashMap<u32, csharp::Starter>>,
     list: OnceLock<Option<[u32; 3]>>,
+    delegate: OnceLock<Option<(u32, [Option<u32>; 2], u32)>>,
     /// classes in il2cpp's own globals: where, which one
     basics: OnceLock<Vec<(u64, u32)>>,
     object: OnceLock<Option<u32>>,
@@ -141,7 +142,7 @@ pub fn link<'a>(e: &'a Elf, b: &'a [u8], s: &'a Solved) -> Result<Linked<'a>, St
     }
     let types = types_table(b, s);
     let generics = types.as_ref().and_then(|t| generics_table(b, t, methods.len() as u32, &code));
-    let mut me = Linked { e, b, s, methods, types, generics, outer, field_owner, props, first_slot: OnceLock::new(), starters: OnceLock::new(), list: OnceLock::new(), basics: OnceLock::new(), object: OnceLock::new(), first: OnceLock::new(), lays: OnceLock::new() };
+    let mut me = Linked { e, b, s, methods, types, generics, outer, field_owner, props, first_slot: OnceLock::new(), starters: OnceLock::new(), list: OnceLock::new(), delegate: OnceLock::new(), basics: OnceLock::new(), object: OnceLock::new(), first: OnceLock::new(), lays: OnceLock::new() };
     me.share();
     Ok(me)
 }
@@ -323,11 +324,36 @@ impl csharp::Names for Linked<'_> {
     fn is_propertys(&self, field: u32) -> bool {
         self.s.row("fields", field, ["name"]).is_some_and(|r| self.own_name(&self.s.string(r[0])) != self.s.string(r[0]))
     }
+    fn delegate(&self) -> Option<(u32, [Option<u32>; 2], u32)> {
+        *self.delegate.get_or_init(|| {
+            let of = self.fields_of("Delegate", "System")?;
+            Some((of("invoke_impl")?, [of("method_code"), of("m_target")], of("method")?))
+        })
+    }
+    fn invoke(&self, kind: &str) -> Option<String> {
+        let (k, n) = kind.split_once('_')?;
+        let n: u32 = n.parse().ok()?;
+        let d = match k {
+            "T" => n,
+            "G" => self.def_of(self.types.as_ref()?, Some(n as u64).filter(|at| at + 12 <= self.b.len() as u64)?)?,
+            "Y" => self.def_of(self.types.as_ref()?, self.type_place(n)?)?,
+            _ => return None,
+        };
+        if !self.is_delegate(&d.to_string()) {
+            return None;
+        }
+        let [first, many] = self.s.row("typeDefinitions", d, ["methods", "methodCount"])?;
+        let mut all = (first..first.checked_add(many)?).filter(|m| self.s.row("methods", *m, ["name"]).is_some_and(|r| self.s.string(r[0]) == "Invoke"));
+        let m = all.next().filter(|_| all.next().is_none())?;
+        Some(match k {
+            "T" => format!("inv_{m}"),
+            "Y" => format!("inv_{m}_{}", self.type_place(n)?),
+            _ => format!("inv_{m}_{n}"),
+        })
+    }
     fn list(&self) -> Option<[u32; 3]> {
         *self.list.get_or_init(|| {
-            let mut all = self.s.rows("typeDefinitions", ["name", "namespace", "fields", "fieldCount"]).filter(|r| self.s.string(r[0]) == "List`1" && self.s.string(r[1]) == "System.Collections.Generic");
-            let [_, _, first, many] = all.next().filter(|_| all.next().is_none())?;
-            let of = |name: &str| (first..first.checked_add(many)?).find(|i| self.s.row("fields", *i, ["name"]).is_some_and(|r| self.s.string(r[0]) == name));
+            let of = self.fields_of("List`1", "System.Collections.Generic")?;
             Some([of("_items")?, of("_size")?, of("_version")?])
         })
     }
@@ -451,6 +477,14 @@ impl csharp::Names for Linked<'_> {
 }
 
 impl Linked<'_> {
+    /// name -> which field, for a class there's only one of
+    fn fields_of(&self, name: &str, space: &str) -> Option<impl Fn(&str) -> Option<u32> + '_> {
+        let mut all = self.s.rows("typeDefinitions", ["name", "namespace", "fields", "fieldCount"]).filter(|r| self.s.string(r[0]) == name && self.s.string(r[1]) == space);
+        let [_, _, first, many] = all.next().filter(|_| all.next().is_none())?;
+        let end = first.checked_add(many)?;
+        Some(move |name: &str| (first..end).find(|i| self.s.row("fields", *i, ["name"]).is_some_and(|r| self.s.string(r[0]) == name)))
+    }
+
     /// `int Lives { get; set; }` keeps it in a field nobody can write the name of
     fn own_name(&self, n: &str) -> String {
         n.strip_prefix('<').and_then(|n| n.strip_suffix(">k__BackingField")).filter(|n| !n.contains('.')).unwrap_or(n).into()

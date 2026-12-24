@@ -53,6 +53,11 @@ impl Names for Fake {
         Some((format!("field{i}"), of.into(), 33, false))
     }
     fn method(&self, i: u32) -> Option<Method> {
+        // a delegate that takes (int, float, struct 40)
+        if i == 99 {
+            let kinds = ["5", "f", "s40"].map(String::from).to_vec();
+            return Some(Method { name: "Invoke".into(), owner: 47, fixed: false, takes: 3, kinds, ways: vec![None; 3], back: "5".into(), open: false, prop: None, of: None });
+        }
         // constructors: 91 = object's own, 92 = Type42(int), 93 = Type33's, 94 = List<T>'s
         if (91..=94).contains(&i) {
             let (owner, takes) = [(41, 0), (42, 1), (33, 0), (43, 0)][i as usize - 91];
@@ -71,6 +76,12 @@ impl Names for Fake {
     }
     fn type_name(&self, _: u32) -> Option<String> {
         None
+    }
+    fn delegate(&self) -> Option<(u32, [Option<u32>; 2], u32)> {
+        Some((171, [Some(172), None], 173))
+    }
+    fn invoke(&self, kind: &str) -> Option<String> {
+        (kind == "T_47").then(|| "inv_99".into())
     }
     /// Type44(int a) { field160 = a; field161 = 7; }
     fn starter(&self, i: u32) -> Option<&Starter> {
@@ -691,6 +702,25 @@ fn new_things() {
         "k = m_84(p_4,0); n = m_84(5,0); m_92(this,n + k,0); return;",
     ] {
         let (s, clean) = say(c);
+        assert!(!clean, "{s}");
+    }
+}
+
+#[test]
+fn stored_code() {
+    let say = |body: &str| {
+        let d = translate(&format!("int m_1(T_33 *this,int p_4,T_47 *d,T_47 *e,T_30 *o,void *method)\n{{\n  long *l;\n  T_40 s;\n  T_41 t;\n{body}\n}}\n"), 33, &Fake).unwrap();
+        (d.body.split_whitespace().collect::<Vec<_>>().join(" "), d.odd.is_empty())
+    };
+    let call = "return (*(code *)d->f_171)(1.5,d->f_172,p_4,&s,d->f_173);";
+    let (s, clean) = say(call);
+    assert!(clean && s.ends_with("return type47(param4, 1.5f, type40);"), "{clean} {s}");
+    for (from, to) in [
+        // somebody else's, not enough, in the wrong place, another struct
+        ("d->f_173", "e->f_173"), ("d->f_172", "e->f_172"), ("p_4,&s", "&s"), ("1.5,d->f_172,", "d->f_172,1.5,"), ("&s", "&t"), ("d->f_171", "d->f_170"),
+    ] {
+        assert!(call.contains(from));
+        let (s, clean) = say(&call.replacen(from, to, 1));
         assert!(!clean, "{s}");
     }
 }

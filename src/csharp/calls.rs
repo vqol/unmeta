@@ -24,7 +24,7 @@ pub fn wanted(k: &X) -> Option<String> {
 /// `e = make_the_error(); throw e`
 pub fn makes_error(b: &[S]) -> bool {
     let [S::Do(X::Bin("=", e, call)), S::Do(stop @ X::Call(_, args)), ..] = b else { return false };
-    let ours = |f: &str| ["m_", "v_", "same_", "generic_", "new_", "make_"].iter().any(|p| f.starts_with(p));
+    let ours = |f: &str| ["m_", "v_", "inv_", "same_", "generic_", "new_", "make_"].iter().any(|p| f.starts_with(p));
     stops(&S::Do(stop.clone())) && args.first().map(bare_all) == Some(&**e) && matches!(bare_all(call), X::Call(f, a) if name(f).is_some_and(|f| !ours(f)) && a.iter().all(junk))
 }
 
@@ -171,6 +171,42 @@ impl Work<'_> {
     }
 
     /// `(*x.klass[600])(x, 5, x.klass[608])` is `x.Method(5)`
+    /// `(*d->code)(d->object, 5, d->method)` is `d(5)`
+    pub(super) fn invokes(&self, b: &mut Vec<S>) {
+        let Some((_, first, last)) = self.n.delegate() else { return };
+        change(b, &mut |x| {
+            let X::Call(f, args) = x else { return };
+            let Some(d) = stored(self.n, f) else { return };
+            let is = |a: &X, f: u32| matches!(bare_all(a), X::Dot(on, g) if bare_all(on) == bare_all(d) && id(g, "f_") == Some(f));
+            let Some(at) = args.iter().position(|a| first.iter().flatten().any(|f| is(a, *f))) else { return };
+            if at + 1 >= args.len() || !is(&args[args.len() - 1], last) || !quiet(d) {
+                return;
+            }
+            let Some((name, m)) = self.kind(d).and_then(|k| self.n.invoke(k.strip_suffix('*')?)).and_then(|f| Some((f.clone(), virt(self.n, &f)?))) else { return };
+            // numbers with a dot have registers of their own, so they come first in here
+            let (mut dots, mut rest) = (args[..at].iter(), args[at + 1..args.len() - 1].iter());
+            let mut out = vec![d.clone()];
+            for k in &m.kinds {
+                let a = match &k[..] {
+                    "f" | "d" => dots.next(),
+                    // could be in pieces
+                    k if k.starts_with(['s', '?']) => rest.next().filter(|a| match a {
+                        X::Un("&", a) => self.kind(a) == c_kind(k),
+                        a => self.kind(a) == c_kind(k),
+                    } && !k.starts_with('?')),
+                    _ => rest.next(),
+                };
+                let Some(a) = a else { return };
+                out.push(a.clone());
+            }
+            if dots.next().is_some() || rest.next().is_some() || m.kinds.len() != m.takes {
+                return;
+            }
+            out.push(X::Num("0".into()));
+            *x = X::Call(Box::new(X::Name(name)), out);
+        });
+    }
+
     pub(super) fn virtuals(&self, b: &mut Vec<S>) {
         let Some(start) = self.n.first_slot() else { return };
         // the class can be in a variable. right before, or it only ever gets that one thing
@@ -248,7 +284,7 @@ impl Work<'_> {
                 let S::Do(X::Bin("=", r, to)) = &b[i - 1] else { continue };
                 let (Some(rn), X::Call(f, args)) = (name(r), bare_all(to)) else { continue };
                 let [obj, k, X::Num(slot)] = &args[..] else { continue };
-                let (true, Some(kind), Some(slot)) = (name(f).is_some_and(|f| !["m_", "v_", "same_", "generic_", "new_", "is_", "swap_", "box_", "ready_", "start_", "make_", "barrier_", "check_", "stop_"].iter().any(|p| f.starts_with(p))), wanted(k), count(slot)) else { continue };
+                let (true, Some(kind), Some(slot)) = (name(f).is_some_and(|f| !["m_", "v_", "inv_", "same_", "generic_", "new_", "is_", "swap_", "box_", "ready_", "start_", "make_", "barrier_", "check_", "stop_"].iter().any(|p| f.starts_with(p))), wanted(k), count(slot)) else { continue };
                 let (r, of, k) = ((**r).clone(), bare_all(obj).clone(), bare_all(k).clone());
                 let mut from = i - 1;
                 let mut to = i;
@@ -587,8 +623,17 @@ pub fn unread(b: &mut Vec<S>, all: &HashSet<String>) {
 }
 
 /// v_12 = method 12, v_12_345 = the same in the type at 345
+/// d, when this is the code in it
+pub fn stored<'a>(n: &dyn Names, f: &'a X) -> Option<&'a X> {
+    let f = if let X::Un("*", f) = f { f } else { f };
+    match bare_all(f) {
+        X::Dot(d, f) if id(f, "f_").is_some_and(|f| n.delegate().is_some_and(|d| d.0 == f)) => Some(d),
+        _ => None,
+    }
+}
+
 pub fn virt(n: &dyn Names, f: &str) -> Option<Method> {
-    let f = f.strip_prefix("v_")?;
+    let f = f.strip_prefix("v_").or(f.strip_prefix("inv_"))?;
     let mut m = match f.split_once('_') {
         Some((m, at)) => n.method_of(m.parse().ok()?, at.parse().ok()?)?,
         None => n.method(f.parse().ok()?)?,

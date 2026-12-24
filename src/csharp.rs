@@ -36,6 +36,14 @@ pub trait Names {
     fn method_of(&self, i: u32, at: u64) -> Option<Method>;
     /// cls_5 or typ_5
     fn is_delegate(&self, class: &str) -> bool;
+    /// where a delegate keeps its code, what that wants first (two ways, it changed once), and what it wants last
+    fn delegate(&self) -> Option<(u32, [Option<u32>; 2], u32)> {
+        None
+    }
+    /// what calling one of these is: T_5 -> inv_12
+    fn invoke(&self, _kind: &str) -> Option<String> {
+        None
+    }
     /// type number 5 -> List<int>
     fn type_name(&self, i: u32) -> Option<String>;
     /// what's in that field when it's the type at 5, so with its <T>s filled in
@@ -782,7 +790,7 @@ fn zero(x: &X) -> bool {
 
 /// il2cpp's own helpers. they never have a name
 fn helper(x: &X) -> bool {
-    matches!(x, X::Call(f, _) if name(f).is_some_and(|n| !["m_", "v_", "generic_", "same_", "new_", "NEON_", "SUB", "ZEXT", "SEXT", "CONCAT", "Math"].iter().any(|p| n.starts_with(p))))
+    matches!(x, X::Call(f, _) if name(f).is_some_and(|n| !["m_", "v_", "inv_", "generic_", "same_", "new_", "NEON_", "SUB", "ZEXT", "SEXT", "CONCAT", "Math"].iter().any(|p| n.starts_with(p))))
 }
 
 /// which method this calls. the ones with <T>s share their code, the last thing they get says which one it is. and the code has to be the same
@@ -791,7 +799,7 @@ fn who(n: &dyn Names, f: &X, args: &[X]) -> Option<Method> {
     if let Some(i) = id(f, "m_") {
         return n.method(i);
     }
-    if f.starts_with("v_") {
+    if f.starts_with("v_") || f.starts_with("inv_") {
         return calls::virt(n, f);
     }
     let at = n.generic(id(f, "generic_")?)?.1;
@@ -975,6 +983,7 @@ impl Work<'_> {
         self.last_ones(b);
         self.interfaces(b);
         self.virtuals(b);
+        self.invokes(b);
         lists(b, &mut |b| {
             b.retain(|s| !set_up(s));
             // nothing left in there, and asking doesn't do anything either
@@ -2231,6 +2240,9 @@ impl Work<'_> {
                     },
                     Some(x) => self.x(x, TOP, names) + ".",
                 };
+                if name(f).is_some_and(|f| f.starts_with("inv_")) {
+                    return format!("{}({})", to.trim_end_matches('.'), self.list(args, names));
+                }
                 match (&m.prop, args) {
                     (Some((p, false)), []) if to.is_empty() => self.mine(p.clone()),
                     (Some((p, false)), []) => format!("{to}{p}"),

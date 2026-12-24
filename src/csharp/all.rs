@@ -562,11 +562,33 @@ impl Run<'_> {
             return Ok(now);
         }
         // the helper that finds an interface's slots
-        if let (false, [x, k, X::Num(slot)]) = (n.is_empty() || ["m_", "v_", "generic_", "same_", "new_", "make_"].iter().any(|p| n.starts_with(p)), args) {
+        if let (false, [x, k, X::Num(slot)]) = (n.is_empty() || ["m_", "v_", "inv_", "generic_", "same_", "new_", "make_"].iter().any(|p| n.starts_with(p)), args) {
             if let (V::A(x, 0), V::A(k, 0)) = (self.x(x)?, self.x(k)?) {
                 if k.starts_with("cls_") || k.starts_with("typ_") {
                     return Ok(V::A(format!("found {x} {k} {slot}"), 0));
                 }
+            }
+        }
+        // a delegate: what it's called on, then the ones with a dot, then the rest
+        if let (true, Some(m)) = (n.starts_with("inv_"), calls::virt(self.n, &n)) {
+            let all = args[..args.len() - 1].iter().map(|a| self.x(a)).collect::<Result<Vec<_>, _>>()?;
+            self.thing(&all[0])?;
+            let dot = |i: &usize| matches!(&m.kinds[*i][..], "f" | "d");
+            let order: Vec<usize> = (0..m.takes).filter(dot).chain((0..m.takes).filter(|i| !dot(i))).collect();
+            let sorted: Vec<V> = [0].into_iter().chain(order.into_iter().map(|i| i + 1)).map(|i| all[i].clone()).collect();
+            return Ok(self.ran("invoke", &sorted));
+        }
+        if let (Some(d), Some((_, first, last))) = (calls::stored(self.n, f), self.n.delegate()) {
+            let d = self.x(d)?;
+            let of = self.thing(&d)?;
+            let mut all = args.iter().map(|a| self.x(a)).collect::<Result<Vec<_>, _>>()?;
+            let mut part = |f: u32| self.load(&P::In(of.clone(), format!("f_{f}"))).map(|v| say(&v));
+            let (first, last) = (first.into_iter().flatten().map(&mut part).collect::<Result<Vec<_>, _>>()?, part(last)?);
+            if let (Some(at), true) = (all.iter().position(|a| first.contains(&say(a))), all.last().map(say) == Some(last)) {
+                all.pop();
+                all.remove(at);
+                all.insert(0, d);
+                return Ok(self.ran("invoke", &all));
             }
         }
         if let Some(m) = calls::virt(self.n, &n) {
@@ -701,17 +723,21 @@ impl Run<'_> {
             let s = format!("{}({})", n.rsplit(['.', '_']).next().unwrap_or("").to_uppercase(), list(self, &all));
             return Ok(self.calc(s, v));
         }
+        Ok(self.ran(&what, &all))
+    }
+    fn ran(&mut self, what: &str, all: &[V]) -> V {
+        let list = all.iter().map(|v| self.say(v)).collect::<Vec<_>>().join(", ");
         self.calls += 1;
-        self.said.push(format!("{what}({})", list(self, &all)));
+        self.said.push(format!("{what}({})", list));
         self.mem.clear();
-        for a in &all {
+        for a in all {
             if let V::At(P::Local(n)) = a {
                 let part = format!("{n}.");
                 self.vars.retain(|k, _| !k.starts_with(&part));
                 self.vars.insert(n.clone(), V::A(format!("out#{}", self.calls), 0));
             }
         }
-        Ok(V::A(format!("{what}#{}", self.calls), 0))
+        V::A(format!("{what}#{}", self.calls), 0)
     }
     /// everything those do on the inside, the long way
     fn list(&mut self, what: &str, args: &[X]) -> Result<V, No> {
