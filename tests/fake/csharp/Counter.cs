@@ -7,7 +7,7 @@ public class Counter
     Coin thing; // 0x10
     object any; // 0x18
     int size; // 0x20
-    int more; // 0x28
+    int more; // 0x24
 
     public static object Same(object a)
     {

@@ -37,6 +37,14 @@ pub trait Names {
     fn is_delegate(&self, class: &str) -> bool;
     /// type number 5 -> List<int>
     fn type_name(&self, i: u32) -> Option<String>;
+    /// what's in that field when it's the type at 5, so with its <T>s filled in
+    fn field_in(&self, _: u64, _: u32) -> Option<String> {
+        None
+    }
+    /// type number 5 as a letter
+    fn type_letter(&self, _: u32) -> Option<String> {
+        None
+    }
     fn param(&self, i: u32) -> Option<(String, String)>;
     fn class(&self, i: u32) -> Option<String>;
     fn text(&self, i: u32) -> Option<String>;
@@ -322,7 +330,7 @@ impl Read {
     fn kind(&mut self) -> Option<String> {
         let from = self.at;
         let mut out = match self.peek() {
-            Some(T::Word(w)) if BASE.contains(&&w[..]) || ["T_", "A_", "K_", "S_"].iter().any(|p| w.starts_with(p)) => w.clone(),
+            Some(T::Word(w)) if BASE.contains(&&w[..]) || ["T_", "A_", "G_", "K_", "S_"].iter().any(|p| w.starts_with(p)) => w.clone(),
             _ => return None,
         };
         self.at += 1;
@@ -1422,7 +1430,10 @@ impl Work<'_> {
             X::Name(n) => self.kinds.get(n)?.clone(),
             X::Cast(k, _) => k.clone(),
             X::Dot(a, f) => match id(f, "f_") {
-                Some(i) => c_kind(&self.n.field(i)?.1)?,
+                Some(i) => {
+                    let filled = self.kind(a).and_then(|k| k.strip_prefix("G_")?.strip_suffix('*')?.parse().ok());
+                    c_kind(&filled.and_then(|at| self.n.field_in(at, i)).or_else(|| Some(self.n.field(i)?.1))?)?
+                }
                 None if f == "Length" => "int".into(),
                 None => return self.kind(a).filter(|_| false),
             },
@@ -1437,7 +1448,7 @@ impl Work<'_> {
                 f if f.starts_with("is_") => calls::wanted(args.get(1)?)?,
                 f if f.starts_with("swap_") => if let X::Un("&", to) = args.first()? { self.kind(to)? } else { return None },
                 f if f.starts_with("new_arr_a") => format!("A_{}*", &f[9..]),
-                f if f.starts_with("new_typ_") => format!("Y_{}*", &f[8..]),
+                f if f.starts_with("new_typ_") => id(f, "new_typ_").and_then(|i| self.n.type_letter(i)).filter(|l| l.starts_with('g')).and_then(|l| c_kind(&l)).unwrap_or(format!("Y_{}*", &f[8..])),
                 f if f.starts_with("new_") => format!("T_{}*", &f[4..]),
                 _ => c_kind(&who(self.n, f, args)?.back)?,
             },

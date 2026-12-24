@@ -58,6 +58,8 @@ public class unmeta_ghidra extends GhidraScript {
             case 'd': return DoubleDataType.dataType;
             case 'o': return pointer(VoidDataType.dataType);
             case 'c': case 'z': return made.containsKey("T_" + rest) ? pointer(made.get("T_" + rest)) : pointer(VoidDataType.dataType);
+            // List<int>
+            case 'g': return made.containsKey("G_" + rest) ? pointer(made.get("G_" + rest)) : pointer(VoidDataType.dataType);
             case 's': return made.get("T_" + rest);
             case 'p': {
                 DataType of = type(rest);
@@ -120,12 +122,18 @@ public class unmeta_ghidra extends GhidraScript {
         FunctionManager funcs = currentProgram.getFunctionManager();
 
         each(feed, "T", l -> struct("T_" + l[1], Integer.parseInt(l[2])));
+        // I = a List<int> and so on, E = what's in one
+        each(feed, "I", l -> head(struct("G_" + l[1], Integer.parseInt(l[2]))));
         each(feed, "H", l -> head(made.get("T_" + l[1])));
         // F class where type name, G = the same for static ones
         Map<String, Integer> statics = new HashMap<>();
         each(feed, "G", l -> {
             DataType t = type(l[3]);
             if (t != null) statics.merge(l[1], Integer.parseInt(l[2]) + t.getLength(), Math::max);
+        });
+        each(feed, "E", l -> {
+            DataType t = type(l[3]);
+            if (t != null && made.containsKey("G_" + l[1])) put(made.get("G_" + l[1]), Integer.parseInt(l[2]), t, "f_" + l[4]);
         });
         each(feed, "FG", l -> {
             DataType t = type(l[3]);

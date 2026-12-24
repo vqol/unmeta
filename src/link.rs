@@ -30,6 +30,9 @@ pub struct Linked<'a> {
     /// classes in il2cpp's own globals: where, which one
     basics: OnceLock<Vec<(u64, u32)>>,
     object: OnceLock<Option<u32>>,
+    /// every List<int> there is -> the first one. il2cpp can have the same one a few times
+    first: OnceLock<HashMap<u64, u64>>,
+    lays: OnceLock<bool>,
 }
 
 /// il2cpp's own list of types. fields and methods only say "number 1234 in there"
@@ -136,7 +139,7 @@ pub fn link<'a>(e: &'a Elf, b: &'a [u8], s: &'a Solved) -> Result<Linked<'a>, St
     }
     let types = types_table(b, s);
     let generics = types.as_ref().and_then(|t| generics_table(b, t, methods.len() as u32, &code));
-    let mut me = Linked { e, b, s, methods, types, generics, outer, field_owner, props, first_slot: OnceLock::new(), basics: OnceLock::new(), object: OnceLock::new() };
+    let mut me = Linked { e, b, s, methods, types, generics, outer, field_owner, props, first_slot: OnceLock::new(), basics: OnceLock::new(), object: OnceLock::new(), first: OnceLock::new(), lays: OnceLock::new() };
     me.share();
     Ok(me)
 }
@@ -286,7 +289,11 @@ impl csharp::Names for Linked<'_> {
     fn class_in(&self, k: &str) -> Option<u32> {
         let (k, n) = k.split_once('_')?;
         let n = n.parse().ok()?;
-        if k == "T" { Some(n) } else { self.def_of(self.types.as_ref()?, self.type_place(n)?) }
+        match k {
+            "T" => Some(n),
+            "G" => self.def_of(self.types.as_ref()?, n as u64),
+            _ => self.def_of(self.types.as_ref()?, self.type_place(n)?),
+        }
     }
     fn first_slot(&self) -> Option<u64> {
         *self.first_slot.get_or_init(|| self.count_slots())
@@ -315,6 +322,12 @@ impl csharp::Names for Linked<'_> {
     }
     fn type_name(&self, i: u32) -> Option<String> {
         Some(short(&self.type_at(i))).filter(|n| !n.contains('?'))
+    }
+    fn field_in(&self, at: u64, f: u32) -> Option<String> {
+        self.filled_in(at)?.0.into_iter().find(|x| x.2 == f).map(|x| x.1)
+    }
+    fn type_letter(&self, i: u32) -> Option<String> {
+        Some(self.letter_fine(i))
     }
     fn param(&self, i: u32) -> Option<(String, String)> {
         let [name, of] = self.s.row("parameters", i, ["name", "type"])?;
@@ -863,7 +876,7 @@ impl Linked<'_> {
                 let of = *fields.get(f as usize)?;
                 let bits = self.bits(of);
                 // 0x40 = const, those are nowhere
-                (bits & 0x40 == 0 && (bits & 0x10 != 0) == fixed).then(|| (u32at(self.b, (o + k as u64 * 4) as usize), self.letter(of), f))
+                (bits & 0x40 == 0 && (bits & 0x10 != 0) == fixed).then(|| (u32at(self.b, (o + k as u64 * 4) as usize), self.letter_fine(of), f))
             }).filter(|x| x.0 < 1 << 20).collect()
         };
         for (i, d) in defs.iter().enumerate() {
@@ -928,7 +941,7 @@ impl Linked<'_> {
                 let _ = writeln!(out, "M\t{at}\tsame_{at:x}\t0\t?");
                 continue;
             }
-            let _ = write!(out, "M\t{at}\tm_{m}\t{}\t{}", mine, self.letter(back));
+            let _ = write!(out, "M\t{at}\tm_{m}\t{}\t{}", mine, self.letter_fine(back));
             if flags & 0x10 == 0 {
                 let value = defs.get(owner as usize).is_some_and(|d| d[0] & 1 != 0);
                 // structs: 27 has some that get it with the header and some without
@@ -936,7 +949,7 @@ impl Linked<'_> {
             }
             for k in 0..pn {
                 let Some(p) = p0.checked_add(k).filter(|p| (*p as usize) < params.len()) else { break };
-                let _ = write!(out, "\t{}\tp_{p}", self.letter(params[p as usize]));
+                let _ = write!(out, "\t{}\tp_{p}", self.letter_fine(params[p as usize]));
             }
             // every one of them gets this behind the rest
             out.push_str("\to\tmethod\n");
@@ -974,10 +987,29 @@ impl Linked<'_> {
                 let _ = writeln!(out, "M\t{at}\tgeneric_{n}\t0\t?");
                 continue;
             };
-            let all: Vec<String> = all.into_iter().map(|l| if l.starts_with('g') { "o".into() } else if l.contains('g') { "ao".into() } else { l }).collect();
+            let all: Vec<String> = all.into_iter().collect();
             let _ = write!(out, "M\t{at}\tgeneric_{n}\t0\t{}", all[0]);
             all[1..].iter().enumerate().for_each(|(i, l)| { let _ = write!(out, "\t{l}\ta{i}"); });
             out.push_str("\to\tmethod\n");
+        }
+        // how a List<int> looks inside, for every one somebody said so far, and what those have in them
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut next: Vec<u64> = vec![];
+        let mut look = |l: &str, next: &mut Vec<u64>| if let Some(at) = l.trim_start_matches(['a', 'p']).strip_prefix('g').and_then(|n| n.parse().ok()) {
+            if seen.insert(at) {
+                next.push(at);
+            }
+        };
+        out.split(['\t', '\n']).for_each(|l| look(l, &mut next));
+        let mut n = 0;
+        while let Some(at) = next.get(n).copied().filter(|_| n < 1 << 16) {
+            n += 1;
+            let Some((all, size)) = self.filled_in(at) else { continue };
+            let _ = writeln!(out, "I\t{at}\t{size}");
+            for (o, l, f) in all {
+                look(&l, &mut next);
+                let _ = writeln!(out, "E\t{at}\t{o}\t{l}\t{f}");
+            }
         }
         let (stops, stubs) = self.ends();
         // `return other(x);` is only a jump, looks like the other one is a part of this one
@@ -1559,7 +1591,7 @@ impl Linked<'_> {
                 let of = of.and_then(|g| if t.pointers { follow(self.b, g).map(|p| u64at(self.b, p as usize) as u32) } else { Some(u32at(self.b, g as usize)) });
                 match of.and_then(|d| self.s.row("typeDefinitions", d, ["bits"])) {
                     // with a T in it that nobody filled in it's not the same as the one it's from
-                    Some([b]) if b & 1 == 0 => if fine && !self.open(at, 0) { format!("g{at}") } else { "o".into() },
+                    Some([b]) if b & 1 == 0 => if fine && !self.open(at, 0) { format!("g{}", self.first(at)) } else { "o".into() },
                     _ => "?".into(),
                 }
             }
@@ -1634,6 +1666,161 @@ impl Linked<'_> {
             }
             _ => return None,
         })
+    }
+
+    fn first(&self, at: u64) -> u64 {
+        let all = self.first.get_or_init(|| {
+            let Some(t) = &self.types else { return HashMap::new() };
+            let table = (0..t.count).filter_map(|i| follow(self.b, t.at + i * 8));
+            let more = (0..self.generics.as_ref().map_or(0, |g| g.insts.0)).flat_map(|i| self.inst(i as u32));
+            let (mut names, mut all): (HashMap<String, u64>, _) = (HashMap::new(), HashMap::new());
+            for at in table.chain(more).filter(|p| p + 12 <= self.b.len() as u64 && u32at(self.b, *p as usize + 8) >> 16 & 0xff == 0x15) {
+                if let Some(n) = self.exactly(at, 0) {
+                    all.insert(at, *names.entry(n).or_insert(at));
+                }
+            }
+            all
+        });
+        all.get(&at).copied().unwrap_or(at)
+    }
+
+    /// two types are the same one when this is
+    fn exactly(&self, at: u64, deep: u32) -> Option<String> {
+        let t = self.types.as_ref().filter(|_| deep < 8)?;
+        let (data, kind) = (u64at(self.b, at as usize), u32at(self.b, at as usize + 8) >> 16 & 0xff);
+        Some(match kind {
+            1..=0xe | 0x16..=0x1c => format!("{kind}"),
+            0x11 | 0x12 => format!("d{data}"),
+            0x1d => format!("{}[]", self.exactly(self.inside(at)?, deep + 1)?),
+            0x15 => {
+                let all: Option<Vec<String>> = self.args(at, &[])?.into_iter().map(|a| self.exactly(a, deep + 1)).collect();
+                format!("d{}<{}>", self.def_of(t, at)?, all?.join(","))
+            }
+            _ => return None,
+        })
+    }
+
+    /// (where, its type, which field) of everything in a List<int>, and how big one is
+    fn filled_in(&self, at: u64) -> Option<(Vec<(u32, String, u32)>, u32)> {
+        // one wrong one and nobody gets told anything
+        if !*self.lays.get_or_init(|| matches!(self.lays(), (1.., 0))) {
+            return None;
+        }
+        let args = self.args(at, &[])?;
+        let (all, size, _) = self.laid(self.def_of(self.types.as_ref()?, at)?, &args, 0)?;
+        let own = all.into_iter().map(|(o, of, f)| (o, self.letter_in(of, 0, Some(&[args.clone(), vec![]]), true), f)).collect();
+        Some((own, size))
+    }
+
+    /// what's in the <> of a List<int>. put = what its own T is right now
+    fn args(&self, at: u64, put: &[u64]) -> Option<Vec<u64>> {
+        let of = follow(self.b, u64at(self.b, at as usize).checked_sub(LOAD_BASE)?.checked_add(8)?).filter(|p| p + 16 <= self.b.len() as u64)?;
+        let (n, list) = (u32at(self.b, of as usize), follow(self.b, of + 8)?);
+        (0..n as u64).take(17).map(|i| {
+            let p = follow(self.b, list + i * 8).filter(|p| p + 12 <= self.b.len() as u64)?;
+            if u32at(self.b, p as usize + 8) >> 16 & 0xff == 0x13 {
+                let [n] = self.s.row("genericParameters", u64at(self.b, p as usize) as u32, ["num"])?;
+                return put.get(n as usize).copied();
+            }
+            Some(p)
+        }).collect::<Option<Vec<u64>>>().filter(|l| l.len() <= 16)
+    }
+
+    /// (how many bytes, what it has to be a multiple of) for something of that type in a field
+    fn room(&self, at: u64, put: &[u64], deep: u32) -> Option<(u32, u32)> {
+        let t = self.types.as_ref().filter(|_| deep < 12)?;
+        let (data, bits) = (u64at(self.b, at as usize), u32at(self.b, at as usize + 8));
+        if bits & t.by_ref != 0 {
+            return Some((8, 8));
+        }
+        let n = match bits >> 16 & 0xff {
+            2 | 4 | 5 => 1,
+            3 | 6 | 7 => 2,
+            8 | 9 | 0xc => 4,
+            0xa | 0xb | 0xd | 0xe | 0xf | 0x12 | 0x14 | 0x18 | 0x19 | 0x1c | 0x1d => 8,
+            k @ (0x11 | 0x15) => {
+                let d = self.def_of(t, at)?;
+                let [b, f] = self.s.row("typeDefinitions", d, ["bits", "fields"])?;
+                if b & 1 == 0 {
+                    return Some((8, 8));
+                }
+                if b & 2 != 0 {
+                    return self.room(self.type_place(self.s.row("fields", f, ["type"])?[0])?, &[], deep + 1);
+                }
+                let args = if k == 0x15 { self.args(at, put)? } else { vec![] };
+                // a T in there would be somebody else's T
+                if args.iter().any(|a| self.open(*a, 0)) {
+                    return None;
+                }
+                let (_, size, by) = self.laid(d, &args, deep + 1)?;
+                return Some((size, by));
+            }
+            0x13 => {
+                let [n] = self.s.row("genericParameters", data as u32, ["num"])?;
+                return self.room(*put.get(n as usize)?, &[], deep + 1);
+            }
+            _ => return None,
+        };
+        Some((n, n))
+    }
+
+    /// il2cpp doesn't say where the fields of a List<int> are, it works that out when the game runs. so this does the same.
+    /// (where, its type, which field) for each one, how big all of it is, and what that has to be a multiple of
+    #[allow(clippy::type_complexity)]
+    fn laid(&self, d: u32, args: &[u64], deep: u32) -> Option<(Vec<(u32, u64, u32)>, u32, u32)> {
+        let t = self.types.as_ref().filter(|_| deep < 12)?;
+        let [bits, first, n, parent, flags] = self.s.row("typeDefinitions", d, ["bits", "fields", "fieldCount", "parent", "flags"])?;
+        // this one says itself where everything goes, or that it's packed closer
+        if flags & 0x18 == 0x10 || bits >> 6 & 0xf != 0 {
+            return None;
+        }
+        let up = if bits & 1 != 0 { None } else { self.type_place(parent) };
+        let (mut all, mut end, mut by) = match up {
+            None => (vec![], 0, 1),
+            Some(up) if u32at(self.b, up as usize + 8) >> 16 & 0xff == 0x1c => (vec![], 16, 8),
+            Some(up) => {
+                let of = if u32at(self.b, up as usize + 8) >> 16 & 0xff == 0x15 { self.args(up, args)? } else { vec![] };
+                self.laid(self.def_of(t, up)?, &of, deep + 1)?
+            }
+        };
+        for f in (0..n).map(|k| first.checked_add(k)) {
+            let [of] = self.s.row("fields", f?, ["type"])?;
+            if self.bits(of) & 0x50 != 0 {
+                continue;
+            }
+            let of = self.type_place(of)?;
+            let (size, to) = self.room(of, args, deep + 1)?;
+            let at = end.checked_next_multiple_of(to)?;
+            all.push((at, of, f?));
+            end = at.checked_add(size).filter(|e| *e < 1 << 20)?;
+            by = by.max(to);
+        }
+        if bits & 1 != 0 {
+            end = end.max(1).next_multiple_of(by);
+            // some are bigger than what's in them. no <T>s = the game says how big. that one counts from the start of a boxed one
+            if args.is_empty() {
+                end = follow(self.b, t.sizes + d as u64 * 8).filter(|p| p + 4 <= self.b.len() as u64).and_then(|p| u32at(self.b, p as usize).checked_sub(16)).filter(|s| *s >= end)?;
+            }
+        }
+        Some((all, end, by))
+    }
+
+    /// how many come out right and wrong for the classes where the game says where everything is
+    fn lays(&self) -> (usize, usize) {
+        let (mut right, mut wrong) = (0, 0);
+        for (i, [value, first, n, container]) in self.s.rows("typeDefinitions", ["bits", "fields", "fieldCount", "container"]).enumerate() {
+            let Some(o) = self.types.as_ref().filter(|_| container == NONE && value & 2 == 0).and_then(|t| follow(self.b, t.offsets + i as u64 * 8)) else { continue };
+            let Some((all, ..)) = self.laid(i as u32, &[], 0) else { continue };
+            for (at, _, f) in all.into_iter().filter(|x| x.2.checked_sub(first).is_some_and(|k| k < n)) {
+                let p = o + (f - first) as u64 * 4;
+                if p + 4 > self.b.len() as u64 {
+                    continue;
+                }
+                let ok = u32at(self.b, p as usize) == at + 16 * (value & 1);
+                (right, wrong) = (right + ok as usize, wrong + !ok as usize);
+            }
+        }
+        (right, wrong)
     }
 
     /// is there still a T in it?
