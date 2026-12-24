@@ -220,6 +220,9 @@ fn put_together(r: emu::Run, base: Option<&[u8]>, only: Option<u32>, verbose: bo
     // guesses first so real copies land on top of them
     let (mut guesses, copies): (Vec<_>, Vec<_>) = r.pieces.into_iter().partition(|p| p.guess);
     guesses.sort_by_key(|p| std::cmp::Reverse(p.bytes.len()));
+    // a small copy out of something that's there as a whole says nothing new, and by now the game can have something else in it.
+    // not when it has the same start or end though, that can be one more layer
+    let whole: Vec<(usize, usize)> = copies.iter().filter(|p| p.at > 0 && !p.soft && p.bytes != meta[p.at..p.at + p.bytes.len()]).map(|p| (p.at, p.at + p.bytes.len())).collect();
     for p in guesses.into_iter().chain(copies) {
         let (o, n) = (p.at, p.bytes.len());
         let changed = meta[o..].iter().zip(&p.bytes).filter(|(x, y)| x != y).count();
@@ -232,6 +235,9 @@ fn put_together(r: emu::Run, base: Option<&[u8]>, only: Option<u32>, verbose: bo
             if header.as_ref().is_none_or(|h| rank >= h.0) {
                 header = Some((rank, p.bytes));
             }
+            continue;
+        }
+        if whole.iter().any(|w| w.0 < o && o + n < w.1) {
             continue;
         }
         // the game already decrypted this in place, don't let a guess mess it up
