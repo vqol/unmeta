@@ -96,7 +96,7 @@ impl Run<'_> {
         if let Some(v) = self.worth.get(s).copied().or_else(|| s.parse().ok()) {
             return v;
         }
-        if ["made#", "new_", "str_", "cls_", "arr_", "typ_", "gen_", "found "].iter().any(|p| s.starts_with(p)) && !s.contains(['.', '@']) || s.ends_with(".klass") {
+        if ["made#", "new_", "str_", "cls_", "arr_", "typ_", "gen_", "found "].iter().any(|p| s.starts_with(p)) && !s.contains(['.', '@']) || s.ends_with(".klass") || s.starts_with("box(") && s.ends_with(')') {
             return 1000.0 + self.roll(s, 1 << 40) as f64;
         }
         [0, 0, 0, 1, 1, 2, 3, 4, 5, 7, -1, -2][self.roll(s, 12) as usize] as f64
@@ -485,9 +485,19 @@ impl Run<'_> {
             if self.same(&x, &num(0)) {
                 return Ok(num(0));
             }
+            // what a list is of
             let yes = self.roll(&format!("{} can be {}", say(&x), say(&k)), 8) > 0;
             self.class |= !yes;
             return Ok(if yes { x } else { num(0) });
+        }
+        if let (true, [k, v]) = (n.starts_with("box_"), args) {
+            let k = self.x(k)?;
+            let v = match bare_all(v) {
+                X::Un("&", v) => self.x(v)?,
+                X::Name(l) if self.kinds.get(l).is_some_and(|k| k.ends_with("[]")) => self.x(&X::At(Box::new(X::Name(l.clone())), Box::new(X::Num("0".into()))))?,
+                v => self.x(v)?,
+            };
+            return Ok(V::A(format!("box({} {})", say(&k), self.say(&v)), 0));
         }
         if let (true, [X::Un("&", at), new, old]) = (n.starts_with("swap_"), args) {
             let (new, old) = (self.x(new)?, self.x(old)?);
@@ -783,7 +793,8 @@ fn run(n: &dyn Names, b: &[S], kinds: &HashMap<String, String>, given: &HashSet<
             Err(No::Throw) => "throw".into(),
             Err(No::Skip(w)) => return (Err(w), false),
         };
-        if order.is_empty() && !r.built.is_empty() {
+        // with the right names it can get further, and make more
+        if r.built.len() > order.len() {
             order = r.built;
             continue;
         }

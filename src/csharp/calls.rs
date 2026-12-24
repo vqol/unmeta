@@ -21,6 +21,13 @@ pub fn wanted(k: &X) -> Option<String> {
     id(k, "cls_").map(|k| format!("T_{k}*")).or_else(|| Some(format!("Y_{}*", id(k, "typ_")?)))
 }
 
+/// `e = make_the_error(); throw e`
+pub fn makes_error(b: &[S]) -> bool {
+    let [S::Do(X::Bin("=", e, call)), S::Do(stop @ X::Call(_, args)), ..] = b else { return false };
+    let ours = |f: &str| ["m_", "v_", "same_", "generic_", "new_", "make_"].iter().any(|p| f.starts_with(p));
+    stops(&S::Do(stop.clone())) && args.first().map(bare_all) == Some(&**e) && matches!(bare_all(call), X::Call(f, a) if name(f).is_some_and(|f| !ours(f)) && a.iter().all(junk))
+}
+
 fn sets<'a>(s: &'a S, v: &X) -> Option<&'a X> {
     match s {
         S::Do(X::Bin("=", a, to)) if **a == *v => Some(to),
@@ -241,7 +248,7 @@ impl Work<'_> {
                 let S::Do(X::Bin("=", r, to)) = &b[i - 1] else { continue };
                 let (Some(rn), X::Call(f, args)) = (name(r), bare_all(to)) else { continue };
                 let [obj, k, X::Num(slot)] = &args[..] else { continue };
-                let (true, Some(kind), Some(slot)) = (name(f).is_some_and(|f| !["m_", "v_", "same_", "generic_", "new_", "is_", "swap_", "ready_", "start_", "make_", "barrier_", "check_", "stop_"].iter().any(|p| f.starts_with(p))), wanted(k), count(slot)) else { continue };
+                let (true, Some(kind), Some(slot)) = (name(f).is_some_and(|f| !["m_", "v_", "same_", "generic_", "new_", "is_", "swap_", "box_", "ready_", "start_", "make_", "barrier_", "check_", "stop_"].iter().any(|p| f.starts_with(p))), wanted(k), count(slot)) else { continue };
                 let (r, of, k) = ((**r).clone(), bare_all(obj).clone(), bare_all(k).clone());
                 let mut from = i - 1;
                 let mut to = i;
@@ -354,7 +361,7 @@ impl Work<'_> {
             let Some(next @ S::Do(x)) = b.get(i + 1) else { continue };
             // it has to be in there before anything else happens
             let first = if let X::Bin("=", _, x) = x { bare_all(x) } else { x };
-            let inside = matches!(first, X::Call(_, args) if args.iter().any(|a| *a == v)) || *first == v;
+            let inside = matches!(first, X::Call(_, args) if args.contains(&v)) || *first == v;
             if !inside || uses(std::slice::from_ref(next), &v) != 1 {
                 continue;
             }
@@ -365,6 +372,125 @@ impl Work<'_> {
             });
             b[i] = S::If(X::Num("0".into()), vec![], vec![]);
         }
+    }
+
+    /// `box(Thing, &v)` is `(object)v`. only when v is all of it
+    pub(super) fn boxes(&mut self, b: &mut [S]) {
+        // `int v[1]` that only ever gets used as v[0]
+        let one = |x: &X| matches!(x, X::At(_, i) if zero(i));
+        let mut lists: Vec<String> = self.kinds.iter().filter(|(_, k)| k.ends_with("[]")).map(|(v, _)| v.clone()).collect();
+        lists.retain(|v| {
+            let me = X::Name(v.clone());
+            let (mut fine, mut boxed) = (0, 0);
+            each(b, &mut |x| {
+                fine += (one(x) && matches!(x, X::At(a, _) if **a == me)) as usize;
+                boxed += own_call(x, "box_").is_some_and(|a| a.len() == 2 && bare_all(&a[1]) == &me && !matches!(x, X::Cast(..))) as usize;
+            });
+            boxed > 0 && fine + boxed == uses(b, &me)
+        });
+        for v in lists {
+            let me = X::Name(v.clone());
+            change(b, &mut |x| {
+                if one(x) && matches!(x, X::At(a, _) if **a == me) {
+                    *x = me.clone();
+                } else if let X::Call(f, args) = x {
+                    if name(f).is_some_and(|f| f.starts_with("box_")) && args.len() == 2 && *bare_all(&args[1]) == me {
+                        args[1] = X::Un("&", Box::new(me.clone()));
+                    }
+                }
+            });
+            if let Some(k) = self.kinds.get_mut(&v) {
+                k.truncate(k.len() - 2);
+            }
+        }
+        change(b, &mut |x| {
+            if own_call(x, "box_").is_none() || matches!(x, X::Cast(..)) {
+                return;
+            }
+            let X::Call(_, args) = x else { return };
+            let [k, at] = &args[..] else { return };
+            let (Some(k), X::Un("&", v)) = (name(bare_all(k)).and_then(|k| id(k, "cls_")), bare_all(at)) else { return };
+            let Some(kind) = name(v).and_then(|v| self.kinds.get(v)) else { return };
+            let number = ["bool", "char", "sbyte", "byte", "short", "ushort", "int", "uint", "long", "ulong", "longlong", "ulonglong", "float", "double"].contains(&&kind[..]);
+            if *kind == format!("T_{k}") || number && self.n.is_plain(k) {
+                args[1] = (**v).clone();
+            }
+        });
+    }
+
+    /// before something goes in a list there's a check that it fits. c# does that by itself, so when it really goes in there nobody wrote this one
+    pub(super) fn fits(&self, b: &mut Vec<S>) {
+        // (what goes in, the list, where the answer goes)
+        fn asks(s: &S) -> Option<(&X, &X, &X)> {
+            let S::Do(X::Bin("=", v, is)) = s else { return None };
+            let [x, k, ..] = own_call(is, "is_")? else { return None };
+            let X::Un("*", k) = bare_all(k) else { return None };
+            let (class, 0x40) = into_class(k)? else { return None };
+            let X::Dot(l, f) = class else { return None };
+            (f == "klass").then_some((bare_all(x), bare_all(l), v))
+        }
+        fn throws(s: &S, v: &X) -> bool {
+            matches!(s, S::If(X::Bin("==", a, z), yes, no) if **a == *v && zero(z) && no.is_empty() && (yes.len() == 1 && stops(&yes[0]) || yes.len() == 2 && makes_error(yes)))
+        }
+        // it has to go in before anything else happens
+        fn goes_in(b: &[S], x: &X, l: &X) -> bool {
+            for s in b {
+                match s {
+                    S::Do(X::Bin("=", to, what)) => {
+                        if matches!(&**to, X::At(a, _) if matches!(&**a, X::Dot(a, f) if f == "items" && **a == *l)) && bare_all(what) == x {
+                            return true;
+                        }
+                        if !quiet(what) || name(to).is_none() || **to == *x || **to == *l {
+                            return false;
+                        }
+                    }
+                    S::If(c, yes, no) if quiet(c) && no.is_empty() => if !(yes.len() == 1 && stops(&yes[0])) {
+                        return goes_in(yes, x, l);
+                    },
+                    _ => return false,
+                }
+            }
+            false
+        }
+        // does somebody still want the old answer
+        fn read(b: &[S], v: &X) -> Option<bool> {
+            for s in b {
+                let here = std::slice::from_ref(s);
+                match s {
+                    S::Return(_) => return Some(uses(here, v) > 0),
+                    s if stops(s) => return Some(uses(here, v) > 0),
+                    _ if uses(here, v) == 0 && !jumps(here) => {}
+                    s if sets(s, v).is_some_and(|to| uses(&[S::Do(to.clone())], v) == 0) => return Some(false),
+                    S::If(c, yes, no) if uses(&[S::Do(c.clone())], v) == 0 => match (read(yes, v), read(no, v)) {
+                        (Some(true), _) | (_, Some(true)) => return Some(true),
+                        (Some(false), Some(false)) => return Some(false),
+                        _ => {}
+                    },
+                    _ => return Some(true),
+                }
+            }
+            None
+        }
+        let whole = b.clone();
+        lists(b, &mut |b| {
+            let mut i = 0;
+            while i < b.len() {
+                let (found, n) = match &b[i] {
+                    S::If(X::Bin("!=", x, z), yes, no) if zero(z) && no.is_empty() && yes.len() == 2 => (asks(&yes[0]).filter(|a| throws(&yes[1], a.2) && a.0 == bare_all(x)), 1),
+                    s => (asks(s).filter(|a| b.get(i + 1).is_some_and(|s| throws(s, a.2))), 2),
+                };
+                let gone = found.is_some_and(|(x, l, v)| {
+                    let old = read(&b[i + n..], v);
+                    let elsewhere = || uses(&whole, v) == uses(b, v);
+                    name(x).is_some() && name(l).is_some() && goes_in(&b[i + n..], x, l) && (old == Some(false) || old.is_none() && elsewhere())
+                });
+                if gone {
+                    b.drain(i..i + n);
+                } else {
+                    i += 1;
+                }
+            }
+        });
     }
 
     /// a bool that ghidra put in a bigger number: `(v & 1) != 0`

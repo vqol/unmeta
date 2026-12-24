@@ -78,6 +78,9 @@ impl Names for Fake {
     fn is_delegate(&self, _: &str) -> bool {
         false
     }
+    fn is_plain(&self, _: u32) -> bool {
+        false
+    }
     fn is_error(&self, _: u32) -> bool {
         false
     }

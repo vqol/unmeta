@@ -3,11 +3,11 @@ namespace Fake.Space;
 
 public class Ghost
 {
-    Type1<T, T> field120; // 0x10
-    Type1<T, T> field121; // 0x18
-    Type1<T, T> field122; // 0x20
-    Type1<T, T> field123; // 0x28
-    Type1<T, T> field124; // 0x30
+    object last; // 0x10
+    object any; // 0x18
+    int two; // 0x20
+    int three; // 0x24
+    int four; // 0x28
 
     public Coin Grab(object a)
     {
@@ -25,9 +25,16 @@ public class Ghost
         return Counter.count + num;
     }
 
-    public Broken Method99(Type1<T, T> param189)
+    public void Keep(Purse p)
     {
-        // not all c# yet: memory it reads without saying what's there
-        return (Broken)(ulong)(uint)((int)this * 102);
+        Coin[] list = p.coins;
+        Coin coin = p.best;
+        list[1] = coin;
+        int num = p.full;
+        object thing = (object)(Shade)num;
+        last = thing;
+        int num2 = p.empty;
+        thing = (object)num2;
+        any = thing;
     }
 }

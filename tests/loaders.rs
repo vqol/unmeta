@@ -752,8 +752,8 @@ fn code_through_ghidra() {
     };
     good("one", save(&pretend("good", "echo '@ghidra 50 80'; cat $from > $1"), "one"));
     // it broke in the middle of a method: that one is gone, the ones before it are still good
-    let cut = fs::read_to_string(format!("{SRC}/fake/ghidra.txt")).unwrap()[..12958].matches('\u{1}').count() - 1;
-    let said = save(&pretend("half", "head -c 12958 $from > $1; echo 'ERROR it broke'; exit 1"), "two");
+    let cut = fs::read_to_string(format!("{SRC}/fake/ghidra.txt")).unwrap()[..14317].matches('\u{1}').count() - 1;
+    let said = save(&pretend("half", "head -c 14317 $from > $1; echo 'ERROR it broke'; exit 1"), "two");
     assert!(said.contains(&format!("ghidra stopped in the middle (exit status: 1), so {} methods are missing. ERROR it broke", 75 - cut)), "{said}");
     assert!(said.contains(&format!(" {} didn't work", 75 - cut)) && read("two", "Player.cs") == fs::read_to_string(format!("{SRC}/fake/csharp/Player.cs")).unwrap(), "{said}");
     let said = save(&pretend("nothing", "printf '\\001m_120\\nint m_120(' > $1; echo 'ERROR it broke'; exit 1"), "none");
@@ -789,10 +789,6 @@ fn slots_of_every_version() {
         // the real one takes a while, so only where something in there is different
         if ["24.0", "24.1", "24.4", "31", "39", "108"].contains(&version) {
             homes.extend(std::env::var("GHIDRA_INSTALL_DIR"));
-        }
-        if version == "106" {
-            // there are two kinds of 106 and the file doesn't say which, so nothing gets a name there
-            fs::write(d.join("slots.json"), "{}").unwrap();
         }
         for (i, home) in homes.iter().enumerate() {
             let to = format!("all{i}");

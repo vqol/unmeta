@@ -27,6 +27,8 @@ pub struct Linked<'a> {
     /// method -> its property, and if it's the one that sets it
     props: HashMap<u32, (String, bool)>,
     first_slot: OnceLock<Option<u64>>,
+    /// classes in il2cpp's own globals: where, which one
+    basics: OnceLock<Vec<(u64, u32)>>,
     object: OnceLock<Option<u32>>,
 }
 
@@ -134,7 +136,7 @@ pub fn link<'a>(e: &'a Elf, b: &'a [u8], s: &'a Solved) -> Result<Linked<'a>, St
     }
     let types = types_table(b, s);
     let generics = types.as_ref().and_then(|t| generics_table(b, t, methods.len() as u32, &code));
-    let mut me = Linked { e, b, s, methods, types, generics, outer, field_owner, props, first_slot: OnceLock::new(), object: OnceLock::new() };
+    let mut me = Linked { e, b, s, methods, types, generics, outer, field_owner, props, first_slot: OnceLock::new(), basics: OnceLock::new(), object: OnceLock::new() };
     me.share();
     Ok(me)
 }
@@ -365,6 +367,11 @@ impl csharp::Names for Linked<'_> {
         }
         let mine = self.s.rows("methods", ["owner", "name", "paramCount", "flags"]).filter(|m| m[0] == class);
         Some(mine.into_iter().any(|m| m[2] == 0 && m[3] & 0x10 == 0 && self.s.string(m[1]) == ".ctor"))
+    }
+    fn is_plain(&self, i: u32) -> bool {
+        let Some([byval, parent]) = self.s.row("typeDefinitions", i, ["byval", "parent"]) else { return false };
+        let up = self.types.as_ref().and_then(|t| self.def_of(t, self.type_place(parent)?)).and_then(|u| self.s.row("typeDefinitions", u, ["name"]));
+        matches!(self.bits(byval) >> 16 & 0xff, 2..=0xd) || up.is_some_and(|r| self.s.string(r[0]) == "Enum")
     }
     fn is_error(&self, mut i: u32) -> bool {
         for _ in 0..32 {
@@ -1156,14 +1163,16 @@ impl Linked<'_> {
             More(u32, u64, u64),
             /// what's in there
             In(u64),
+            /// what a list is of, that's at 0x40 in its class
+            Item(u64),
         }
-        const NAMES: [&str; 6] = ["start", "ready", "barrier", "make", "is", "swap"];
+        const NAMES: [&str; 7] = ["start", "ready", "barrier", "make", "is", "swap", "box"];
         let slots: HashSet<u64> = self.slots().into_iter().map(|s| s.0).collect();
         let classes: HashSet<u64> = self.slots().into_iter().filter(|s| s.1.starts_with("cls_") || s.1.starts_with("typ_")).map(|s| s.0).collect();
         let named: HashSet<u64> = self.methods.iter().flatten().copied().collect();
         let makers: HashSet<u64> = self.s.rows("methods", ["name"]).zip(&self.methods).filter(|(r, _)| self.s.string(r[0]) == ".ctor").filter_map(|(_, at)| *at).collect();
         let word = |a: u64| self.b.get(a as usize..a as usize + 4).map_or(0, |b| u32at(b, 0));
-        let mut votes: HashMap<u64, [u32; 7]> = HashMap::new();
+        let mut votes: HashMap<u64, [u32; 9]> = HashMap::new();
         for x in &self.e.exec {
             let mut r: [Option<R>; 32] = [None; 32];
             // where it wrote something last, what, and when
@@ -1181,21 +1190,22 @@ impl Linked<'_> {
                 let now = |r: &[Option<R>; 32], i: usize| r[i].unwrap_or(R::More(i as u32, at, 0));
                 let plus = |r: R, n: u64| match r {
                     R::Where(a) => R::Where(a.wrapping_add(n)),
-                    R::In(_) => R::More(33, at, n),
+                    R::In(_) | R::Item(_) => R::More(33, at, n),
                     R::More(i, t, m) => R::More(i, t, m.wrapping_add(n)),
                 };
                 if w & 0x9f00_0000 == 0x9000_0000 {
                     let far = ((w >> 5 & 0x7_ffff) << 2 | w >> 29 & 3) as i32;
                     r[to] = Some(R::Where((at & !0xfff).wrapping_add_signed(((far << 11 >> 11) as i64) << 12)));
-                } else if w & 0xffc0_0000 == 0x9100_0000 {
+                } else if matches!(w & 0xffc0_0000, 0x9100_0000 | 0xd100_0000) {
                     let v = now(&r, from);
                     r[from] = Some(v);
-                    r[to] = Some(plus(v, n));
+                    r[to] = Some(plus(v, if w >> 24 == 0xd1 { n.wrapping_neg() } else { n }));
                 } else if w & 0xffc0_0000 == 0xf940_0000 {
                     // the place of a slot is in another list most of the time
                     r[to] = match r[from] {
                         Some(R::Where(a)) if slots.contains(&a.wrapping_add(n * 8)) => Some(R::In(a.wrapping_add(n * 8))),
                         Some(R::Where(a)) => follow(self.b, a.wrapping_add(n * 8)).map(R::Where),
+                        _ if n * 8 == 0x40 => Some(R::Item(at)),
                         _ => None,
                     };
                 } else if w & 0xffe0_ffe0 == 0xaa00_03e0 {
@@ -1232,8 +1242,13 @@ impl Linked<'_> {
                         votes.entry(h).or_default()[3] += 1;
                     }
                     let v = votes.entry(t).or_default();
-                    v[6] += 1;
-                    got = (matches!(r[1], Some(R::In(a)) if classes.contains(&a)), r[2]);
+                    v[7] += 1;
+                    let class = |r: Option<R>| matches!(r, Some(R::In(a)) if classes.contains(&a));
+                    got = (class(r[1]) || matches!(r[1], Some(R::Item(_))), r[2]);
+                    // a class, and something on the stack
+                    let stack = matches!(r[1], Some(R::More(29 | 31, ..)));
+                    v[6] += (class(r[0]) && stack) as u32;
+                    v[8] += stack as u32;
                     v[1] += matches!(r[0], Some(R::Where(a)) if slots.contains(&a)) as u32;
                     // ldr w, [class, started]; cbnz w, over it; bl
                     let asked = (1..=2).any(|k| word(at.wrapping_sub(k * 4)) >> 24 == 0x35) && (2..=6).any(|k| {
@@ -1254,19 +1269,23 @@ impl Linked<'_> {
         }
         // nearly always used like that, and not only a few times
         votes.into_iter().filter(|v| !named.contains(&v.0)).filter_map(|(t, v)| {
-            let k = (0..6).max_by_key(|k| v[*k])?;
+            let k = (0..7).max_by_key(|k| v[*k])?;
             // that one has to really swap something
             if k == 5 && !self.swaps(t) {
                 return None;
             }
-            (v[k] >= 4 && v[k] as u64 * 100 >= v[6] as u64 * [90, 50, 50, 20, 40, 50][k]).then_some((t, NAMES[k]))
+            // the class isn't always easy to see, but what goes in is on the stack every time
+            if k == 6 && v[8] * 10 < v[7] * 8 {
+                return None;
+            }
+            (v[k] >= 4 && v[k] as u64 * 100 >= v[7] as u64 * [90, 50, 50, 20, 40, 50, 10][k]).then_some((t, NAMES[k]))
         }).collect::<std::collections::BTreeMap<_, _>>().into_iter().collect()
     }
 
     /// is there a "put this in if nobody else did" in there, or in something it calls
     fn swaps(&self, at: u64) -> bool {
         let word = |a: u64| self.b.get(a as usize..a as usize + 4).map_or(0, |b| u32at(b, 0));
-        let one = |at: u64| (0..24).map(|k| word(at + k * 4)).take_while(|w| *w != 0xd65f_03c0).any(|w| w & 0xffff_fc00 == 0xc85f_fc00 || w & 0xffe0_7c00 == 0xc8a0_7c00);
+        let one = |at: u64| (0..24).map(|k| word(at + k * 4)).take_while(|w| *w != 0xd65f_03c0).any(|w| w & 0xffff_fc00 == 0xc85f_fc00 || w & 0xffa0_7c00 == 0xc8a0_7c00);
         one(at) || (0..24).map(|k| (at + k * 4, word(at + k * 4))).take_while(|w| w.1 != 0xd65f_03c0).any(|(a, w)| matches!(step(w, a), Step::Call(t) if one(t)))
     }
 
@@ -1294,9 +1313,18 @@ impl Linked<'_> {
     /// what the script should call them
     fn slots(&self) -> Vec<(u64, String)> {
         let (strings, methods) = (self.s.literal_count(), self.methods.len());
+        // int, string and so on have a kind of their own. which class that is, None = two say so
+        let mut own: HashMap<u32, Option<u32>> = HashMap::new();
+        for (i, [t]) in self.s.rows("typeDefinitions", ["byval"]).enumerate() {
+            own.entry(self.bits(t) >> 16 & 0xff).and_modify(|c| *c = None).or_insert(Some(i as u32));
+        }
+        let basic = |n: u32| {
+            let kind = u32at(self.b, self.type_place(n)? as usize + 8) >> 16 & 0xff;
+            if matches!(kind, 2..=0xe | 0x18 | 0x19 | 0x1c) { *own.get(&kind)? } else { None }
+        };
         self.filled().into_iter().filter_map(|(at, kind, n)| {
             let what = match kind {
-                1 => match self.class_of(n) {
+                1 => match self.class_of(n).or_else(|| basic(n)) {
                     Some(c) => format!("cls_{c}"),
                     None => match self.list_of(n) {
                         Some(l) => format!("arr_{l}"),
@@ -1310,7 +1338,70 @@ impl Linked<'_> {
                 _ => return None,
             };
             Some((at, what))
-        }).collect()
+        }).chain(self.basics().iter().map(|(at, c)| (*at, format!("cls_{c}")))).collect()
+    }
+
+    /// il2cpp keeps the classes it needs all the time (int, bool, string..) in globals of its own. it looks every one of them up by name
+    /// when the game starts: `int_class = from_name(mscorlib, "System", "Int32")`
+    fn basics(&self) -> &[(u64, u32)] {
+        self.basics.get_or_init(|| self.find_basics())
+    }
+    fn find_basics(&self) -> Vec<(u64, u32)> {
+        // every class in System, None = there are two
+        let mut classes: HashMap<String, Option<u32>> = HashMap::new();
+        for (i, [name, space]) in self.s.rows("typeDefinitions", ["name", "namespace"]).enumerate() {
+            if !self.outer.contains_key(&(i as u32)) && self.s.string(space) == "System" {
+                classes.entry(self.s.string(name)).and_modify(|c| *c = None).or_insert(Some(i as u32));
+            }
+        }
+        let text = |at: u64| ((at as usize) < self.b.len()).then(|| cstr(self.b, at as usize));
+        let mut found: Vec<(u64, u32)> = vec![];
+        for x in &self.e.exec {
+            let mut r: [Option<u64>; 32] = [None; 32];
+            let mut new: Option<(u32, u64)> = None;
+            for at in (x.0.next_multiple_of(4)..x.1.min(self.b.len() as u64).saturating_sub(4)).step_by(4) {
+                let w = u32at(self.b, at as usize);
+                let (to, from, n) = ((w & 31) as usize, (w >> 5 & 31) as usize, (w >> 10 & 0xfff) as u64);
+                if w & 0x9f00_0000 == 0x9000_0000 {
+                    let far = ((w >> 5 & 0x7_ffff) << 2 | w >> 29 & 3) as i32;
+                    r[to] = Some((at & !0xfff).wrapping_add_signed(((far << 11 >> 11) as i64) << 12));
+                } else if w & 0x9f00_0000 == 0x1000_0000 {
+                    let far = ((w >> 5 & 0x7_ffff) << 2 | w >> 29 & 3) as i32;
+                    r[to] = Some(at.wrapping_add_signed((far << 11 >> 11) as i64));
+                } else if w & 0xffc0_0000 == 0x9100_0000 {
+                    r[to] = r[from].map(|a| a.wrapping_add(n));
+                } else if w & 0xffe0_ffe0 == 0xaa00_03e0 {
+                    r[to] = r[(w >> 16 & 31) as usize];
+                } else if w & 0xffc0_0000 == 0xf940_0000 {
+                    // where the globals are can be in another list
+                    r[to] = r[from].and_then(|a| follow(self.b, a.wrapping_add(n * 8)));
+                } else if w & 0xffc0_0000 == 0xf900_0000 {
+                    if let (0, Some((class, when)), Some(place)) = (to, new, r[from]) {
+                        if at - when <= 24 {
+                            found.push((place.wrapping_add(n * 8), class));
+                        }
+                        new = None;
+                    }
+                } else if let Step::Call(_) = step(w, at) {
+                    let class = (r[1].and_then(text).as_deref() == Some("System")).then(|| r[2].and_then(text)).flatten().and_then(|n| *classes.get(&n)?);
+                    new = class.map(|c| (c, at));
+                    r[..19].fill(None);
+                } else if w == 0xd65f_03c0 {
+                    (r, new) = ([None; 32], None);
+                } else if !matches!(step(w, at), Step::Jump(_) | Step::Maybe(_)) {
+                    if to == 0 {
+                        new = None;
+                    }
+                    r[to] = None;
+                }
+            }
+        }
+        // a lot of them right next to each other, and every place only once
+        found.sort_unstable();
+        found.dedup();
+        let part = found.chunk_by(|a, b| b.0 - a.0 < 0x100).max_by_key(|p| p.len()).unwrap_or(&[]);
+        let near = part.len() >= 5 && part.windows(2).all(|w| w[0].0 != w[1].0) && part.iter().all(|p| p.0 % 8 == 0);
+        if near { part.to_vec() } else { vec![] }
     }
 
     /// every global that gets something from the metadata: where, what kind, its number.

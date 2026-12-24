@@ -52,6 +52,8 @@ pub trait Names {
     fn is_object(&self, i: u32) -> bool;
     /// can you throw it?
     fn is_error(&self, i: u32) -> bool;
+    /// a number, a bool or an enum
+    fn is_plain(&self, i: u32) -> bool;
 }
 
 pub struct Method {
@@ -862,16 +864,21 @@ impl Work<'_> {
         let mut throws = HashMap::new();
         lists(b, &mut |b| {
             for i in 1..b.len() {
-                if let (S::Label(l), true) = (&b[i - 1], stops(&b[i])) {
-                    throws.insert(l.clone(), b[i].clone());
+                let S::Label(l) = &b[i - 1] else { continue };
+                // the error can come out of a helper first
+                let n = if calls::makes_error(&b[i..]) { 2 } else { 1 };
+                if n == 2 || stops(&b[i]) {
+                    throws.insert(l.clone(), b[i..i + n].to_vec());
                 }
             }
         });
         lists(b, &mut |b| {
-            for s in b.iter_mut() {
-                if let Some(t) = if let S::Goto(l) = s { throws.get(l) } else { None } {
-                    *s = t.clone();
+            let mut i = 0;
+            while i < b.len() {
+                if let Some(t) = if let S::Goto(l) = &b[i] { throws.get(l) } else { None } {
+                    b.splice(i..=i, t.clone());
                 }
+                i += 1;
             }
         });
         let mut left = HashSet::new();
@@ -883,6 +890,7 @@ impl Work<'_> {
         own(b);
         change(b, &mut simpler);
         self.little_ones(b);
+        self.boxes(b);
         self.points(b);
         self.carry(b);
         self.copies(b);
@@ -917,6 +925,7 @@ impl Work<'_> {
                 i += 1;
             }
         });
+        self.fits(b);
         change(b, &mut simpler);
         self.loops(b, false);
         lists(b, &mut |b| unasked(self.n, b));
@@ -1356,6 +1365,7 @@ impl Work<'_> {
             }
             X::Call(f, args) => match name(f)? {
                 "Math.Max" => "int".into(),
+                f if f.starts_with("box_") => c_kind("o")?,
                 f if f.starts_with("is_") => calls::wanted(args.get(1)?)?,
                 f if f.starts_with("swap_") => if let X::Un("&", to) = args.first()? { self.kind(to)? } else { return None },
                 f if f.starts_with("new_arr_a") => format!("A_{}*", &f[9..]),
@@ -1792,6 +1802,28 @@ impl Work<'_> {
                     let s = format!("{} as {}", self.x(x, 9, names), self.spell(&kind));
                     return if outer > 8 { format!("({s})") } else { s };
                 }
+                if let Some([k, v]) = calls::own_call(whole, "box_") {
+                    if !matches!(v, X::Un("&", _)) {
+                        let kind = calls::wanted(k).unwrap_or_default().replace('*', "");
+                        let kind = match id(&kind, "T_").map(|k| self.short(k)).as_deref() {
+                            Some("Int32") => "int".into(),
+                            Some("UInt32") => "uint".into(),
+                            Some("Int64") => "long".into(),
+                            Some("UInt64") => "ulong".into(),
+                            Some("Int16") => "short".into(),
+                            Some("UInt16") => "ushort".into(),
+                            Some("Byte") => "byte".into(),
+                            Some("SByte") => "sbyte".into(),
+                            Some("Boolean") => "bool".into(),
+                            Some("Char") => "char".into(),
+                            Some("Single") => "float".into(),
+                            Some("Double") => "double".into(),
+                            _ => kind,
+                        };
+                        let v = if self.kind(v).as_ref() == Some(&kind) { self.x(v, 13, names) } else { format!("({}){}", self.spell(&kind), self.x(v, 13, names)) };
+                        return if outer > 13 { format!("((object){v})") } else { format!("(object){v}") };
+                    }
+                }
                 if let Some([X::Un("&", to), new, old]) = calls::own_call(whole, "swap_") {
                     if matches!(&**to, X::Dot(_, f) if id(f, "f_").is_some()) {
                         return format!("Interlocked.CompareExchange(ref {}, {}, {})", self.x(to, 0, names), self.x(new, 0, names), self.x(old, 0, names));
@@ -1853,13 +1885,22 @@ impl Work<'_> {
 /// `if (x != null) { all of it } throw` is `if (x == null) throw; all of it; throw`, and that can have another one in it.
 /// any = also when it could get out of `all of it` at the end
 fn turned(b: &mut Vec<S>, any: bool) {
-    while let [.., S::If(X::Bin("!=", _, z), yes, no), end] = &b[..] {
+    // how long a list is, that's never half a number
+    let long = |x: &X| matches!(bare(x), X::Dot(_, l) if l == "Length");
+    let other = |c: &X| match c {
+        X::Bin("!=", x, z) if zero(z) => Some(X::Bin("==", x.clone(), z.clone())),
+        X::Bin("<", a, l) if long(l) => Some(X::Bin(">=", a.clone(), l.clone())),
+        X::Bin(">", l, a) if long(l) => Some(X::Bin("<=", l.clone(), a.clone())),
+        _ => None,
+    };
+    while let [.., S::If(c, yes, no), end] = &b[..] {
         let over = matches!(yes.last(), Some(S::Return(_) | S::Goto(_) | S::Break | S::Continue)) || yes.last().is_some_and(stops);
-        if !stops(end) || !no.is_empty() || !zero(z) || !any && !matches!(yes.last(), Some(S::Return(_))) {
+        let Some(c) = other(c) else { break };
+        if !stops(end) || !no.is_empty() || !any && !matches!(yes.last(), Some(S::Return(_))) {
             break;
         }
-        let (Some(end), Some(S::If(X::Bin(_, x, z), yes, _))) = (b.pop(), b.pop()) else { return };
-        b.push(S::If(X::Bin("==", x, z), vec![end.clone()], vec![]));
+        let (Some(end), Some(S::If(_, yes, _))) = (b.pop(), b.pop()) else { return };
+        b.push(S::If(c, vec![end.clone()], vec![]));
         b.extend(yes);
         if over {
             break;
@@ -2111,6 +2152,11 @@ fn bare(x: &X) -> &X {
 fn simpler(x: &mut X) {
     let new = match x {
         X::Bin("&", a, m) if matches!(&**a, X::Dot(_, l) if l == "Length") && matches!(&**m, X::Num(n) if n == "0xffffffff") => (**a).clone(),
+        // (list.Length & ~1) == 0 is list.Length <= 1
+        X::Bin(o @ ("==" | "!="), a, z) if zero(z) && matches!(&**a, X::Bin("&", l, m) if matches!(&**l, X::Dot(_, l) if l == "Length") && top_bits(m).is_some()) => match &**a {
+            X::Bin(_, l, m) => X::Bin(if *o == "==" { "<=" } else { ">" }, l.clone(), Box::new(X::Num(top_bits(m).unwrap_or(0).to_string()))),
+            _ => return,
+        },
         // x & ~(x >> 31) is what "not below 0" ends up as
         X::Bin("&", a, b) => match &**b {
             X::Bin("^", s, all) if matches!(&**all, X::Num(n) if n.eq_ignore_ascii_case("0xffffffffu") || n.eq_ignore_ascii_case("0xffffffff")) => match &**s {
@@ -2170,6 +2216,16 @@ fn simpler(x: &mut X) {
     *x = new;
 }
 
+
+/// 0xfffffffe -> 1, 0xfffffffc -> 3: all bits but the last few
+fn top_bits(m: &X) -> Option<u32> {
+    let m = match m {
+        X::Num(n) => u32::from_str_radix(n.trim_end_matches(['U', 'u']).strip_prefix("0x")?, 16).ok()?,
+        X::Un("-", n) => match &**n { X::Num(n) => n.parse::<u32>().ok()?.wrapping_neg(), _ => return None },
+        _ => return None,
+    };
+    (m != 0 && (!m).wrapping_add(1).is_power_of_two()).then_some(!m)
+}
 
 /// 1.5 is a double in c#, so a float says 1.5f
 fn half(x: &X) -> X {

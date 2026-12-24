@@ -62,7 +62,7 @@ S['nested'] = rows(NNT, lambda i: [(40 + i, 4)])
 S['ifaces'] = rows(NI, lambda i: [(i + 1, TY)])
 S['vtable'] = rows(NV, lambda i: [(0x60000001 + i * 2, 4)])
 S['ioffsets'] = rows(NIO, lambda i: [(i + 1, TY), (i, 4)])
-S['types'] = rows(NT, lambda i: [s(f'Type{i}'), s('Fake.Space'), attr, (i, TY), (i, 4, V <= 24.4), (-1, TY), (get('parents', i, 0), TY), (-1, 4, V <= 31), *rgctx, (i if i < 2 else -1, GC),
+S['types'] = rows(NT, lambda i: [s(f'Type{i}'), s(get('spaces', i, 'Fake.Space')), attr, (i, TY), (i, 4, V <= 24.4), (-1, TY), (get('parents', i, 0), TY), (-1, 4, V <= 31), *rgctx, (i if i < 2 else -1, GC),
     (get('classes', i, 1), 4), *[(own[k][i][0], w) for k, w in zip('fmepnivo', (FI, ME, EV, PR, NE_, IF, 4, IF))], *[(own[k][i][1], 2) for k in 'mpfenvio'],
     (get('bits', i, 0), 4), (0x02000001 + i, 4)])
 if V <= 24.1: S['rgctx'] = b''

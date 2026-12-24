@@ -57,19 +57,20 @@ if how == 'late': src = re.sub(r'(struct module mod\d = \{"[^"]*", )(\d+)', lamb
 open(out + '/game.c', 'w').write(src)
 subprocess.check_call('clang --target=aarch64-linux-android24 -fuse-ld=lld -shared -nostdlib -fPIC -ffreestanding -fno-builtin -funwind-tables -w -Wl,--eh-frame-hdr'.split() + get('flags', 'cc', '-O1').split() + ['-o', out + '/game.so', out + '/game.c'])
 at = {l.split()[2]: int(l.split()[0], 16) for l in subprocess.run(['nm', '-D', '--defined-only', out + '/game.so'], capture_output=True, text=True, check=True).stdout.splitlines()}
-if 'slots' in O: json.dump({str(at[n]): label for n, label in O['slots'] if label}, open(out + '/slots.json', 'w'))
+# there are two kinds of 106 and the file doesn't say which, so only the classes the code looks up by name get one there
+if 'slots' in O: json.dump({str(at[n]): label for n, label in O['slots'] if label and V != 106} | {str(at[n] + more): label for n, more, label in O.get('basics', [])}, open(out + '/slots.json', 'w'))
 owner = [t for t, n in enumerate(methods) for _ in range(n)]
 generic = {0: '<T, T>', 1: '<T, T>'}   # their names in the metadata are all T
 nested = {40 + i: i for i in range(11)}
-def name(t): return (name(nested[t]) + '.' if t in nested else 'Fake.Space.') + get('names', f'Type{t}', f'Type{t}') + generic.get(t, '')
+def name(t): return (name(nested[t]) + '.' if t in nested else get('spaces', t, 'Fake.Space') + '.') + get('names', f'Type{t}', f'Type{t}') + generic.get(t, '')
 # the same method the way il2cppdumper writes it in c, and as one letter for everything it takes
 def c_name(t): return re.sub('[^a-zA-Z0-9_]', '_', name(t))
 def struct(t): return get('kinds', t, 0x11 if t % 5 == 4 else 0x12) == 0x11
 def spell(k):
-    if k < 60: return 'Il2CppObject*' if get('kinds', k, 0) == 0x1c else c_name(k) + ('_o' if struct(k) else '_o*')
+    if k < 60: return {0x1c: 'Il2CppObject*', 2: 'bool', 3: 'uint16_t', 8: 'int32_t', 0xc: 'float'}.get(get('kinds', k, 0)) or c_name(k) + ('_o' if struct(k) else '_o*')
     return {60: 'void', 61: 'int32_t', 62: 'System_String_o*', 63: c_name(3) + '_array*', 64: 'Fake_Space_Type0_int__string__o*', 66: 'int32_t*', 67: 'int32_t*', 69: 'System_Int32_array*', 71: 'bool', 72: 'float',
         73: 'System_Int32_array*', 74: 'int64_t', 75: 'int32_t', 76: c_name(31) + '_array*', 77: c_name(36) + '_array*'}.get(k, 'Il2CppObject*')
-def letter(k): return {60: 'v', 72: 'f', 74: 'j'}.get(k, 'i')
+def letter(k): return 'f' if get('kinds', k, 0) == 0xc else {60: 'v', 72: 'f', 74: 'j'}.get(k, 'i')
 c_word = lambda n: '_' + n if n in ('int', 'default') else n
 takes, script = share(330, NM), []
 for i in range(NM):
@@ -78,7 +79,7 @@ for i in range(NM):
     args = [(get('params', k, 1), get('names', f'param{k}', f'param{k}')) for k in range(starts(takes)[i], starts(takes)[i] + get('takes', i, takes[i]))]
     fixed = get('flags', i, 6) & 0x10
     all = ([] if fixed and V > 24 else ['Il2CppObject* __this' if fixed else spell(own) + ' __this']) + [f'{spell(k)} {c_word(n)}' for k, n in args] + ['const MethodInfo* method']
-    letters = letter(back) + ('' if fixed and V > 24 else 'i') + ''.join(letter(k) for k, _ in args) + 'i'
+    letters = letter(back) + ('' if fixed and V > 24 else 'i' if fixed else letter(own)) + ''.join(letter(k) for k, _ in args) + 'i'
     endless = how == 'circle' and 64 in [back] + [k for k, _ in args]   # nobody can write that one down
     script.append(dict(Address=at[f'm{i}'], Name=said, Signature='' if endless else f'{spell(back)} {re.sub("[^a-zA-Z0-9_]", "_", said)} ({", ".join(all)});', TypeSignature='' if endless else letters))
 # and what's in the globals: (which list, the rest of the row). a method also says where it is

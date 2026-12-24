@@ -77,7 +77,8 @@ static int Need(Coin c) { if (c == null) throw new Broken("boss"); return c.Wort
 delegate void Pressed(int n); abstract class Door { abstract int Open(int n); abstract string Sign(); }  interface ILock { void Turn(int n); bool Shut(); }
 class Hall { Pressed pressed; Door door; ILock key; Coin coin; object any;  event Pressed OnPress { add { pressed += value } }  // the way il2cpp's compiler writes that out
 int Enter(int n) { return door.Open(n) + 1; }  bool Leave(int n) { key.Turn(n); return key.Shut(); }  void Listen(Player p) { pressed = new Pressed(p.Attack); } }
-class Ghost { Coin Grab(object a) { return a as Coin; }  string Read(Door d) { return d.Sign(); }  static int Rich(Coin c) { return c.Worth + count; } }
+class Ghost { Coin Grab(object a) { return a as Coin; }  string Read(Door d) { return d.Sign(); }  static int Rich(Coin c) { return c.Worth + count; }
+void Keep(Purse p) { p.coins[1] = p.best; last = (object)(Shade)p.full; any = (object)p.empty; } }  enum Shade { Dark, Light }
 
 class Counter { static int count; Coin thing; object any; int size; int more;
 static object Same(object a) { return a; }
@@ -88,7 +89,7 @@ void Swap(int n) { int t = more; more = size + n; size = t; } }
 VOID, INT, STR, BOOL, FLOAT, INTS, LONG, SINT, ENEMIES, COINS = 60, 61, 62, 71, 72, 73, 74, 75, 76, 77
 OBJECT, PLAYER, ENEMY, BAG, STATS, SHOP, COIN, PURSE, MAKER, BOTH = 2, 30, 31, 33, 34, 35, 36, 37, 38, 39   # every 5th type is a struct. BOTH has fields that share a spot
 P, E, B, S, C, U, M, X, W, T, H, G = 120, 124, 132, 140, 144, 148, 152, 128, 112, 108, 92, 96      # their first methods. each has 4, with one thing they take
-names = {'Type30': 'Player', 'Type31': 'Enemy', 'Type33': 'Bag', 'Type34': 'Stats', 'Type35': 'Shop', 'Type36': 'Coin', 'Type37': 'Purse', 'Type38': 'Maker', 'Type16': 'Delegate', 'Type17': 'MulticastDelegate', 'Type18': 'Pressed', 'Type20': 'Door', 'Type21': 'ILock', 'Type23': 'Hall', 'Type24': 'Ghost', 'Type26': 'Exception', 'Type27': 'Broken', 'Type28': 'Mixer', 'Type25': 'Tools', 'Type2': 'Object', 'Method8': '.ctor', 'Assembly0.dll': 'mscorlib.dll', 'Assembly1.dll': 'Assembly-CSharp.dll', 'Assembly2.dll': 'UnityEngine.CoreModule.dll'}
+names = {'Type30': 'Player', 'Type31': 'Enemy', 'Type33': 'Bag', 'Type34': 'Stats', 'Type35': 'Shop', 'Type36': 'Coin', 'Type37': 'Purse', 'Type38': 'Maker', 'Type16': 'Delegate', 'Type17': 'MulticastDelegate', 'Type18': 'Pressed', 'Type20': 'Door', 'Type21': 'ILock', 'Type23': 'Hall', 'Type24': 'Ghost', 'Type22': 'Enum', 'Type59': 'Boolean', 'Type54': 'Int32', 'Type52': 'Single', 'Type51': 'Char', 'Type29': 'Shade', 'Type26': 'Exception', 'Type27': 'Broken', 'Type28': 'Mixer', 'Type25': 'Tools', 'Type2': 'Object', 'Method8': '.ctor', 'Assembly0.dll': 'mscorlib.dll', 'Assembly1.dll': 'Assembly-CSharp.dll', 'Assembly2.dll': 'UnityEngine.CoreModule.dll'}
 returns, params, fields, flags, takes = {8: VOID}, {}, {}, {}, {8: 0}
 def method(i, name, back, arg=None, kind=0, static=False):
     names[f'Method{i}'] = name; returns[i] = back
@@ -114,6 +115,7 @@ method(80, 'Open', INT, 'n', INT); method(81, 'Sign', STR); method(84, 'Turn', V
 flags.update({80: 0x446, 81: 0x446, 84: 0x446, 85: 0x446}); places = {80: 4, 81: 5, 84: 0, 85: 1}
 method(H, 'add_OnPress', VOID, 'value', PRESSED); method(H + 1, 'Enter', INT, 'n', INT); method(H + 2, 'Leave', BOOL, 'n', INT); method(H + 3, 'Listen', VOID, 'p', PLAYER)
 method(G, 'Grab', COIN, 'a', OBJECT); method(G + 1, 'Read', STR, 'd', DOOR); method(G + 2, 'Rich', INT, 'c', COIN, True)
+method(G + 3, 'Keep', VOID, 'p', PURSE); SHADE = 29
 # T is a different type for a class than for a method
 method(0, '.ctor', VOID); method(1, 'Put', VOID, 'a', 65); method(2, 'Get', 78, 'n', INT); method(100, 'Pick', 70, 'a', 70, True)
 # which one, what its class got, what it got, its code
@@ -132,6 +134,7 @@ for k, f in enumerate([('low', INT), ('high', INT), ('whole', PLAYER), ('after',
 for k, f in enumerate([('thing', COIN), ('any', OBJECT), ('size', INT), ('more', INT)]): field(161 + k, *f)
 for k, f in enumerate([('str', INT), ('dex', INT), ('wis', INT), ('luck', INT), ('sum', INT)]): field(170 + k, *f)
 field(160, 'count', SINT)
+for k, f in enumerate([('last', OBJECT), ('any', OBJECT), ('two', INT), ('three', INT), ('four', INT)]): field(120 + k, *f)
 for k, f in enumerate([('pressed', PRESSED), ('door', DOOR), ('key', LOCK), ('coin', COIN), ('any', OBJECT)]): field(115 + k, *f)
 for k, f in enumerate([('why', STR), ('a', INT), ('b', INT), ('c', INT), ('d', INT)]): field(135 + k, *f)
 names['Type32'] = 'Counter'
@@ -146,7 +149,7 @@ typedef struct Enemy Enemy; typedef struct { int str, dex, wis, luck, sum; } Sta
 typedef struct { HEAD int health; float speed; String *name; Enemy *target; Ints *scores; } Player;
 struct Enemy { HEAD int armor, hits; Player *owner; Stats stats; float x; };
 typedef struct { HEAD void *bounds; u64 max; Enemy *items[1]; } Enemies; typedef struct { HEAD Ints *coins; Enemies *enemies; Player *owner; int left; char open; } Bag;
-extern void *volatile text3, *volatile text4; extern Class *volatile counter_class, *volatile coin_class, *volatile coins_class, *volatile maker_class, *volatile broken_class, *volatile lock_class, *volatile pressed_class;
+extern void *volatile text3, *volatile text4; extern Class *volatile counter_class, *volatile coin_class, *volatile coins_class, *volatile maker_class, *volatile broken_class, *volatile shade_class, *volatile lock_class, *volatile pressed_class;
 __attribute__((noinline)) void set_up(void *slot) { __asm__ volatile("" :: "r"(slot) : "memory"); }
 // for the one who cleans up memory
 __attribute__((noinline)) void barrier(void *at, void *what) { __asm__ volatile("" :: "r"(at), "r"(what) : "memory"); }
@@ -163,6 +166,12 @@ __attribute__((noinline, noreturn)) void throw_it(void *what, void *method) { __
 E void check2(void *p) { if (!p) null_error(); }
 E void start2(Class *k) { if (!k->started) start_class(k); }
 E __attribute__((noinline)) void *is_a(void *o, Class *k) { void *r; __asm__ volatile("csel %0, %1, xzr, ne" : "=r"(r) : "r"(o), "r"(k) : "memory"); return r; }
+E __attribute__((noinline)) void *box_it(Class *k, void *v) { void *r; __asm__ volatile("add %0, %1, %2" : "=&r"(r) : "r"(k), "r"(v) : "memory"); return r; }
+// the classes it always needs, looked up by name
+struct { void *dll, *object, *boolean, *character, *int32, *single, *more; } basic;
+E __attribute__((noinline)) void *from_name(void *dll, const char *space, const char *name) { void *r; __asm__ volatile("add %0, %1, %2" : "=&r"(r) : "r"(space), "r"(name), "r"(dll) : "memory"); return r; }
+E void look_up_basics(void *dll) { basic.dll = dll; basic.object = from_name(basic.dll, "System", "Object"); basic.boolean = from_name(basic.dll, "System", "Boolean"); basic.character = from_name(basic.dll, "System", "Char"); basic.int32 = from_name(basic.dll, "System", "Int32"); basic.single = from_name(basic.dll, "System", "Single"); }
+E __attribute__((noinline)) void *wrong_kind(void) { void *r; __asm__ volatile("mov %0, #8" : "=r"(r) : : "memory"); return r; }
 E __attribute__((noinline)) void *swap_in(void *volatile *at, void *to, void *from) { void *was = from; __atomic_compare_exchange_n(at, &was, to, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); barrier((void *)at, to); return was; }
 // what a class has: 0xb0 = its interfaces and where their slots start, 0x12e = how many, 0x138 = the slots
 typedef struct { void *code, *method; } Slot; typedef struct { Class *k; int at; } Has;
@@ -180,7 +189,7 @@ __attribute__((noinline)) void *make_list(Class *k, unsigned n) { void *o; __asm
 // a real game does these thousands of times, that's how they get recognized
 #define ONE(n) E void more##n(Purse *p) { Coin *c = make_object(coin_class); m8(c, 0); p->best = c; barrier(&p->best, c); __asm__ volatile("nop"); }
 E void m8(void *this, void *method); ONE(0) ONE(1) ONE(2) ONE(3) ONE(4) ONE(5)
-#define THREE(n) E void *as##n(void *a) { void *c = is_a(a, coin_class); if (!c) cast_error(); return c; } E int swapped##n(Purse *p, void *a) { void *o = p->best; return swap_in((void **)&p->best, a, o) == o; }  E void locked##n(void *o) { Slot *s = slot_of(o, lock_class, 0); ((void (*)(void *, void *))s->code)(o, s->method); }
+#define THREE(n) E void *boxed##n(int v) { int here = v; return box_it(shade_class, &here); } E void *as##n(void *a) { void *c = is_a(a, coin_class); if (!c) cast_error(); return c; } E int swapped##n(Purse *p, void *a) { void *o = p->best; return swap_in((void **)&p->best, a, o) == o; }  E void locked##n(void *o) { Slot *s = slot_of(o, lock_class, 0); ((void (*)(void *, void *))s->code)(o, s->method); }
 THREE(0) THREE(1) THREE(2) THREE(3) THREE(4) THREE(5)
 #define TWO(n) E int at##n(Ints *a, int i) { set_up(a); inside(i, a->max); return a->items[i] + n; }
 TWO(0) TWO(1) TWO(2) TWO(3) TWO(4) TWO(5)
@@ -189,18 +198,18 @@ E __attribute__((noinline)) int pick_int(int a, void *method) { __asm__ volatile
 E __attribute__((noinline)) void pair_new(void *this, void *method) { __asm__ volatile("nop" : : "r"(this), "r"(method)); }
 E __attribute__((noinline)) void pair_put(void *this, int a, void *method) { __asm__ volatile("nop" : : "r"(this), "r"(a), "r"(method)); }
 E __attribute__((noinline)) String *pair_get(void *this, int n, void *method) { __asm__ volatile("nop" : "+r"(this) : "r"(n), "r"(method)); return this; }
-typedef struct { HEAD String *why; int a, b, c, d; } Broken; typedef struct { HEAD void *pressed, *door, *key; Coin *coin; void *any; } Hall; E void *m64(void *a, void *b, void *method); E void m72(void *this, void *object, long to, void *method); E void m108(Broken *this, String *why, void *method);
+typedef struct { HEAD String *why; int a, b, c, d; } Broken; typedef struct { HEAD void *pressed, *door, *key; Coin *coin; void *any; } Hall; typedef struct { HEAD void *last, *any; int two, three, four; } Ghost; E void *m64(void *a, void *b, void *method); E void m72(void *this, void *object, long to, void *method); E void m108(Broken *this, String *why, void *method);
 #define SETUP(...) static char ready; if (!ready) { __VA_ARGS__; ready = 1; }
 E void m8(void *this, void *method); E void m144(Coin *this, int worth, void *method); E int m145(Coin *this, void *method); E void m146(Coin *this, int value, void *method); E int m151(Purse *this, int n, void *method);
 #define START(k) if (HAS_START(k) && !k->started) start_class(k);
 E int m124(Enemy *this, int damage, void *method); E int m120(Player *this, int amount, void *method);
 '''
 # the globals the code gets its strings and classes from: what kind, its number, and what the feed has to call it
-slots = {'text3': (5, 3, 'str_3'), 'text4': (5, 4, 'str_4'), 'counter_class': (1, 32, 'cls_32'), 'coin_class': (1, 36, 'cls_36'), 'coins_class': (1, 77, 'arr_ac36'), 'maker_class': (1, 38, 'cls_38'), 'lock_class': (1, 21, 'cls_21'), 'pressed_class': (1, 18, 'cls_18'), 'attack_method': (3, 121, 'mth_121'), 'broken_class': (1, 27, 'cls_27'), 'fail_method': (3, 109, 'mth_109'), 'need_method': (3, 110, 'mth_110'),
+slots = {'text3': (5, 3, 'str_3'), 'text4': (5, 4, 'str_4'), 'counter_class': (1, 32, 'cls_32'), 'coin_class': (1, 36, 'cls_36'), 'coins_class': (1, 77, 'arr_ac36'), 'maker_class': (1, 38, 'cls_38'), 'lock_class': (1, 21, 'cls_21'), 'shade_class': (1, 29, 'cls_29'), 'pressed_class': (1, 18, 'cls_18'), 'attack_method': (3, 121, 'mth_121'), 'broken_class': (1, 27, 'cls_27'), 'fail_method': (3, 109, 'mth_109'), 'need_method': (3, 110, 'mth_110'),
     'pair_class': (1, 64, 'typ_64'), 'pick_coin': (6, 0, 'gen_0'), 'pick_n': (6, 1, 'gen_1'), 'pair_ctor': (6, 2, 'gen_2'), 'put_n': (6, 3, 'gen_3'), 'get_n': (6, 4, 'gen_4'),
     # these only end up in script.json
     'some_type': (2, 63, None), 'some_method': (3, 120, 'mth_120'), 'some_field': (4, 3, None)}
-script = {**{f'{n.lower()}_class': ('ScriptMetadata', dict(Name=f'Fake.Space.{t}_TypeInfo', Signature=f'Fake_Space_{t}_c*')) for n, t in (('lock', 'ILock'), ('pressed', 'Pressed'))}, 'attack_method': ('ScriptMetadataMethod', dict(Name='Method$Fake.Space.Player.Attack()', MethodAddress='m121')), 'broken_class': ('ScriptMetadata', dict(Name='Fake.Space.Broken_TypeInfo', Signature='Fake_Space_Broken_c*')), **{f'{n}_method': ('ScriptMetadataMethod', dict(Name=f'Method$Fake.Space.Broken.{n.title()}()', MethodAddress=f'm{T + k}')) for k, n in ((1, 'fail'), (2, 'need'))}, 'pair_class': ('ScriptMetadata', dict(Name='Fake.Space.Type0<int, string>_TypeInfo', Signature='Fake_Space_Type0_int__string__c*')), 'maker_class': ('ScriptMetadata', dict(Name='Fake.Space.Maker_TypeInfo', Signature='Fake_Space_Maker_c*')), 'text3': ('ScriptString', dict(Value='the "big" boss')), 'text4': ('ScriptString', dict(Value='boss')), 'counter_class': ('ScriptMetadata', dict(Name='Fake.Space.Counter_TypeInfo', Signature='Fake_Space_Counter_c*')),
+script = {**{f'{n.lower()}_class': ('ScriptMetadata', dict(Name=f'Fake.Space.{t}_TypeInfo', Signature=f'Fake_Space_{t}_c*')) for n, t in (('lock', 'ILock'), ('shade', 'Shade'), ('pressed', 'Pressed'))}, 'attack_method': ('ScriptMetadataMethod', dict(Name='Method$Fake.Space.Player.Attack()', MethodAddress='m121')), 'broken_class': ('ScriptMetadata', dict(Name='Fake.Space.Broken_TypeInfo', Signature='Fake_Space_Broken_c*')), **{f'{n}_method': ('ScriptMetadataMethod', dict(Name=f'Method$Fake.Space.Broken.{n.title()}()', MethodAddress=f'm{T + k}')) for k, n in ((1, 'fail'), (2, 'need'))}, 'pair_class': ('ScriptMetadata', dict(Name='Fake.Space.Type0<int, string>_TypeInfo', Signature='Fake_Space_Type0_int__string__c*')), 'maker_class': ('ScriptMetadata', dict(Name='Fake.Space.Maker_TypeInfo', Signature='Fake_Space_Maker_c*')), 'text3': ('ScriptString', dict(Value='the "big" boss')), 'text4': ('ScriptString', dict(Value='boss')), 'counter_class': ('ScriptMetadata', dict(Name='Fake.Space.Counter_TypeInfo', Signature='Fake_Space_Counter_c*')),
     'coin_class': ('ScriptMetadata', dict(Name='Fake.Space.Coin_TypeInfo', Signature='Fake_Space_Coin_c*')), 'coins_class': ('ScriptMetadata', dict(Name='Fake.Space.Coin[]_TypeInfo', Signature='Il2CppClass*')),
     'some_type': ('ScriptMetadata', dict(Name='Fake.Space.Type3[]_var', Signature='Il2CppType*')), 'some_method': ('ScriptMetadataMethod', dict(Name='Method$Fake.Space.Player.TakeDamage()', MethodAddress='m120')),
     'some_field': ('ScriptMetadata', dict(Name='Field$Fake.Space.Type3.field15', Signature=None))}
@@ -255,6 +264,7 @@ code = {
  G: 'E void *m96(void *this, void *a, void *method) { SETUP(set_up(&coin_class)) return is_a(a, coin_class); }',
  G + 1: 'E void *m97(void *this, void *d, void *method) { check2(d); return VIRTUAL(d, 5, void *(*)(void *, void *))(d, ITS(d, 5)); }',
  G + 2: 'E int m98(Coin *c, void *method) { SETUP(set_up(&coin_class); set_up(&counter_class)) check2(c); int n = m145(c, 0); start2(counter_class); return n + *(int *)counter_class->statics; }',
+ G + 3: 'E void m99(Ghost *this, Purse *p, void *method) { SETUP(set_up(&shade_class)) check(p); Coins *a = p->coins; Coin *c = p->best; check(a); if (c && !is_a(c, *(Class **)(CLASS(a) + 0x40))) throw_it(wrong_kind(), 0); if ((unsigned)a->max <= 1) range_error(); a->items[1] = c; barrier(&a->items[1], c); int s = p->full; void *o = box_it(shade_class, &s); this->last = o; barrier(&this->last, o); int e = p->empty; o = box_it(basic.int32, &e); this->any = o; barrier(&this->any, o); }',
  T: 'E void m108(Broken *this, String *why, void *method) { m8(this, 0); this->why = why; barrier(&this->why, why); }',
  T + 1: 'E void m109(String *why, void *method) { SETUP(set_up(&broken_class)) Broken *b = make_object(broken_class); m108(b, why, 0); set_up(&fail_method); throw_it(b, fail_method); }',
  T + 2: 'E int m110(Coin *c, void *method) { SETUP(set_up(&coin_class)) if (!c) { set_up(&broken_class); Broken *b = make_object(broken_class); set_up(&text4); m108(b, text4, 0); set_up(&need_method); throw_it(b, need_method); } return m145(c, 0); }',
@@ -271,6 +281,6 @@ if __name__ == '__main__':
     out, ver = sys.argv[1:3]
     if float(ver) >= 107: del slots['some_type'], script['some_type']   # those don't have that kind
     here = os.path.dirname(os.path.abspath(__file__)); how = out + '/game.json'
-    json.dump(dict(generic=generic, places=places, classes={21: 0xa1}, missing=[0, 1, 2, 100, 80, 81, 84, 85], names=names, returns=returns, params=params, fields=fields, flags={**flags, 'cc': '-Os -fno-strict-aliasing'}, takes=takes, props={COIN: 2, 0: 29}, getters={29: 1, 30: 3}, setters={29: 2}, parents={COIN: 68, PURSE: COIN, MAKER: 68, 32: 68, 28: 68, 26: 68, 27: 26, 16: 68, 17: 16, 18: 17, 20: 68, 21: 68, 23: 68, 24: 68}, kinds={OBJECT: 0x1c}, bits={STATS: 1, BOTH: 1}, text={3: 'the "big" boss', 4: 'boss'}, before=inside_class(ver) + before + filled(ver), code=code, slots=[(n, s[2]) for n, s in slots.items()], script=script, usages=[k << 29 | i for k, i, _ in slots.values()],
-        offsets={23: [16, 24, 32, 40, 48], 27: [16, 24, 28, 32, 36], PLAYER: [16, 20, 24, 32, 40], ENEMY: [16, 20, 24, 32, 52], STATS: [16, 20, 24, 28, 32], 32: [0, 16, 24, 32, 40], BAG: [16, 24, 32, 40, 44], SHOP: [16, 24, 32, 40, 44], COIN: [16, 24, 32, 40, 48], PURSE: [56, 64, 72, 80, 84], MAKER: [16, 24, 32, 40, 48], BOTH: [16, 20, 16, 24, 16]}, sizes={23: 56, 20: 16, 16: 16, 17: 16, 18: 24, 26: 16, 27: 40, 32: 48, STATS: 36, MAKER: 56, BOTH: 32, PLAYER: 48, ENEMY: 56, BAG: 48, SHOP: 48, COIN: 56, PURSE: 88}), open(how, 'w'))
+    json.dump(dict(generic=generic, places=places, classes={21: 0xa1}, missing=[0, 1, 2, 100, 80, 81, 84, 85], names=names, returns=returns, params=params, fields=fields, flags={**flags, 'cc': '-Os -fno-strict-aliasing'}, takes=takes, props={COIN: 2, 0: 29}, getters={29: 1, 30: 3}, setters={29: 2}, parents={COIN: 68, PURSE: COIN, MAKER: 68, 32: 68, 28: 68, 26: 68, 27: 26, 16: 68, 17: 16, 18: 17, 20: 68, 21: 68, 23: 68, 24: 68, 22: 68, 29: 22}, basics=[('basic', 8 * n + 8, f'cls_{c}') for n, c in enumerate((OBJECT, 59, 51, 54, 52))], spaces={i: 'System' for i in (OBJECT, 51, 52, 54, 59)}, kinds={OBJECT: 0x1c, 59: 2, 54: 8, 52: 0xc, 51: 3}, bits={STATS: 1, BOTH: 1}, text={3: 'the "big" boss', 4: 'boss'}, before=inside_class(ver) + before + filled(ver), code=code, slots=[(n, s[2]) for n, s in slots.items()], script=script, usages=[k << 29 | i for k, i, _ in slots.values()],
+        offsets={24: [16, 24, 32, 36, 40], 23: [16, 24, 32, 40, 48], 27: [16, 24, 28, 32, 36], PLAYER: [16, 20, 24, 32, 40], ENEMY: [16, 20, 24, 32, 52], STATS: [16, 20, 24, 28, 32], 32: [0, 16, 24, 32, 40], BAG: [16, 24, 32, 40, 44], SHOP: [16, 24, 32, 40, 44], COIN: [16, 24, 32, 40, 48], PURSE: [56, 64, 72, 80, 84], MAKER: [16, 24, 32, 40, 48], BOTH: [16, 20, 16, 24, 16]}, sizes={23: 56, 24: 44, 20: 16, 16: 16, 17: 16, 18: 24, 26: 16, 27: 40, 32: 48, STATS: 36, MAKER: 56, BOTH: 32, PLAYER: 48, ENEMY: 56, BAG: 48, SHOP: 48, COIN: 56, PURSE: 88}), open(how, 'w'))
     subprocess.check_call([sys.executable, here + '/clean.py', out + '/game.dat', ver, how]); subprocess.check_call([sys.executable, here + '/link.py', out, ver, how])
