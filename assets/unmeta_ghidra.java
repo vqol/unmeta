@@ -169,6 +169,8 @@ public class unmeta_ghidra extends GhidraScript {
                 if (started == 0xe0) put(k, 0xe4, IntegerDataType.dataType, "started2");
                 t = pointer(k);
             }
+            // hnd_5 and fld_5 say what they are
+            else if (l.length > 3 && type(l[3]) != null) t = type(l[3]);
             clearListing(at, at.add(7));
             createData(at, t);
             createLabel(at, l[2], true, SourceType.USER_DEFINED);

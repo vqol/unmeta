@@ -27,13 +27,8 @@ public class Broken : Exception
         throw new Broken("boss");
     }
 
-    public Type39 Method111(Type1<T, T> param201)
+    public static int[] Numbers()
     {
-        // not all c# yet: leftovers from the machine code
-        Type39 type39;
-        type39.high = 0;
-        type39.low = (int)this * 114;
-        type39._8_8_ = param201;
-        return type39;
+        return new int[] { -478700656, -2119232183, 535203586 };
     }
 }

@@ -4,8 +4,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 mod calls;
+mod handles;
 mod lists;
 mod loops;
+pub use handles::line_up;
 #[cfg(test)]
 mod all;
 #[cfg(test)]
@@ -52,8 +54,16 @@ pub trait Names {
     fn unboxed(&self, _class: u32) -> Option<String> {
         None
     }
+    /// the raw bytes a `new int[] { 1, 2 }` keeps its numbers in. il2cpp puts them behind a field, this is reference 5 to one
+    fn numbers(&self, _: u32) -> Option<Vec<u8>> {
+        None
+    }
     /// type number 5 -> List<int>
     fn type_name(&self, i: u32) -> Option<String>;
+    /// the same for `typeof(List<>)`, that's a List of nothing yet
+    fn type_of(&self, i: u32) -> Option<String> {
+        self.type_name(i)
+    }
     /// what's in that field when it's the type at 5, so with its <T>s filled in
     fn field_in(&self, _: u64, _: u32) -> Option<String> {
         None
@@ -954,7 +964,7 @@ pub fn translate(c: &str, class: u32, n: &dyn Names) -> Option<Done> {
     let starts = starts.into_iter().map(|(f, x)| (f, w.x(&x, 0, &names))).collect();
     #[cfg(test)]
     all::check(n, c, &before.0, &after.0, (&before.1, &after.1), &w.given, w.odd.is_empty());
-    Some(Done { body, base, starts, odd: w.odd.into_iter().collect() })
+    Some(Done { body: handles::line_up(&body), base, starts, odd: w.odd.into_iter().collect() })
 }
 
 impl Work<'_> {
@@ -1050,6 +1060,7 @@ impl Work<'_> {
                 }
             }
         });
+        self.typeofs(b);
         self.lists(b);
         lists(b, &mut bigger);
         self.news(b);
@@ -1315,6 +1326,7 @@ impl Work<'_> {
                 *x = std::mem::replace(a, X::Num("0".into()));
             }
         });
+        self.full_lists(b);
         lists(b, &mut |b| {
             let mut i = 0;
             while i < b.len() {
@@ -1653,6 +1665,8 @@ impl Work<'_> {
                 f if f.starts_with("is_") => calls::wanted(args.get(1)?)?,
                 f if f.starts_with("swap_") => if let X::Un("&", to) = args.first()? { self.kind(to)? } else { return None },
                 f if f.starts_with("new_arr_a") => format!("A_{}*", &f[9..]),
+                f if f.starts_with("full_arr_a") => format!("A_{}*", &f[10..]),
+                "typeof" => c_kind(&who(self.n, args.get(1)?, &[])?.back)?,
                 f if f.starts_with("new_typ_") => id(f, "new_typ_").and_then(|i| self.n.type_letter(i)).filter(|l| l.starts_with('g')).and_then(|l| c_kind(&l)).unwrap_or(format!("Y_{}*", &f[8..])),
                 f if f.starts_with("new_") => format!("T_{}*", f[4..].trim_start_matches("in_")),
                 _ => c_kind(&who(self.n, f, args)?.back)?,
@@ -2232,6 +2246,12 @@ impl Work<'_> {
                     }
                     (Some(lists::CLEAR), [l, ..]) => return format!("{}.Clear()", self.x(l, TOP, names)),
                     _ => {}
+                }
+                if let Some(s) = name(f).and_then(|f| f.strip_prefix("full_arr_a")).and_then(|of| self.full_list(of, args)) {
+                    return s;
+                }
+                if let (Some("typeof"), Some(t)) = (name(f), args.first().and_then(|of| self.type_of(of))) {
+                    return t;
                 }
                 if let Some(new) = name(f).and_then(|f| f.strip_prefix("new_in_").or(f.strip_prefix("new_"))) {
                     let made;

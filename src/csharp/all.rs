@@ -101,7 +101,7 @@ impl Run<'_> {
         if let Some(v) = self.worth.get(s).copied().or_else(|| s.parse().ok()) {
             return v;
         }
-        if ["made#", "new_", "str_", "cls_", "arr_", "typ_", "gen_", "found "].iter().any(|p| s.starts_with(p)) && !s.contains(['.', '@']) || s.ends_with(".klass") || s.starts_with("box(") && s.ends_with(')') {
+        if ["made#", "new_", "str_", "cls_", "arr_", "typ_", "gen_", "hnd_", "fld_", "found "].iter().any(|p| s.starts_with(p)) && !s.contains(['.', '@']) || s.ends_with(".klass") || s.starts_with("box(") && s.ends_with(')') {
             return 1000.0 + self.roll(s, 1 << 40) as f64;
         }
         // a List always has one
@@ -185,6 +185,8 @@ impl Run<'_> {
             // what something is never changes
             P::In(a, f) if f == "items" => V::A(format!("{a}.items"), 0),
             P::In(a, f) if f == "klass" => V::A(format!("{a}.klass"), 0),
+            // a struct with only that in it
+            P::In(a, _) if id(a, "hnd_").is_some() => V::A(a.clone(), 0),
             // nobody writes in a box
             P::In(a, f) if f == "boxed" || f.starts_with("boxed.") => V::A(format!("{a}.{f}"), 0),
             P::In(a, f) if f == "field_0x40" && a.starts_with("cls_") => V::A(format!("{a}.field_0x40"), 0),
@@ -330,7 +332,12 @@ impl Run<'_> {
     }
     fn store(&mut self, p: P, v: V) -> Result<(), No> {
         match p {
-            P::Local(n) => {
+            P::Local(mut n) => {
+                if let (V::A(h, 0), Some((whole, _))) = (&v, n.split_once('.')) {
+                    if id(h, "hnd_").is_some() {
+                        n = whole.into();
+                    }
+                }
                 if !self.kinds.contains_key(n.split('.').next().unwrap_or("")) {
                     // the "did this already" ones
                     if n.contains("Ram") || n.contains("ready") {
@@ -715,6 +722,16 @@ impl Run<'_> {
         let list = |me: &Self, a: &[V]| a.iter().map(|v| me.say(v)).collect::<Vec<_>>().join(", ");
         let class = |v: Option<&V>, p: &str| match v { Some(V::A(s, 0)) => s.strip_prefix(p).filter(|s| !s.contains(['.', '@'])).map(String::from), _ => None };
         // new list
+        if let (Some(k), [_, from, fill]) = (n.strip_prefix("full_arr_"), args) {
+            let new = self.call(&X::Name(format!("new_arr_{k}")), &args[..1])?;
+            let from = self.x(from)?;
+            self.ran(name(fill).unwrap_or_default(), &[new.clone(), from]);
+            return Ok(new);
+        }
+        if let ("typeof", [of, asks]) = (&n[..], args) {
+            let of = self.x(of)?;
+            return Ok(self.ran(name(asks).unwrap_or_default(), &[of]));
+        }
         let arr = n.strip_prefix("new_arr_").map(|k| (k.to_string(), 0)).or_else(|| class(all.first(), "arr_").filter(|_| !ours && all.len() >= 2).map(|k| (k, 1)));
         if let Some((k, at)) = arr {
             self.calls += 1;

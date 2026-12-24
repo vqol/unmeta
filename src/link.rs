@@ -27,6 +27,7 @@ pub struct Linked<'a> {
     /// method -> its property, and if it's the one that sets it
     props: HashMap<u32, (String, bool)>,
     first_slot: OnceLock<Option<u64>>,
+    own: OnceLock<HashMap<u32, Option<u32>>>,
     starters: OnceLock<HashMap<u32, csharp::Starter>>,
     list: OnceLock<Option<[u32; 3]>>,
     delegate: OnceLock<Option<(u32, [Option<u32>; 2], u32)>>,
@@ -142,7 +143,7 @@ pub fn link<'a>(e: &'a Elf, b: &'a [u8], s: &'a Solved) -> Result<Linked<'a>, St
     }
     let types = types_table(b, s);
     let generics = types.as_ref().and_then(|t| generics_table(b, t, methods.len() as u32, &code));
-    let mut me = Linked { e, b, s, methods, types, generics, outer, field_owner, props, first_slot: OnceLock::new(), starters: OnceLock::new(), list: OnceLock::new(), delegate: OnceLock::new(), basics: OnceLock::new(), object: OnceLock::new(), first: OnceLock::new(), lays: OnceLock::new() };
+    let mut me = Linked { e, b, s, methods, types, generics, outer, field_owner, props, first_slot: OnceLock::new(), own: OnceLock::new(), starters: OnceLock::new(), list: OnceLock::new(), delegate: OnceLock::new(), basics: OnceLock::new(), object: OnceLock::new(), first: OnceLock::new(), lays: OnceLock::new() };
     me.share();
     Ok(me)
 }
@@ -382,8 +383,27 @@ impl csharp::Names for Linked<'_> {
         let up = d.and_then(|d| self.class_of(self.s.row("typeDefinitions", d, ["parent"])?[0]));
         up.and_then(|u| self.s.row("typeDefinitions", u, ["name"])).is_some_and(|r| self.s.string(r[0]) == "MulticastDelegate")
     }
+    fn numbers(&self, i: u32) -> Option<Vec<u8>> {
+        let t = self.types.as_ref()?;
+        let [of, k] = self.s.row("fieldRefs", i, ["type", "field"])?;
+        let [first, many] = self.s.row("typeDefinitions", self.def_of(t, self.type_place(of)?)?, ["fields", "fieldCount"])?;
+        let f = first.checked_add(k).filter(|_| k < many)?;
+        let [of] = self.s.row("fields", f, ["type"])?;
+        // 0x100 = there's data in the file for it. a const has some too, but that can be packed
+        let d = Some(of).filter(|of| self.bits(*of) & 0x150 == 0x110).and_then(|of| self.def_of(t, self.type_place(of)?).or_else(|| self.basic(of)))?;
+        let size = u32at(self.b, follow(self.b, t.sizes + d as u64 * 8).filter(|p| *p + 4 <= self.b.len() as u64)? as usize).checked_sub(16)? as usize;
+        let mut all = self.s.rows("fieldDefaultValues", ["owner", "data"]).filter(|r| r[0] == f);
+        let [_, at] = all.next().filter(|_| all.next().is_none())?;
+        Some(self.s.constants().get(at as usize..(at as usize).checked_add(size)?)?.to_vec())
+    }
     fn type_name(&self, i: u32) -> Option<String> {
         Some(short(&self.type_at(i))).filter(|n| !n.contains('?'))
+    }
+    fn type_of(&self, i: u32) -> Option<String> {
+        let name = csharp::Names::type_name(self, i)?;
+        let open = self.class_of(i).and_then(|c| self.s.row("typeDefinitions", c, ["container"])).is_some_and(|r| r[0] != NONE);
+        let (start, args) = name.rsplit_once('<').filter(|_| open && name.ends_with('>')).unwrap_or((&name, ""));
+        Some(if args.is_empty() { name } else { format!("{start}<{}>", ",".repeat(args.matches(',').count())) })
     }
     fn field_in(&self, at: u64, f: u32) -> Option<String> {
         self.filled_in(at)?.0.into_iter().find(|x| x.2 == f).map(|x| x.1)
@@ -899,7 +919,7 @@ impl Linked<'_> {
             };
         }
         out.push_str("}\n");
-        Some(out)
+        Some(if near { csharp::line_up(&out) } else { out })
     }
 
     /// what il2cpp says about a type besides which one it is
@@ -1480,18 +1500,18 @@ impl Linked<'_> {
     /// what the script should call them
     fn slots(&self) -> Vec<(u64, String)> {
         let (strings, methods) = (self.s.literal_count(), self.methods.len());
-        // int, string and so on have a kind of their own. which class that is, None = two say so
-        let mut own: HashMap<u32, Option<u32>> = HashMap::new();
-        for (i, [t]) in self.s.rows("typeDefinitions", ["byval"]).enumerate() {
-            own.entry(self.bits(t) >> 16 & 0xff).and_modify(|c| *c = None).or_insert(Some(i as u32));
-        }
-        let basic = |n: u32| {
-            let kind = u32at(self.b, self.type_place(n)? as usize + 8) >> 16 & 0xff;
-            if matches!(kind, 2..=0xe | 0x18 | 0x19 | 0x1c) { *own.get(&kind)? } else { None }
+        // `typeof(Coin)` and the numbers of a `new int[] { 1, 2 }` are both a pointer in a struct
+        let handle = |name: &str| {
+            let mut all = self.s.rows("typeDefinitions", ["name", "namespace"]).enumerate().filter(|(_, r)| self.s.string(r[0]) == name && self.s.string(r[1]) == "System");
+            all.next().filter(|_| all.next().is_none()).map(|x| x.0)
         };
+        let refs = self.s.rows("fieldRefs", ["field"]).count();
+        let (of_type, of_field) = (handle("RuntimeTypeHandle"), handle("RuntimeFieldHandle"));
         self.filled().into_iter().filter_map(|(at, kind, n)| {
             let what = match kind {
-                1 => match self.class_of(n).or_else(|| basic(n)) {
+                2 => format!("hnd_{n}\ts{}", self.type_place(n).and(of_type)?),
+                4 if (n as usize) < refs => format!("fld_{n}\ts{}", of_field?),
+                1 => match self.class_of(n).or_else(|| self.basic(n)) {
                     Some(c) => format!("cls_{c}"),
                     None => match self.list_of(n) {
                         Some(l) => format!("arr_{l}"),
@@ -1506,6 +1526,19 @@ impl Linked<'_> {
             };
             Some((at, what))
         }).chain(self.basics().iter().map(|(at, c)| (*at, format!("cls_{c}")))).collect()
+    }
+
+    /// int, string and so on have a kind of their own. which class that is, when only one says so
+    fn basic(&self, n: u32) -> Option<u32> {
+        let own = self.own.get_or_init(|| {
+            let mut own: HashMap<u32, Option<u32>> = HashMap::new();
+            for (i, [t]) in self.s.rows("typeDefinitions", ["byval"]).enumerate() {
+                own.entry(self.bits(t) >> 16 & 0xff).and_modify(|c| *c = None).or_insert(Some(i as u32));
+            }
+            own
+        });
+        let kind = u32at(self.b, self.type_place(n)? as usize + 8) >> 16 & 0xff;
+        if matches!(kind, 2..=0xe | 0x18 | 0x19 | 0x1c) { *own.get(&kind)? } else { None }
     }
 
     /// il2cpp keeps the classes it needs all the time (int, bool, string..) in globals of its own. it looks every one of them up by name

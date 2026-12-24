@@ -53,6 +53,11 @@ impl Names for Fake {
         Some((format!("field{i}"), of.into(), 33, false))
     }
     fn method(&self, i: u32) -> Option<Method> {
+        // Type.GetTypeFromHandle(..), RuntimeHelpers.InitializeArray(.., ..)
+        if let 71 | 72 = i {
+            let (name, kinds, back) = if i == 71 { ("GetTypeFromHandle", vec!["s71"], "c72") } else { ("InitializeArray", vec!["o", "s74"], "v") };
+            return Some(Method { name: name.into(), owner: i + 1, fixed: true, takes: kinds.len(), ways: vec![None; kinds.len()], kinds: kinds.iter().map(|k| k.to_string()).collect(), back: back.into(), open: false, prop: None, of: None });
+        }
         // a delegate that takes (int, float, struct 40)
         if i == 99 {
             let kinds = ["5", "f", "s40"].map(String::from).to_vec();
@@ -74,8 +79,12 @@ impl Names for Fake {
     fn generic(&self, i: u32) -> Option<(Method, u64)> {
         (i == 94).then(|| Some((self.method(94)?, 94)))?
     }
-    fn type_name(&self, _: u32) -> Option<String> {
-        None
+    fn type_name(&self, i: u32) -> Option<String> {
+        (i == 7).then(|| "Coin".into())
+    }
+    // 1, -1, 1.5, and something that isn't a number
+    fn numbers(&self, i: u32) -> Option<Vec<u8>> {
+        (i == 5).then(|| [1, u32::MAX, 0x3fc0_0000, 0x7fc0_0000].iter().flat_map(|n: &u32| n.to_le_bytes()).collect())
     }
     fn delegate(&self) -> Option<(u32, [Option<u32>; 2], u32)> {
         Some((171, [Some(172), None], 173))
@@ -115,7 +124,12 @@ impl Names for Fake {
         Some((format!("param{i}"), "5".into()))
     }
     fn class(&self, i: u32) -> Option<String> {
-        Some(format!("Type{i}"))
+        Some(match i {
+            71 => "RuntimeTypeHandle".into(),
+            72 => "Type".into(),
+            73 => "RuntimeHelpers".into(),
+            _ => format!("Type{i}"),
+        })
     }
     fn comes_from(&self, a: u32, b: u32) -> bool {
         a == 33 && (b == 42 || b == 43)
@@ -805,4 +819,29 @@ fn a_pointer_that_came_in() {
     assert!(s.starts_with("*type30 = type302;"), "{s}");
     // ghidra writes 16 bytes at once like that
     assert!(say("if ((u & (undefined  [16])0x1) != (undefined  [16])0x0) { return 2; } return 1;").contains("return 2;"));
+}
+
+#[test]
+fn types_and_full_lists() {
+    let say = |vars: &str, body: &str| {
+        let d = translate(&format!("int m_1(T_33 *this,int a,void *method)\n{{\n{vars}\n{body}\n}}\n"), 33, &Fake).unwrap();
+        (d.body.split_whitespace().collect::<Vec<_>>().join(" "), d.odd.is_empty())
+    };
+    let ask = |h: &str| say("  T_71 h;\n  T_72 *t;\n  T_72 *w;\n", h);
+    // the handle as a whole, by its only field, and the same variable twice
+    let (s, clean) = ask("h = hnd_7; if (cls_72->started == 0) { start_1(cls_72); } t = m_71(h,(void *)0x0); h.f_9 = hnd_7.f_9; w = m_71(h,(void *)0x0); if (t == w) { return 1; } return 2;");
+    assert!(s.matches("typeof(Coin)").count() == 2 && !s.contains("hnd_") && clean, "{s}");
+    // somebody else wants it too
+    let (s, clean) = ask("h = hnd_7; t = m_71(h,(void *)0x0); m_80(h,t,(void *)0x0); return 1;");
+    assert!(s.contains("hnd_7") && !clean, "{s}");
+    let list = |of: &str, n: &str, from: &str| say(&format!("  A_{of} *l;\n"), &format!("l = (A_{of} *)func_0x01(arr_a{of},{n}); m_72((T_9 *)l,{from},(void *)0x0); return l->Length;"));
+    let (s, clean) = list("5", "4", "fld_5");
+    assert!(s.contains("new spelled_5[] { 1, -1, 1069547520, 2143289344 }") && clean, "{s}");
+    let (s, _) = list("1", "0x10", "fld_5");
+    assert!(s.contains("new spelled_1[] { 1, 0, 0, 0, -1, -1, -1, -1, 0, 0, -64, 63, 0, 0, -64, 127 }"), "{s}");
+    // no number, not enough of them, too many, a true that's 255, and a field that isn't there
+    for (of, n, from) in [("f", "4", "fld_5"), ("5", "3", "fld_5"), ("5", "5", "fld_5"), ("b", "0x10", "fld_5"), ("5", "4", "fld_6")] {
+        let (s, clean) = list(of, n, from);
+        assert!(s.contains("InitializeArray") && !clean, "{of} {n}: {s}");
+    }
 }
