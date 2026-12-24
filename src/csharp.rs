@@ -5,6 +5,8 @@ use std::fmt::Write;
 
 mod loops;
 #[cfg(test)]
+mod all;
+#[cfg(test)]
 mod same;
 
 /// where the names come from
@@ -767,7 +769,6 @@ fn read(c: &str) -> Option<Parts> {
     if r.at != r.t.len() {
         return None;
     }
-    b = commas(b);
     // ghidra also calls something in the middle `this`. in c# that's always the one the method is on
     let this = X::Name("this".into());
     let mut set = false;
@@ -794,7 +795,11 @@ pub fn translate(c: &str, class: u32, n: &dyn Names) -> Option<Done> {
     let (mut b, kinds, given) = read(c)?;
     let me = c.split_once('(').and_then(|x| id(x.0.rsplit(|c: char| c.is_whitespace() || c == '*').next()?, "m_"));
     let mut w = Work { n, kinds, odd: BTreeSet::new(), taken: HashSet::new(), class, given, me };
+    #[cfg(test)]
+    let before = (b.clone(), w.kinds.clone());
     w.clean(&mut b);
+    #[cfg(test)]
+    let after = (b.clone(), w.kinds.clone());
     let (base, starts) = w.constructor(&mut b);
     let mut names = w.names(&mut b);
     let mut body = String::new();
@@ -802,12 +807,15 @@ pub fn translate(c: &str, class: u32, n: &dyn Names) -> Option<Done> {
     let base = base.map(|(what, args)| format!("{what}({})", w.list(&args, &names)));
     names.clear();
     let starts = starts.into_iter().map(|(f, x)| (f, w.x(&x, 0, &names))).collect();
+    #[cfg(test)]
+    all::check(n, c, &before.0, &after.0, (&before.1, &after.1), &w.given, w.odd.is_empty());
     Some(Done { body, base, starts, odd: w.odd.into_iter().collect() })
 }
 
 impl Work<'_> {
     /// il2cpp's own stuff goes, one kind at a time
     fn clean(&mut self, b: &mut Vec<S>) {
+        *b = commas(std::mem::take(b));
         // several places jump to the one throw at the end
         let mut throws = HashMap::new();
         lists(b, &mut |b| {
@@ -1855,6 +1863,11 @@ fn surely(b: &[S], of: &X, is: &dyn Fn(&X) -> bool) -> Sure {
             },
             X::Bin(o, a, b) if power(o) == 1 => all(&mut [&**b, &**a].into_iter()),
             X::Bin(_, a, b) | X::At(a, b) => all(&mut [&**a, &**b].into_iter()),
+            // where a field is doesn't look into the thing yet
+            X::Un("&", a) if matches!(&**a, X::Dot(..)) => {
+                let X::Dot(a, _) = &**a else { unreachable!() };
+                in_x(a, of, is)
+            }
             X::Un(_, a) | X::Post(a, _) | X::Dot(a, _) | X::Cast(_, a) => in_x(a, of, is),
             X::Call(_, args) => all(&mut args.iter()),
             _ => Sure::Later,

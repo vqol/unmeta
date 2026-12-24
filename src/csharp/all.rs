@@ -1,0 +1,735 @@
+//! runs any method before and after the clean up, without knowing what anything is: what comes out of a field or a call just gets a name,
+//! and every question about it gets a made-up answer that stays the same. both have to do the same calls and writes in the same order.
+//! `UNMETA_CHECK=game.apk` or `libil2cpp.so,global-metadata.dat` (with `GHIDRA_INSTALL_DIR`) does that for a whole game
+use super::*;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+#[derive(Clone, PartialEq, Debug)]
+enum V {
+    /// what it's called, and how much got added to it. just a number has no name
+    A(String, i64),
+    /// where something is
+    At(P),
+}
+#[derive(Clone, PartialEq, Debug)]
+enum P {
+    Local(String),
+    /// the object, and what in it
+    In(String, String),
+}
+enum Go {
+    On,
+    Break,
+    Continue,
+    Back(String),
+    Jump(String),
+}
+enum No {
+    Throw,
+    /// says nothing about who's right
+    Skip(&'static str),
+}
+
+struct Run<'a> {
+    n: &'a dyn Names,
+    kinds: &'a HashMap<String, String>,
+    given: &'a HashSet<String>,
+    vars: HashMap<String, V>,
+    mem: HashMap<String, V>,
+    said: Vec<String>,
+    /// how many calls so far, any of them could have changed anything
+    calls: usize,
+    /// every object: what it is. and in which order the constructors ran
+    made: Vec<u32>,
+    built: Vec<usize>,
+    /// from the first go: what the constructors will say
+    order: Vec<usize>,
+    /// what everything that got calculated is
+    worth: HashMap<String, f64>,
+    steps: usize,
+    seed: u64,
+    /// it stopped because something isn't the class it wanted
+    class: bool,
+}
+
+fn num(n: i64) -> V {
+    V::A(String::new(), n)
+}
+fn times(a: &V, n: i64) -> V {
+    match (n, say(a)) {
+        (0, _) => num(0),
+        (1, _) => a.clone(),
+        (_, a) => match a.strip_suffix(')').and_then(|x| x.rsplit_once('*')).and_then(|(x, m)| Some((x, m.parse::<i64>().ok()?))) {
+            Some((x, m)) if x.starts_with('(') => V::A(format!("{x}*{})", n.wrapping_mul(m)), 0),
+            _ => V::A(format!("({a}*{n})"), 0),
+        },
+    }
+}
+fn say(v: &V) -> String {
+    match v {
+        V::A(s, n) if s.is_empty() => n.to_string(),
+        V::A(s, 0) => s.clone(),
+        V::A(s, n) => format!("({s}{n:+})"),
+        V::At(P::Local(n)) => format!("&{n}"),
+        V::At(P::In(a, f)) => format!("&{a}.{f}"),
+    }
+}
+
+impl Run<'_> {
+    fn roll(&self, of: &str, n: u64) -> u64 {
+        let mut h = self.seed ^ 0xcbf2_9ce4_8422_2325;
+        for b in of.bytes() {
+            h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+        h ^= h >> 29;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        (h ^ h >> 32) % n
+    }
+    /// a number for something nobody knows, so all questions about it fit together
+    fn value(&self, s: &str) -> f64 {
+        if s.is_empty() {
+            return 0.0;
+        }
+        if let Some(v) = self.worth.get(s).copied().or_else(|| s.parse().ok()) {
+            return v;
+        }
+        if ["made#", "new_", "str_", "cls_", "arr_"].iter().any(|p| s.starts_with(p)) && !s.contains(['.', '@']) {
+            return 1000.0 + self.roll(s, 1 << 40) as f64;
+        }
+        [0, 0, 0, 1, 1, 2, 3, 4, 5, 7, -1, -2][self.roll(s, 12) as usize] as f64
+    }
+    fn all(&self, s: &str, n: i64) -> f64 {
+        self.value(s) + n as f64
+    }
+    /// something calculated, and what that is
+    fn calc(&mut self, s: String, v: f64) -> V {
+        self.worth.insert(s.clone(), v);
+        V::A(s, 0)
+    }
+    fn same(&mut self, a: &V, b: &V) -> bool {
+        match (a, b) {
+            (V::A(x, n), V::A(y, m)) if x.ends_with(".klass") != y.ends_with(".klass") && !x.is_empty() && !y.is_empty() => {
+                let yes = n == m && self.roll(&if x < y { format!("{x} is {y}") } else { format!("{y} is {x}") }, 8) > 0;
+                self.class |= !yes;
+                yes
+            }
+            (V::A(x, n), V::A(y, m)) => self.all(x, *n) == self.all(y, *m),
+            (a, b) => a == b,
+        }
+    }
+    fn less(&mut self, a: &V, b: &V) -> Result<bool, No> {
+        match (a, b) {
+            (V::A(x, n), V::A(y, m)) => Ok(self.all(x, *n) < self.all(y, *m)),
+            _ => Err(No::Skip("where something is, as a number")),
+        }
+    }
+    /// null is null, wherever it's from
+    fn say(&self, v: &V) -> String {
+        match v {
+            V::A(s, n) if self.all(s, *n) == 0.0 => "0".into(),
+            v => say(v),
+        }
+    }
+    fn yes(&mut self, x: &X) -> Result<bool, No> {
+        let v = self.x(x)?;
+        Ok(!self.same(&v, &num(0)))
+    }
+    /// something in this gets used, so it can't be null
+    fn thing(&mut self, v: &V) -> Result<String, No> {
+        if self.same(v, &num(0)) { Err(No::Throw) } else { Ok(say(v)) }
+    }
+    fn load(&mut self, p: &P) -> Result<V, No> {
+        Ok(match p {
+            P::Local(n) => {
+                if let Some(v) = self.vars.get(n) {
+                    return Ok(v.clone());
+                }
+                if self.given.contains(n) || !self.kinds.contains_key(n) {
+                    return Ok(V::A(n.clone(), 0));
+                }
+                return Err(No::Skip("a variable nobody put anything in"));
+            }
+            P::In(a, f) if f == "Length" => num(self.roll(&format!("{a}.Length"), 4) as i64),
+            // what something is never changes
+            P::In(a, f) if f == "items" => V::A(format!("{a}.items"), 0),
+            P::In(a, f) if f == "klass" => V::A(format!("{a}.klass"), 0),
+            P::In(a, f) => {
+                let k = format!("{a}.{f}");
+                self.mem.get(&k).cloned().unwrap_or(V::A(format!("{k}@{}", self.calls), 0))
+            }
+        })
+    }
+    fn place(&mut self, x: &X) -> Result<P, No> {
+        Ok(match x {
+            X::Name(n) => P::Local(n.clone()),
+            X::Un("*", a) => match self.x(a)? {
+                V::A(s, n) if s.ends_with(".items") => return self.item(s.trim_end_matches(".items"), &num(n)),
+                V::At(p) => {
+                    if let P::In(a, _) = &p {
+                        self.thing(&V::A(a.clone(), 0))?;
+                    }
+                    p
+                }
+                v => P::In(self.thing(&v)?, "klass".into()),
+            },
+            X::Dot(a, f) => {
+                // part of a struct that's right here
+                let here = match &**a {
+                    X::Name(n) => self.kinds.get(n).is_some_and(|k| !k.ends_with('*') && !["long", "ulong", "undefined8"].contains(&&k[..])),
+                    X::Dot(_, _) => self.kind_struct(a),
+                    _ => false,
+                };
+                if here {
+                    return Ok(match self.place(a)? {
+                        P::Local(n) => {
+                            let whole = format!("{n}.{f}");
+                            if !self.vars.contains_key(&whole) {
+                                if let Some(v) = self.vars.get(&n).cloned() {
+                                    self.vars.insert(whole.clone(), V::A(format!("{}.{f}", say(&v)), 0));
+                                } else if self.given.contains(&n) {
+                                    self.vars.insert(whole.clone(), V::A(whole.clone(), 0));
+                                }
+                            }
+                            P::Local(whole)
+                        }
+                        P::In(a, g) => P::In(a, format!("{g}.{f}")),
+                    });
+                }
+                let v = self.x(a)?;
+                P::In(self.thing(&v)?, f.clone())
+            }
+            X::At(a, i) => {
+                let (a, i) = (self.x(a)?, self.x(i)?);
+                match (&a, i) {
+                    (V::A(l, n), V::A(s, m)) if l.ends_with(".items") => return self.item(l.trim_end_matches(".items"), &V::A(s, n + m)),
+                    _ => return Err(No::Skip("memory after something")),
+                }
+            }
+            _ => return Err(No::Skip("a place it can't do")),
+        })
+    }
+    fn item(&mut self, l: &str, i: &V) -> Result<P, No> {
+        match i {
+            V::A(s, n) if !(0.0..self.roll(&format!("{l}.Length"), 4) as f64).contains(&self.all(s, *n)) => Err(No::Throw),
+            V::A(..) => Ok(P::In(l.into(), format!("[{}]", say(i)))),
+            _ => Err(No::Skip("odd index")),
+        }
+    }
+    fn kind_struct(&self, x: &X) -> bool {
+        let X::Dot(_, f) = x else { return false };
+        id(f, "f_").and_then(|i| self.n.field(i)).is_some_and(|f| f.1.starts_with('s'))
+    }
+    fn store(&mut self, p: P, v: V) -> Result<(), No> {
+        match p {
+            P::Local(n) => {
+                if !self.kinds.contains_key(n.split('.').next().unwrap_or("")) {
+                    // the "did this already" ones
+                    if n.contains("Ram") || n.contains("ready") {
+                        return Ok(());
+                    }
+                    let new = self.say(&v);
+                    self.said.push(format!("{n} = {new}"));
+                }
+                let part = format!("{n}.");
+                self.vars.retain(|k, _| !k.starts_with(&part));
+                if let Some((whole, _)) = n.split_once('.') {
+                    // from now on it's only its parts
+                    if let Some(V::A(s, _)) = self.vars.remove(whole) {
+                        self.vars.insert(whole.into(), V::A(format!("{s}~"), 0));
+                    }
+                }
+                self.vars.insert(n, v);
+            }
+            P::In(a, f) => {
+                let k = format!("{a}.{f}");
+                let new = self.say(&v);
+                self.said.push(format!("{k} = {new}"));
+                let part = format!("{k}.");
+                self.mem.retain(|x, _| !x.starts_with(&part));
+                self.mem.insert(k, v);
+            }
+        }
+        Ok(())
+    }
+    fn x(&mut self, x: &X) -> Result<V, No> {
+        let v = self.x_in(x)?;
+        // x = x * y in a loop makes one that never stops growing
+        if matches!(&v, V::A(s, _) if s.len() > 2000) {
+            return Err(No::Skip("too long"));
+        }
+        Ok(v)
+    }
+    fn x_in(&mut self, x: &X) -> Result<V, No> {
+        self.steps += 1;
+        if self.steps > 3000 {
+            return Err(No::Skip("too long"));
+        }
+        Ok(match x {
+            X::Name(n) if n == "true" => num(1),
+            X::Name(n) if n == "false" => num(0),
+            X::Name(n) => self.load(&P::Local(n.clone()))?,
+            X::Num(n) => {
+                let t = n.trim_end_matches(['U', 'u', 'L']);
+                match t.strip_prefix("0x").map_or(t.parse().ok(), |h| u64::from_str_radix(h, 16).ok().map(|n| n as i64)) {
+                    // -1 looks different in every size
+                    Some(v) => num(if (0x8000_0000..=0xffff_ffff).contains(&v) { v as i32 as i64 } else { v }),
+                    None => match n.trim_end_matches('f').parse::<f64>() {
+                        Ok(v) if v == 0.0 => num(0),
+                        Ok(v) => V::A(format!("{v}"), 0),
+                        _ => return Err(No::Skip("a number it can't read")),
+                    },
+                }
+            }
+            X::Text(s) if s == "'\\0'" => num(0),
+            X::Text(s) if s == "'\\x01'" => num(1),
+            X::Text(s) => match s.trim_end_matches('f').parse::<f64>() {
+                Ok(v) if v == 0.0 => num(0),
+                Ok(v) => V::A(format!("{v}"), 0),
+                _ => V::A(s.clone(), 0),
+            },
+            // a * b + c
+            X::Call(f, args) if name(f) == Some("NEON_fmadd") && args.len() == 3 => {
+                // it doesn't always see that this is 0.5
+                let half = |x: &X| match x {
+                    X::Num(n) => n.strip_prefix("0x").and_then(|h| u32::from_str_radix(h, 16).ok()).filter(|n| *n > 0xffff).map_or(x.clone(), |n| X::Num(f32::from_bits(n).to_string())),
+                    x => x.clone(),
+                };
+                let [a, b, c] = [half(&args[0]), half(&args[1]), half(&args[2])].map(Box::new);
+                self.x(&X::Bin("+", Box::new(X::Bin("*", a, b)), c))?
+            }
+            X::Cast(_, a) => self.x(a)?,
+            X::Un("&", a) => {
+                // asking where doesn't look inside
+                if let X::Dot(of, f) = &**a {
+                    if !matches!(&**of, X::Name(n) if self.kinds.get(n).is_some_and(|k| !k.ends_with('*'))) && !self.kind_struct(of) {
+                        let v = self.x(of)?;
+                        return Ok(V::At(P::In(say(&v), f.clone())));
+                    }
+                }
+                V::At(self.place(a)?)
+            }
+            X::Un("*", _) | X::Dot(..) | X::At(..) => {
+                let p = self.place(x)?;
+                self.load(&p)?
+            }
+            X::Un(o @ ("++" | "--"), a) => self.x(&X::Bin("=", a.clone(), Box::new(X::Bin(if *o == "++" { "+" } else { "-" }, a.clone(), Box::new(X::Num("1".into()))))))?,
+            X::Post(a, o) => {
+                let v = self.x(a)?;
+                self.x(&X::Un(o, a.clone()))?;
+                v
+            }
+            X::Un("!", a) => num(!self.yes(a)? as i64),
+            X::Un("-", a) => match self.x(a)? {
+                V::A(s, n) if s.is_empty() => num(-n),
+                V::A(s, n) => {
+                    let v = -self.all(&s, n);
+                    self.calc(format!("-{}", say(&V::A(s, n))), v)
+                }
+                _ => return Err(No::Skip("minus a place")),
+            },
+            X::Un(o, a) => {
+                let v = self.x(a)?;
+                V::A(format!("{o}{}", say(&v)), 0)
+            }
+            X::Bin("," | ",,", a, b) => {
+                self.x(a)?;
+                self.x(b)?
+            }
+            X::Bin("=", to, v) => {
+                let v = self.x(v)?;
+                let p = self.place(to)?;
+                self.store(p, v.clone())?;
+                v
+            }
+            X::Bin(o, a, b) if power(o) == 1 => {
+                let o = OPS.iter().find(|x| **x == &o[..o.len() - 1]).ok_or(No::Skip("what does this do"))?;
+                self.x(&X::Bin("=", a.clone(), Box::new(X::Bin(o, a.clone(), b.clone()))))?
+            }
+            X::Bin(o @ ("&&" | "||"), a, b) => {
+                let a = self.yes(a)?;
+                num(if a == (*o == "||") { a } else { self.yes(b)? } as i64)
+            }
+            X::If(c, a, b) => {
+                let c = self.yes(c)?;
+                self.x(if c { a } else { b })?
+            }
+            X::Bin(o, a, b) => {
+                let (a, b) = (self.x(a)?, self.x(b)?);
+                match *o {
+                    "==" => return Ok(num(self.same(&a, &b) as i64)),
+                    "!=" => return Ok(num(!self.same(&a, &b) as i64)),
+                    "<" => return Ok(num(self.less(&a, &b)? as i64)),
+                    ">=" => return Ok(num(!self.less(&a, &b)? as i64)),
+                    ">" => return Ok(num(self.less(&b, &a)? as i64)),
+                    "<=" => return Ok(num(!self.less(&b, &a)? as i64)),
+                    _ => {}
+                }
+                match (o, a, b) {
+                    (o, V::A(x, n), V::A(y, m)) if x.is_empty() && y.is_empty() => match *o {
+                        "+" => num(n.wrapping_add(m)),
+                        "-" => num(n.wrapping_sub(m)),
+                        "*" => num(n.wrapping_mul(m)),
+                        "/" if m != 0 => num(n.wrapping_div(m)),
+                        "%" if m != 0 => num(n.wrapping_rem(m)),
+                        "&" => num(n & m),
+                        "|" => num(n | m),
+                        "^" => num(n ^ m),
+                        "<<" => num(n << (m & 63)),
+                        ">>" => num(n >> (m & 63)),
+                        _ => return Err(No::Throw),
+                    },
+                    (&"+", V::A(x, n), V::A(y, m)) if x.is_empty() || y.is_empty() => V::A(x + &y, n.wrapping_add(m)),
+                    (&"-", V::A(x, n), V::A(y, m)) if y.is_empty() => V::A(x, n.wrapping_sub(m)),
+                    // only cuts it off
+                    (&"&", V::A(x, n), V::A(y, 1 | 0xff | 0xffff | -1)) if y.is_empty() => V::A(x, n),
+                    // for loops that go on til nothing's left
+                    (o @ &("/" | "%"), V::A(x, n), V::A(y, m)) if y.is_empty() && m != 0 => {
+                        let v = self.all(&x, n);
+                        // not when it's a float
+                        if v.fract() != 0.0 || v % m as f64 != 0.0 && x.contains('.') {
+                            return Ok(self.calc(format!("({}{o}{m})", say(&V::A(x, n))), if *o == "/" { v / m as f64 } else { v % m as f64 }));
+                        }
+                        num(if *o == "/" { v as i64 / m } else { v as i64 % m })
+                    }
+                    // times 8
+                    (&"<<", V::A(x, k), V::A(y, n @ 0..=62)) if y.is_empty() => {
+                        let v = self.all(&x, k) * (1i64 << n) as f64;
+                        let V::A(s, k) = times(&V::A(x, k), 1 << n) else { unreachable!() };
+                        if s.is_empty() || k != 0 { V::A(s, k) } else { self.calc(s, v) }
+                    }
+                    (&"*", V::A(x, k), V::A(y, n)) | (&"*", V::A(y, n), V::A(x, k)) if y.is_empty() => {
+                        let v = self.all(&x, k) * n as f64;
+                        let V::A(s, k) = times(&V::A(x, k), n) else { unreachable!() };
+                        if s.is_empty() || k != 0 { V::A(s, k) } else { self.calc(s, v) }
+                    }
+                    (o, a, b) => {
+                        let of = |v: &V| if let V::A(s, n) = v { self.all(s, *n) } else { 1000.0 };
+                        let (x, y) = (of(&a), of(&b));
+                        let (n, m) = (x as i64, y as i64);
+                        let v = match *o {
+                            "+" => x + y,
+                            "-" => x - y,
+                            "*" => x * y,
+                            "/" => x / y,
+                            "%" => x % y,
+                            "&" => (n & m) as f64,
+                            "|" => (n | m) as f64,
+                            "^" => (n ^ m) as f64,
+                            "<<" => (n << (m & 63)) as f64,
+                            _ => (n >> (m & 63)) as f64,
+                        };
+                        let (mut a, mut b, mut o) = (say(&a), say(&b), *o);
+                        // a - 0.5 is a + -0.5
+                        if let (true, Ok(n)) = (o == "-", b.parse::<f64>()) {
+                            (o, b) = ("+", (-n).to_string());
+                        }
+                        if ["+", "*", "&", "|", "^"].contains(&o) && b < a {
+                            std::mem::swap(&mut a, &mut b);
+                        }
+                        // only what's above 0
+                        if o == "&" && (b == format!("(({a}>>31)^-1)") || b == format!("(-1^({a}>>31))")) {
+                            std::mem::swap(&mut a, &mut b);
+                        }
+                        if o == "&" && (a == format!("(({b}>>31)^-1)") || a == format!("(-1^({b}>>31))")) {
+                            let b = if v == 0.0 { "0".into() } else { b };
+                            return Ok(self.calc(format!("MAX({b}, 0)"), v));
+                        }
+                        self.calc(format!("({a}{o}{b})"), v)
+                    }
+                }
+            }
+            X::Call(f, args) => self.call(f, args)?,
+        })
+    }
+    fn call(&mut self, f: &X, args: &[X]) -> Result<V, No> {
+        let n = name(f).unwrap_or("").to_string();
+        if n.starts_with("stop_") {
+            return Err(No::Throw);
+        }
+        if n.starts_with("ready_") {
+            return match args.first() {
+                Some(X::Un("&", x)) => self.x(x),
+                _ => Ok(num(0)),
+            };
+        }
+        if n.starts_with("start_") || n.starts_with("barrier_") {
+            return Ok(num(0));
+        }
+        let what = if n.is_empty() { say(&self.x(f)?) } else { n.clone() };
+        // the last one is only there for il2cpp
+        let m = id(&n, "m_").and_then(|i| self.n.method(i));
+        let some = match &m {
+            // sometimes it isn't even there
+            Some(m) => &args[..args.len().min(m.takes + !m.fixed as usize)],
+            _ => args,
+        };
+        let mut all = vec![];
+        for a in some {
+            match self.x(a) {
+                Ok(v) => all.push(v),
+                // it counts one too many sometimes
+                Err(No::Skip(w)) if !n.starts_with("m_") && junk(a) => { let _ = w; }
+                Err(e) => return Err(e),
+            }
+        }
+        let list = |me: &Self, a: &[V]| a.iter().map(|v| me.say(v)).collect::<Vec<_>>().join(", ");
+        let class = |v: Option<&V>, p: &str| match v { Some(V::A(s, 0)) => s.strip_prefix(p).filter(|s| !s.contains(['.', '@'])).map(String::from), _ => None };
+        // new list
+        let arr = n.strip_prefix("new_arr_").map(|k| (k.to_string(), 0)).or_else(|| class(all.first(), "arr_").filter(|_| !n.starts_with("m_") && all.len() >= 2).map(|k| (k, 1)));
+        if let Some((k, at)) = arr {
+            self.calls += 1;
+            self.said.push(format!("new {k}[{}]", list(self, &all[at..=at])));
+            return Ok(V::A(format!("new_{k}#{}", self.calls), 0));
+        }
+        let fresh = |me: &mut Self, k: u32| {
+            me.made.push(k);
+            me.made.len() - 1
+        };
+        let called = |me: &Self, i: usize| V::A(me.order.iter().position(|x| *x == i).map_or(format!("made#{i}"), |x| format!("new_#{x}")), 0);
+        if let Some(k) = id(&n, "new_") {
+            let i = fresh(self, k);
+            self.built.push(i);
+            self.calls += 1;
+            self.said.push(format!("new {k}({})", list(self, &all)));
+            return Ok(V::A(format!("new_#{}", self.built.len() - 1), 0));
+        }
+        if let (false, Some(k)) = (n.starts_with("m_") || n.is_empty(), class(all.first(), "cls_").and_then(|k| k.parse().ok()).filter(|_| args[1..].iter().all(junk))) {
+            let i = fresh(self, k);
+            return Ok(called(self, i));
+        }
+        if let Some(m) = &m {
+            if m.makes() {
+                let which = (0..self.made.len()).find(|i| !self.built.contains(i) && all.first() == Some(&called(self, *i)));
+                if let Some(i) = which {
+                    let k = self.made[i];
+                    if m.owner == k || self.n.is_object(m.owner) {
+                        self.built.push(i);
+                        self.calls += 1;
+                        self.said.push(format!("new {k}({})", list(self, &all[1..])));
+                        return Ok(num(0));
+                    }
+                }
+            }
+            if !m.fixed && all.first().is_some_and(|a| self.same(&a.clone(), &num(0))) {
+                return Err(No::Throw);
+            }
+        }
+        if ["Math", "NEON_", "ABS", "SQRT", "NAN", "INFINITY"].iter().any(|p| n.starts_with(p)) {
+            let of: Vec<f64> = all.iter().map(|v| if let V::A(s, n) = v { self.all(s, *n) } else { 0.0 }).collect();
+            let v = match (n.rsplit(['.', '_']).next().unwrap_or("").to_lowercase().as_str(), &of[..]) {
+                ("max", [a, b]) => a.max(*b),
+                ("abs", [a]) => a.abs(),
+                ("sqrt", [a]) => a.sqrt(),
+                ("nan", [_]) => 0.0,
+                _ => self.value(&format!("{n}({})", list(self, &all))),
+            };
+            let s = format!("{}({})", n.rsplit(['.', '_']).next().unwrap_or("").to_uppercase(), list(self, &all));
+            return Ok(self.calc(s, v));
+        }
+        self.calls += 1;
+        self.said.push(format!("{what}({})", list(self, &all)));
+        self.mem.clear();
+        for a in &all {
+            if let V::At(P::Local(n)) = a {
+                let part = format!("{n}.");
+                self.vars.retain(|k, _| !k.starts_with(&part));
+                self.vars.insert(n.clone(), V::A(format!("out#{}", self.calls), 0));
+            }
+        }
+        Ok(V::A(format!("{what}#{}", self.calls), 0))
+    }
+    fn body(&mut self, b: &[S], mut i: usize) -> Result<Go, No> {
+        while i < b.len() {
+            self.steps += 1;
+            let r = self.one(&b[i])?;
+            i += 1;
+            match r {
+                Go::On => {}
+                Go::Jump(l) => match b.iter().position(|s| *s == S::Label(l.clone())) {
+                    Some(at) => i = at,
+                    None => return Ok(Go::Jump(l)),
+                },
+                r => return Ok(r),
+            }
+        }
+        Ok(Go::On)
+    }
+    fn round(&mut self, b: &[S]) -> Result<Option<Go>, No> {
+        if self.steps > 3000 {
+            return Err(No::Skip("too long"));
+        }
+        self.steps += 1;
+        Ok(match self.body(b, 0)? {
+            Go::Break => Some(Go::On),
+            r @ (Go::Back(_) | Go::Jump(_)) => Some(r),
+            _ => None,
+        })
+    }
+    fn one(&mut self, s: &S) -> Result<Go, No> {
+        // what's in there says itself that it does nothing
+        if set_up(s) {
+            return Ok(Go::On);
+        }
+        match s {
+            S::Do(x) => {
+                self.x(x)?;
+            }
+            S::If(c, a, b) => {
+                let c = self.yes(c)?;
+                return self.body(if c { a } else { b }, 0);
+            }
+            S::While(c, b) => while self.yes(c)? {
+                if let Some(r) = self.round(b)? {
+                    return Ok(r);
+                }
+            },
+            S::Until(b, c) => loop {
+                if let Some(r) = self.round(b)? {
+                    return Ok(r);
+                }
+                if !self.yes(c)? {
+                    break;
+                }
+            },
+            S::For(a, c, e, b) => {
+                if let Some(a) = a {
+                    self.x(a)?;
+                }
+                while c.as_ref().map_or(Ok(true), |c| self.yes(c))? {
+                    if let Some(r) = self.round(b)? {
+                        return Ok(r);
+                    }
+                    if let Some(e) = e {
+                        self.x(e)?;
+                    }
+                }
+            }
+            S::Each(v, l, b) => {
+                let l = self.x(l)?;
+                let l = self.thing(&l)?;
+                for i in 0..self.roll(&format!("{l}.Length"), 4) {
+                    let x = self.load(&P::In(l.clone(), format!("[{i}]")))?;
+                    let p = self.place(v)?;
+                    self.store(p, x)?;
+                    if let Some(r) = self.round(b)? {
+                        return Ok(r);
+                    }
+                }
+            }
+            S::Switch(x, b) => {
+                let v = self.x(x)?;
+                let mut to = None;
+                for (i, s) in b.iter().enumerate() {
+                    if let S::Case(Some(c)) = s {
+                        let c = self.x(c)?;
+                        if self.same(&v, &c) {
+                            to = Some(i);
+                            break;
+                        }
+                    }
+                }
+                if let Some(i) = to.or_else(|| b.iter().position(|s| *s == S::Case(None))) {
+                    return Ok(match self.body(b, i)? {
+                        Go::Break => Go::On,
+                        r => r,
+                    });
+                }
+            }
+            S::Return(x) => return Ok(Go::Back(x.as_ref().map(|x| self.x(x)).transpose()?.map_or(String::new(), |v| self.say(&v)))),
+            S::Goto(l) => return Ok(Go::Jump(l.clone())),
+            S::Label(_) | S::Case(_) => {}
+            S::Break => return Ok(Go::Break),
+            S::Continue => return Ok(Go::Continue),
+        }
+        Ok(Go::On)
+    }
+}
+
+type Said = Result<Vec<String>, &'static str>;
+fn run(n: &dyn Names, b: &[S], kinds: &HashMap<String, String>, given: &HashSet<String>, seed: u64) -> (Said, bool) {
+    let mut order = vec![];
+    loop {
+        let mut r = Run { n, kinds, given, vars: HashMap::new(), mem: HashMap::new(), said: vec![], calls: 0, made: vec![], built: vec![], order: order.clone(), worth: HashMap::new(), steps: 0, seed, class: false };
+        let end = match r.body(b, 0) {
+            Ok(Go::Back(v)) => format!("back {v}"),
+            Ok(Go::Jump(_)) => return (Err("a jump into something"), false),
+            Ok(_) => "back ".into(),
+            Err(No::Throw) => "throw".into(),
+            Err(No::Skip(w)) => return (Err(w), false),
+        };
+        if order.is_empty() && !r.built.is_empty() {
+            order = r.built;
+            continue;
+        }
+        r.said.push(end);
+        return (Ok(r.said), r.class);
+    }
+}
+
+/// how often each thing happened, and the ones that came out wrong
+pub static ALL: Mutex<(BTreeMap<String, usize>, Vec<String>)> = Mutex::new((BTreeMap::new(), vec![]));
+
+pub fn check(n: &dyn Names, c: &str, before: &[S], after: &[S], kinds: (&HashMap<String, String>, &HashMap<String, String>), given: &HashSet<String>, clean: bool) {
+    let mut out = "the same".to_string();
+    let mut wrong = None;
+    let mut ran = 0;
+    for seed in 1..=24u64 {
+        let seed = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let (want, class) = run(n, before, kinds.0, given, seed);
+        let want = match want {
+            Ok(w) => w,
+            Err(w) => {
+                out = format!("before: {w}");
+                continue;
+            }
+        };
+        // (Thing)x also stops there, but it doesn't look like it in here
+        if class && want.last().is_some_and(|w| w == "throw") {
+            continue;
+        }
+        let (got, _) = run(n, after, kinds.1, given, seed);
+        match got {
+            Ok(g) if g == want => ran += 1,
+            Ok(g) => {
+                wrong = Some(format!("{c}\nwant {want:#?}\ngot {g:#?}"));
+                break;
+            }
+            Err(w) => out = format!("after: {w}"),
+        }
+    }
+    let mut all = ALL.lock().unwrap();
+    if wrong.is_some() {
+        out = "WRONG".into();
+    } else if ran > 0 {
+        out = "the same".into();
+    }
+    *all.0.entry(format!("{} {out}", if clean { "clean" } else { "leftovers" })).or_default() += 1;
+    if all.1.len() < 500 {
+        all.1.extend(wrong.filter(|w| w.len() < 20_000).map(|w| format!("{} {w}", if clean { "clean" } else { "leftovers" })));
+    }
+}
+
+#[test]
+fn every_method_of_a_real_game() {
+    let Ok(game) = std::env::var("UNMETA_CHECK") else { return };
+    let to = std::env::temp_dir().join(format!("unmeta-check-{}", std::process::id()));
+    crate::run(game.split(',').chain([to.to_str().unwrap(), "--source"]).map(String::from).collect());
+    let _ = std::fs::remove_dir_all(&to);
+    let all = ALL.lock().unwrap();
+    println!("{:#?}", all.0);
+    if let Ok(f) = std::env::var("UNMETA_WRONG") {
+        std::fs::write(f, all.1.join("\n\u{1}\n")).unwrap();
+    }
+}
+
+/// the ones from the made-up game, every time
+#[test]
+fn every_method_of_the_fake_one() {
+    let mut n = 0;
+    for c in include_str!("../../tests/fake/ghidra.txt").split('\u{1}').filter_map(|p| Some(p.split_once('\n')?.1)).filter(|c| c.contains('{')) {
+        n += translate(c, 33, &same::Fake).is_some() as usize;
+    }
+    let all = ALL.lock().unwrap();
+    assert!(n >= 80 && all.1.is_empty(), "{n} {:#?}\n{}", all.0, all.1.join("\n"));
+}

@@ -36,7 +36,7 @@ enum No {
     Skip,
 }
 
-struct Fake;
+pub struct Fake;
 impl Names for Fake {
     fn field(&self, i: u32) -> Option<(String, String, u32, bool)> {
         let of = match i {
