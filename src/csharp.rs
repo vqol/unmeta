@@ -841,6 +841,7 @@ pub fn translate(c: &str, class: u32, n: &dyn Names) -> Option<Done> {
     w.clean(&mut b);
     #[cfg(test)]
     let after = (b.clone(), w.kinds.clone());
+    w.in_pieces(&b);
     let (base, starts) = w.constructor(&mut b);
     let mut names = w.names(&mut b);
     let mut body = String::new();
@@ -1054,6 +1055,21 @@ impl Work<'_> {
         });
         if let (Some(k), Some(n)) = (from, name(v)) {
             self.kinds.insert(n.into(), k);
+        }
+    }
+
+    /// ghidra doesn't always see that a few things on the stack are one struct. then one gets written and nobody ever reads it, but whoever got
+    /// the address of the thing next to it does
+    fn in_pieces(&mut self, b: &[S]) {
+        let on_stack = |x: &X| name(x).is_some_and(|n| n.contains("Stack_"));
+        let (mut asked, mut set) = (false, HashMap::<String, usize>::new());
+        each(b, &mut |x| match x {
+            X::Un("&", a) => asked |= on_stack(a) || matches!(&**a, X::Dot(a, _) | X::At(a, _) if on_stack(a)),
+            X::Bin("=", a, _) if on_stack(a) => *set.entry(name(a).unwrap_or_default().into()).or_default() += 1,
+            _ => {}
+        });
+        if asked && set.into_iter().any(|(v, n)| uses(b, &X::Name(v)) == n) {
+            self.odd("a struct in pieces");
         }
     }
 
