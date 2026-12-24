@@ -64,10 +64,16 @@ class Maker { int state; string who; Player owner; Coin next;      // its constr
 static Maker Make(string who) { Maker m = new Maker(); m.state = 0; m.who = who; return m; }
 void Pay(int n) { owner.TakeDamage(n); next.Worth = n; }
 static void Count(int n) { Counter.count += n; Counter.count++; Counter.count *= n; } }
+
+class Counter { static int count; Coin thing; object any; int size; int more;
+static object Same(object a) { return a; }
+void Put(object a) { any = a; thing = (Coin)Same(thing); }          // through a pointer to the field, and it asks for the class twice. every c# event looks like that
+int Grow(int n) { size += n; return size; }
+void Swap(int n) { int t = more; more = size + n; size = t; } }
 '''
 VOID, INT, STR, BOOL, FLOAT, INTS, LONG, SINT, ENEMIES, COINS = 60, 61, 62, 71, 72, 73, 74, 75, 76, 77
 OBJECT, PLAYER, ENEMY, BAG, STATS, SHOP, COIN, PURSE, MAKER, BOTH = 2, 30, 31, 33, 34, 35, 36, 37, 38, 39   # every 5th type is a struct. BOTH has fields that share a spot
-P, E, B, S, C, U, M = 120, 124, 132, 140, 144, 148, 152      # their first methods. each has 4, with one thing they take
+P, E, B, S, C, U, M, X = 120, 124, 132, 140, 144, 148, 152, 128      # their first methods. each has 4, with one thing they take
 names = {'Type30': 'Player', 'Type31': 'Enemy', 'Type33': 'Bag', 'Type34': 'Stats', 'Type35': 'Shop', 'Type36': 'Coin', 'Type37': 'Purse', 'Type38': 'Maker', 'Type2': 'Object', 'Method8': '.ctor', 'Assembly0.dll': 'mscorlib.dll', 'Assembly1.dll': 'Assembly-CSharp.dll', 'Assembly2.dll': 'UnityEngine.CoreModule.dll'}
 returns, params, fields, flags, takes = {8: VOID}, {}, {}, {}, {8: 0}
 def method(i, name, back, arg=None, kind=0, static=False):
@@ -82,6 +88,7 @@ method(S, 'Weak', INT, 'most', INT); method(S + 1, 'Rows', VOID, 'n', INT); meth
 method(C, '.ctor', VOID, 'worth', INT); method(C + 1, 'get_Worth', INT); method(C + 2, 'set_Worth', VOID, 'value', INT); method(C + 3, 'get_Rare', BOOL)
 method(U, '.ctor', VOID, 'size', INT); method(U + 1, 'Add', VOID, 'worth', INT); method(U + 2, 'Both', INT, 'c', COIN); method(U + 3, 'get_Lucky', INT, 'n', INT)
 method(M, 'Make', MAKER, 'who', STR, True); method(M + 1, 'Pay', VOID, 'n', INT); method(M + 2, 'Count', VOID, 'n', INT, True); method(M + 3, '.ctor', VOID)
+method(X, 'Same', OBJECT, 'a', OBJECT, True); method(X + 1, 'Put', VOID, 'a', OBJECT); method(X + 2, 'Grow', INT, 'n', INT); method(X + 3, 'Swap', VOID, 'n', INT)
 names.update(Prop29='Worth', Prop30='Rare')
 for k, f in enumerate([('worth', INT), ('next', COIN), ('<Rare>k__BackingField', BOOL), ('marks', INTS), ('weight', FLOAT)]): field(180 + k, *f)
 for k, f in enumerate([('coins', COINS), ('best', COIN), ('note', STR), ('full', INT), ('empty', INT)]): field(185 + k, *f)
@@ -91,6 +98,7 @@ for t in 33, 35:
 for k, f in enumerate([('health', INT), ('speed', FLOAT), ('name', STR), ('target', ENEMY), ('scores', INTS)]): field(150 + k, *f)
 for k, f in enumerate([('armor', INT), ('hits', INT), ('owner', PLAYER), ('stats', STATS), ('x', FLOAT)]): field(155 + k, *f)
 for k, f in enumerate([('low', INT), ('high', INT), ('whole', PLAYER), ('after', INT), ('small', FLOAT)]): field(195 + k, *f)
+for k, f in enumerate([('thing', COIN), ('any', OBJECT), ('size', INT), ('more', INT)]): field(161 + k, *f)
 for k, f in enumerate([('str', INT), ('dex', INT), ('wis', INT), ('luck', INT), ('sum', INT)]): field(170 + k, *f)
 field(160, 'count', SINT)
 names['Type32'] = 'Counter'
@@ -119,7 +127,7 @@ __attribute__((noinline, noreturn)) void range_error(void) { throw9(); __builtin
 static inline void check(void *p) { if (!p) null_error(); }
 static inline void inside(int i, u64 max) { if ((unsigned)i >= (unsigned)max) range_error(); }
 typedef struct Coin { HEAD int worth; struct Coin *next; char rare; Ints *marks; float weight; } Coin;
-typedef struct { HEAD void *bounds; u64 max; Coin *items[1]; } Coins; typedef struct { Coin up; Coins *coins; Coin *best; String *note; int full, empty; } Purse; typedef struct { HEAD int state; String *who; Player *owner; Coin *next; int left; } Maker;
+typedef struct { HEAD void *bounds; u64 max; Coin *items[1]; } Coins; typedef struct { Coin up; Coins *coins; Coin *best; String *note; int full, empty; } Purse; typedef struct { HEAD int state; String *who; Player *owner; Coin *next; int left; } Maker; typedef struct { HEAD Coin *thing; void *any; int size; int gap; int more; } Counter;
 __attribute__((noinline)) void *make_object(Class *k) { void *o; __asm__ volatile("mov %0, %1" : "=r"(o) : "r"(k) : "memory"); return o; }
 __attribute__((noinline)) void *make_list(Class *k, unsigned n) { void *o; __asm__ volatile("add %0, %1, %w2, uxtw" : "=r"(o) : "r"(k), "r"(n) : "memory"); return o; }
 // a real game does these thousands of times, that's how they get recognized
@@ -180,11 +188,15 @@ code = {
  M + 1: 'E void m153(Maker *this, int n, void *method) { Player *o = this->owner; if (o) { m120(o, n, 0); Coin *c = this->next; if (c) { m146(c, n, 0); return; } } null_error(); }',
  M + 2: 'E void m154(int n, void *method) { SETUP(set_up(&counter_class)) Class *k = counter_class; START(k) int *c = k->statics; *c = *c + n; k = counter_class; START(k) c = k->statics; *c = *c + 1; k = counter_class; START(k) c = k->statics; *c = *c * n; }',
  M + 3: 'E void m155(Maker *this, void *method) { m8(this, 0); }',
+ X: 'E Coin *m128(Coin *a, void *method) { __asm__ volatile("" : "+r"(a)); return a; }',
+ X + 1: 'E Coin *m128(Coin *a, void *method); E void m129(Counter *this, Coin *a, void *method) { SETUP(set_up(&coin_class)) this->any = a; barrier(&this->any, a); Coin **at = &this->thing, *c = m128(*at, 0); if (!c) *at = 0; else { Class *k = coin_class; if (((void **)c)[0] != k) range_error(); *at = c; if (((void **)c)[0] != k) range_error(); } barrier(at, c); }',
+ X + 2: 'E int m130(Counter *this, int n, void *method) { return this->size += n; }',
+ X + 3: 'E void m131(Counter *this, int n, void *method) { int *a = &this->more, *b = &this->size, t = *a; *a = *b + n; *b = t; }',
 }
 if __name__ == '__main__':
     out, ver = sys.argv[1:3]
     if float(ver) >= 107: del slots['some_type'], script['some_type']   # those don't have that kind
     here = os.path.dirname(os.path.abspath(__file__)); how = out + '/game.json'
-    json.dump(dict(names=names, returns=returns, params=params, fields=fields, flags={**flags, 'cc': '-Os -fno-strict-aliasing'}, takes=takes, props={COIN: 2, 0: 29}, getters={29: 1, 30: 3}, setters={29: 2}, parents={COIN: 68, PURSE: COIN, MAKER: 68}, kinds={OBJECT: 0x1c}, bits={STATS: 1, BOTH: 1}, text={3: 'the "big" boss', 4: 'boss'}, before=inside_class(ver) + before + filled(ver), code=code, slots=[(n, s[2]) for n, s in slots.items()], script=script, usages=[k << 29 | i for k, i, _ in slots.values()],
-        offsets={PLAYER: [16, 20, 24, 32, 40], ENEMY: [16, 20, 24, 32, 52], STATS: [16, 20, 24, 28, 32], 32: [0, 16, 24, 32, 40], BAG: [16, 24, 32, 40, 44], SHOP: [16, 24, 32, 40, 44], COIN: [16, 24, 32, 40, 48], PURSE: [56, 64, 72, 80, 84], MAKER: [16, 24, 32, 40, 48], BOTH: [16, 20, 16, 24, 16]}, sizes={STATS: 36, MAKER: 56, BOTH: 32, PLAYER: 48, ENEMY: 56, BAG: 48, SHOP: 48, COIN: 56, PURSE: 88}), open(how, 'w'))
+    json.dump(dict(names=names, returns=returns, params=params, fields=fields, flags={**flags, 'cc': '-Os -fno-strict-aliasing'}, takes=takes, props={COIN: 2, 0: 29}, getters={29: 1, 30: 3}, setters={29: 2}, parents={COIN: 68, PURSE: COIN, MAKER: 68, 32: 68}, kinds={OBJECT: 0x1c}, bits={STATS: 1, BOTH: 1}, text={3: 'the "big" boss', 4: 'boss'}, before=inside_class(ver) + before + filled(ver), code=code, slots=[(n, s[2]) for n, s in slots.items()], script=script, usages=[k << 29 | i for k, i, _ in slots.values()],
+        offsets={PLAYER: [16, 20, 24, 32, 40], ENEMY: [16, 20, 24, 32, 52], STATS: [16, 20, 24, 28, 32], 32: [0, 16, 24, 32, 40], BAG: [16, 24, 32, 40, 44], SHOP: [16, 24, 32, 40, 44], COIN: [16, 24, 32, 40, 48], PURSE: [56, 64, 72, 80, 84], MAKER: [16, 24, 32, 40, 48], BOTH: [16, 20, 16, 24, 16]}, sizes={32: 48, STATS: 36, MAKER: 56, BOTH: 32, PLAYER: 48, ENEMY: 56, BAG: 48, SHOP: 48, COIN: 56, PURSE: 88}), open(how, 'w'))
     subprocess.check_call([sys.executable, here + '/clean.py', out + '/game.dat', ver, how]); subprocess.check_call([sys.executable, here + '/link.py', out, ver, how])
