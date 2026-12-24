@@ -407,6 +407,15 @@ impl Read {
             _ => return None,
         };
         self.at += 1;
+        // (undefined [16])0x1
+        if out == "undefined" && self.one('[') {
+            let Some(T::Num(n)) = self.peek().cloned() else { return None };
+            self.at += 1;
+            if !self.one(']') {
+                return None;
+            }
+            out = format!("undefined[{n}]");
+        }
         while self.op("*") {
             out.push('*');
         }
@@ -1111,7 +1120,7 @@ impl Work<'_> {
 
     /// `p = &this.a; *p = 5` is `this.a = 5`. and `p = &a; if (..) p = &b; use(*p)` is just `p = a; ..`
     fn points(&mut self, b: &mut Vec<S>) {
-        let all: Vec<String> = self.kinds.keys().filter(|k| self.kinds[*k].ends_with("**")).cloned().collect();
+        let all: Vec<String> = self.kinds.keys().filter(|k| self.kinds[*k].ends_with("**") && !self.given.contains(*k)).cloned().collect();
         for v in all {
             let me = X::Name(v.clone());
             let there = X::Un("*", Box::new(me.clone()));

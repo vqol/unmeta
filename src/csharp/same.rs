@@ -731,3 +731,16 @@ fn stored_code() {
         assert!(!clean, "{s}");
     }
 }
+
+#[test]
+fn a_pointer_that_came_in() {
+    let say = |body: &str| {
+        let d = translate(&format!("int m_1(T_33 *this,T_30 *a,T_30 **q,void *method)\n{{\n  undefined u [16];\n{body}\n}}\n"), 33, &Fake).unwrap();
+        d.body.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    // it was about something else before
+    let s = say("*q = a; q = &this->f_157; *q = (T_30 *)0x0; return 1;");
+    assert!(s.starts_with("*type30 = type302;"), "{s}");
+    // ghidra writes 16 bytes at once like that
+    assert!(say("if ((u & (undefined  [16])0x1) != (undefined  [16])0x0) { return 2; } return 1;").contains("return 2;"));
+}
