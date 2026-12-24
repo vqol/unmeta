@@ -65,8 +65,8 @@ pub struct Run {
     doing: String,
     pub version: Option<String>,
     pub plain: bool,
-    /// what it couldn't do, and what it needs for that
-    pub need: Vec<String>,
+    /// what it couldn't do and why, and in which step
+    need: Vec<(String, String)>,
     /// versions it can't tell apart
     pub which: Vec<String>,
     /// None = still going
@@ -128,7 +128,7 @@ impl Run {
             "left" => self.left = n,
             "files" => self.files = n,
             "plain" => self.plain = true,
-            "need" => self.need.push(sentence(rest)),
+            "need" => self.need.push((self.steps.get(self.step).map_or(String::new(), |s| s.name.clone()), sentence(rest))),
             "which" => self.which = rest.split(' ').map(|s| s.into()).collect(),
             "got" => {
                 self.version = second.strip_prefix("global-metadata.dat v").map(|v| v.into());
@@ -175,18 +175,6 @@ impl Run {
         self.locked.iter().any(|l| l.0 == "global-metadata.dat") && self.version.is_none()
     }
 
-    /// what that means, for somebody who's looking for it
-    pub fn no_game_code_why(&self) -> String {
-        let source = self.steps.iter().any(|s| s.name == "Java");
-        let more = match self.left {
-            0 | 1 => String::new(),
-            2 => " 1 other file is still locked too.".into(),
-            n => format!(" {} other files are still locked too.", n - 1),
-        };
-        format!("global-metadata.dat didn't open, and nobody can read the game's code without it. Everything else came out.{more}{}",
-            if source { " That's also why there are no .cs files. What's in source/java is only the part Unity adds to every game." } else { "" })
-    }
-
     /// what the code people came for would be, whether it's there or not
     pub fn code(&self) -> Code {
         match &self.made[..] {
@@ -195,6 +183,35 @@ impl Run {
             "plain java / kotlin" => Code::Java,
             _ => Code::Other,
         }
+    }
+
+    /// what somebody would look for and not find, and why. has = is there a file that starts and ends like that
+    pub fn missing(&self, has: &dyn Fn(&str, &str) -> bool) -> Option<Missing> {
+        let tried = |step: &str| self.steps.iter().any(|s| s.name == step);
+        let why = |cs: bool| self.need.iter().filter(|n| (n.0 == "C#") == cs).map(|n| n.1.clone()).collect::<Vec<_>>().join(" ");
+        let java = if has("source/java/", ".java") { " What's in source/java is only the part Unity adds to every game, not the game." } else { "" };
+        let code = self.code();
+        if code == Code::Locked {
+            let more = match self.left {
+                0 | 1 => String::new(),
+                2 => " 1 other file is still locked too.".into(),
+                n => format!(" {} other files are still locked too.", n - 1),
+            };
+            let cs = if tried("Java") { " That's also why there are no .cs files." } else { "" };
+            return Some(Missing { head: "The game's code is still locked", why: format!("global-metadata.dat didn't open, and nobody can read the game's code without it. Everything else came out.{more}{cs}{java}"), again: None, bad: true });
+        }
+        if code == Code::Unity && !has("source/csharp/", ".cs") {
+            let tried = tried("C#");
+            let why = match why(true) {
+                _ if !tried => "Source code is switched off, so nobody asked for it.".into(),
+                w if w.is_empty() => "Couldn't find out which code belongs to which name, the log says more.".into(),
+                w => w,
+            };
+            let next = if has("dump.cs", "dump.cs") { " The next best thing is dump.cs: every class and method of the game, just not what they do. script.json has the same names for tools like Ghidra." } else { "" };
+            return Some(Missing { head: "The game's C# code isn't in here", why: why + java + next, again: Some(if tried { "Try only that again" } else { "Get it now" }), bad: tried });
+        }
+        let why = why(false);
+        (!why.is_empty()).then_some(Missing { head: "Not everything worked", why, again: None, bad: true })
     }
 
     pub fn made(&self) -> String {
@@ -253,8 +270,7 @@ impl Run {
                     None => format!("{} unlocked, every one checked. ", count(n, "file")),
                 };
                 let left = if self.left > 0 { format!("{} {} still locked. ", self.left, if self.left == 1 { "is" } else { "are" }) } else { String::new() };
-                let need: String = self.need.iter().map(|n| format!("{n} ")).collect();
-                (head, format!("{unlocked}{left}{need}The folder has {}, {}.", count(self.files, "file"), size(folder)))
+                (head, format!("{unlocked}{left}The folder has {}, {}.", count(self.files, "file"), size(folder)))
             }
             State::Failed => ("Couldn't unlock it", sentence(self.error.as_deref().unwrap_or("it stopped without saying why"))),
         };
@@ -281,6 +297,14 @@ pub enum Code {
     Unity,
     Java,
     Other,
+}
+
+pub struct Missing {
+    pub head: &'static str,
+    pub why: String,
+    /// what it says on the button that tries only that part again
+    pub again: Option<&'static str>,
+    pub bad: bool,
 }
 
 /// dropping it stops it
@@ -381,17 +405,45 @@ mod tests {
             let mut r = Run::default();
             lines.iter().for_each(|l| r.line(l));
             r.ok = Some(true);
-            (r.words(State::Done, true, 0).0, r.no_game_code(), r.no_game_code_why())
+            (r.words(State::Done, true, 0).0, r.no_game_code(), r.missing(&|s, _| s == "source/java/").map_or(String::new(), |m| m.why))
         };
         let (head, no, why) = done(&["@locked 1 global-metadata.dat", "@stages Read=a|Save=b|Java=c", "@files 9", "@left 1"]);
         assert!(head == "The game's code is still locked" && no && why.contains(".cs files") && why.contains("source/java") && !why.contains("other file"));
         // nobody asked for source code, and there's more that's locked
         let (_, no, why) = done(&["@locked 1 global-metadata.dat", "@locked 2 json", "@stages Read=a|Save=b", "@left 3"]);
-        assert!(no && !why.contains("source/java") && why.contains("2 other files are still locked"));
+        assert!(no && !why.contains(".cs files") && why.contains("2 other files are still locked"));
         // some of the others opened, it's still not the game's code
         assert_eq!(done(&["@locked 1 global-metadata.dat", "@locked 2 json", "@got 9 assets/a.json", "@left 1"]).0, "The game's code is still locked");
         assert_eq!(done(&["@locked 1 global-metadata.dat", "@locked 1 json", "@got 9 global-metadata.dat v31", "@left 1"]).0, "Partly unlocked");
         assert_eq!(done(&["@locked 3 lua", "@left 3"]).0, "Got the code");
+    }
+
+    #[test]
+    fn says_why_there_is_no_c_sharp() {
+        let run = |more: &[&str]| {
+            let mut r = Run::default();
+            ["@made unity (il2cpp)", "@locked 1 global-metadata.dat"].iter().chain(more).for_each(|l| r.line(l));
+            r
+        };
+        let steps = "@stages Read=a|Java=b|C#=c";
+        let got = "@got 9 global-metadata.dat v31";
+        let crash = "ghidra stopped in the middle (exit status: 1). ERROR something very long";
+        let r = run(&[steps, got, "@at 2 0 jadx", "@need the java code needs jadx", "@at 3 0 ghidra", &format!("@need {crash}")]);
+        let only_java = |s: &str, _: &str| s == "source/java/" || s == "dump.cs";
+        let m = r.missing(&only_java).unwrap();
+        assert!(m.why.contains(&crash[1..]) && !m.why.contains("jadx") && m.why.contains("only the part Unity adds") && m.why.contains("dump.cs") && m.again.is_some() && m.bad);
+        // it came out after all, then only the java one's worth a word
+        assert!(r.missing(&|_, _| true).unwrap().why.contains("jadx"));
+        // nobody wanted it, or no word why
+        let m = run(&["@stages Read=a|Save=b", got]).missing(&|_, _| false).unwrap();
+        assert!(m.why.contains("switched off") && !m.why.contains("dump.cs") && !m.bad);
+        assert!(run(&[steps, got]).missing(&|_, _| false).unwrap().why.contains("log"));
+        assert!(run(&[steps, got]).missing(&|_, _| true).is_none());
+        assert_eq!(run(&[steps]).code(), Code::Locked);
+        assert_eq!(run(&[got]).code(), Code::Unity);
+        let mut r = Run::default();
+        r.line("@made plain java / kotlin");
+        assert!(r.code() == Code::Java && r.missing(&|_, _| false).is_none());
     }
 
     #[test]

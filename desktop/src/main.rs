@@ -164,8 +164,11 @@ struct App {
     asking: Option<Then>,
     /// comes right after the saving. true = also when nothing got saved
     after: Option<(Then, bool)>,
-    /// read why the game's code isn't there and closed that
+    /// what isn't there and why, and if somebody read and closed that
+    missing: Option<engine::Missing>,
     told: bool,
+    /// only the c# once more
+    again: Option<Engine>,
     /// said yes to closing
     sure: bool,
     /// files can be dropped on the window
@@ -234,7 +237,9 @@ impl App {
             saving: None,
             asking: None,
             after: None,
+            missing: None,
             told: false,
+            again: None,
             sure: false,
             drops: drops(cfg!(target_os = "linux"), |n| std::env::var(n).unwrap_or_default()),
             log: false,
@@ -305,7 +310,10 @@ impl App {
     }
 
     fn clean(&mut self) {
-        self.engine = None; // or it'd still be writing
+        (self.engine, self.again) = (None, None); // or they'd still be writing
+        self.missing = None;
+        let _ = std::fs::remove_dir_all(self.spare());
+        let _ = std::fs::remove_dir_all(self.spare().with_extension("part"));
         self.size = 0;
         (self.viewer, self.coming) = (None, None);
         let _ = std::fs::remove_dir_all(&self.out);
@@ -372,7 +380,7 @@ impl App {
     }
 
     fn lose(&self) -> Option<Lose> {
-        loses(self.engine.as_ref().map(|e| e.state(self.unlocking)), self.saving.is_some(), self.saved.is_some())
+        loses(self.engine.as_ref().map(|e| e.state(self.unlocking)), self.saving.is_some(), self.saved.is_some() && self.again.is_none())
     }
 
     /// does it, or asks first when something would be gone
@@ -665,7 +673,11 @@ impl App {
                 ui.centered_and_justified(|ui| ui.label(l.text("Making a list of the files", 14.0).color(l.dim)));
                 return;
             };
-            (self.size, self.viewer, self.coming, self.note) = (size, Some(v), None, bad);
+            self.missing = run.missing(&|a, b| v.has(a, b));
+            (self.size, self.viewer, self.coming) = (size, Some(v), None);
+            if !bad.is_empty() {
+                self.note = bad;
+            }
         }
         let Some(mut v) = self.viewer.take() else { return };
         self.remember(run, engine::State::Done);
@@ -694,7 +706,7 @@ impl App {
                     ui.add(egui::Label::new(l.bold(&self.name(), 16.0)).truncate());
                     let (i, c) = if run.left > 0 { (icon::LOCKED, l.bad) } else if run.got.is_empty() { (icon::CHECK, l.accent_text()) } else { (icon::UNLOCKED, l.good) };
                     // the box right below says it bigger
-                    if !run.no_game_code() || self.told {
+                    if !run.no_game_code() || self.told || self.missing.is_none() {
                         l.chip(ui, i, &head, c).on_hover_text(&sub);
                     }
                     let say = if self.note.is_empty() { l.text(&sub, 13.0).color(l.dim) } else { l.text(&self.note, 13.0).color(l.accent_text()) };
@@ -702,20 +714,41 @@ impl App {
                 });
             });
         }));
-        if run.no_game_code() && !self.told {
-            egui::Frame::new().fill(look::mix(l.bg, l.bad, 0.12)).corner_radius(l.round(15)).inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
+        let (mut again, mut gone) = (false, false);
+        let missing = self.missing.take();
+        if let Some(m) = missing.as_ref().filter(|_| !self.told) {
+            let c = if m.bad { l.bad } else { l.accent_text() };
+            let busy = self.again.as_ref().map(|e| e.now());
+            egui::Frame::new().fill(look::mix(l.bg, c, 0.12)).corner_radius(l.round(15)).inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(20.0, 26.0), Sense::hover());
-                    l.icon(ui, r.center(), icon::LOCKED, 18.0, l.bad);
-                    ui.label(l.bold(&head, 16.0));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.told = l.small(ui, icon::CLOSE, "Got it").clicked());
+                    l.icon(ui, r.center(), if run.no_game_code() { icon::LOCKED } else { icon::WARN }, 18.0, c);
+                    ui.label(l.bold(m.head, 16.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| if busy.is_none() {
+                        self.told = l.small(ui, icon::CLOSE, "Got it").clicked();
+                    });
                 });
-                ui.add(egui::Label::new(l.text(&run.no_game_code_why(), 13.5)).wrap());
+                if let Some(b) = busy {
+                    ui.add(egui::Label::new(l.text(&b.words(engine::State::Working, false, 0).1, 13.5)).wrap());
+                    ui.add_space(2.0);
+                    l.bar(ui, b.steps.get(b.step).map_or(0.0, |s| s.part), ui.available_width());
+                    ui.add_space(6.0);
+                    gone = l.button(ui, "Stop", false, 0.0).clicked();
+                    return;
+                }
+                // all of it, however long. it's the only place that says why
+                ui.add(egui::Label::new(l.text(&m.why, 13.5)).selectable(true).wrap());
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if l.button(ui, "See the log", true, 0.0).clicked() {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(s) = m.again {
+                        again = l.button(ui, s, true, 0.0).clicked();
+                    }
+                    if v.has("dump.cs", "dump.cs") && l.button(ui, "Open dump.cs", false, 0.0).clicked() {
+                        v.open_file("dump.cs", &ctx);
+                    }
+                    if l.button(ui, "See the log", m.again.is_none(), 0.0).clicked() {
                         v.log(self.log_text(), &ctx);
                     }
                     if l.button(ui, "Copy the whole log", false, 0.0).clicked() {
@@ -726,8 +759,55 @@ impl App {
             });
             ui.add_space(8.0);
         }
+        self.missing = missing;
+        if again {
+            self.try_again(&v, &ctx);
+        } else if gone {
+            self.again = None;
+        }
         v.show(ui, l);
         self.viewer = Some(v);
+    }
+
+    fn spare(&self) -> PathBuf {
+        self.out.with_file_name("again")
+    }
+
+    /// only the c#: with the unlocked file and the library that already came out, so none of the rest runs again
+    fn try_again(&mut self, v: &Viewer, ctx: &egui::Context) {
+        let (Some(so), Some(meta)) = (v.path_of("libil2cpp.so"), v.path_of("global-metadata.dat")) else {
+            self.note = "Can't, the library or global-metadata.dat isn't in the folder".into();
+            return;
+        };
+        let to = self.spare();
+        let _ = std::fs::remove_dir_all(&to);
+        let _ = std::fs::remove_dir_all(to.with_extension("part"));
+        let args = [so, meta, to.clone()].iter().map(|p| p.display().to_string()).chain(["-v", "-t", &MINUTES[self.set.limit].to_string(), "--source"].map(|s| s.into())).collect();
+        self.again = Some(Engine::start(args, to.display().to_string(), ctx.clone()));
+    }
+
+    /// puts what came out of that where it belongs
+    fn tried_again(&mut self) {
+        if self.saving.is_some() {
+            return; // or half of it would be in what's getting saved
+        }
+        let Some(e) = self.again.as_ref().filter(|e| e.state(true) != engine::State::Working) else { return };
+        let (run, log) = (e.now(), e.log().clone());
+        self.again = None;
+        if let Some(e) = &self.engine {
+            e.log().extend(["".to_string(), "only the c# again:".into()].into_iter().chain(log));
+        }
+        let (from, to) = (self.spare().join("source/csharp"), self.out.join("source/csharp"));
+        let moved = from.is_dir() && std::fs::create_dir_all(self.out.join("source")).and_then(|_| std::fs::rename(&from, &to)).is_ok();
+        let _ = std::fs::remove_dir_all(self.spare());
+        if moved {
+            // the list of files gets made again with those in it, and it isn't what got saved anymore
+            (self.viewer, self.missing, self.saved) = (None, None, None);
+            self.note = "The C# code is there now".into();
+        } else if let (Some(old), Some(v)) = (&mut self.missing, &self.viewer) {
+            let failed = run.words(engine::State::Failed, true, 0).1;
+            *old = run.missing(&|a, b| v.has(a, b)).filter(|m| m.again.is_some()).unwrap_or(engine::Missing { head: old.head, why: failed, again: old.again, bad: true });
+        }
     }
 
     fn remember(&mut self, run: &engine::Run, state: engine::State) {
@@ -1082,6 +1162,7 @@ impl eframe::App for App {
         self.look = Look::new(dark, self.set.accent);
         self.look.apply(ctx);
         self.saved(ctx);
+        self.tried_again();
         if ctx.input(|i| i.viewport().close_requested()) && !self.sure && (self.after.is_some() || self.lose().is_some()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             // it can be closed from the taskbar too, nobody would see the question then

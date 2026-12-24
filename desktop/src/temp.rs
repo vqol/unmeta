@@ -132,7 +132,7 @@ fn left_behind(at: &Path) -> Option<File> {
 /// only what we put there. anything else in it stays, and then the folder does too.
 /// the lock goes last: when something couldn't be deleted, the next start finds it again
 fn empty(at: &Path) {
-    let ours = |n: &str| n == "code" || n == "code.part" || n.strip_prefix("phone-").is_some_and(|k| k.parse::<usize>().is_ok());
+    let ours = |n: &str| ["code", "code.part", "again", "again.part"].contains(&n) || n.strip_prefix("phone-").is_some_and(|k| k.parse::<usize>().is_ok());
     let mut all = true;
     for f in fs::read_dir(at).into_iter().flatten().flatten() {
         if f.file_name().to_str().is_some_and(ours) {
