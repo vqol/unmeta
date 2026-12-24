@@ -458,6 +458,16 @@ impl Run<'_> {
         }
         let what = if n.is_empty() { say(&self.x(f)?) } else { n.clone() };
         // the last one is only there for il2cpp
+        // which one it is can be in a variable
+        let mut args = args.to_vec();
+        if let (true, Some(X::Name(v))) = (n.starts_with("generic_"), args.last().map(bare_all)) {
+            if let Some(V::A(g, 0)) = self.vars.get(v).filter(|g| matches!(g, V::A(g, _) if g.starts_with("gen_"))) {
+                let g = X::Name(g.clone());
+                args.pop();
+                args.push(g);
+            }
+        }
+        let args = &args[..];
         let m = who(self.n, f, args);
         // the ones with <T>s share their code, so which one it is counts too
         let what = if let (Some(_), Some(X::Name(g))) = (n.strip_prefix("generic_"), args.last().map(bare_all)) { format!("{what} {g}") } else { what };
@@ -527,6 +537,13 @@ impl Run<'_> {
                 ("nan", [_]) => 0.0,
                 _ => self.value(&format!("{n}({})", list(self, &all))),
             };
+            if n.ends_with("Max") || n.ends_with("MAX") || n.ends_with("max") {
+                if let [V::A(a, x), V::A(b, y)] = &all[..] {
+                    if a.is_empty() && b.is_empty() {
+                        return Ok(num(*x.max(y)));
+                    }
+                }
+            }
             let s = format!("{}({})", n.rsplit(['.', '_']).next().unwrap_or("").to_uppercase(), list(self, &all));
             return Ok(self.calc(s, v));
         }
