@@ -21,6 +21,9 @@ libclang() {
     return 1
 }
 
+# so the window can play sounds
+alsa() { command -v pkg-config >/dev/null && pkg-config --exists alsa; }
+
 # what the system itself has to have. everything else gets its own folder and nobody has to be admin for it
 basics() {
     if [ "$(uname -s)" = Darwin ]; then
@@ -34,8 +37,7 @@ basics() {
     local c missing= root= get
     for c in git curl tar make cc c++; do command -v $c >/dev/null || missing="$missing $c"; done
     libclang || missing="$missing libclang"
-    # so the window can play sounds
-    { command -v pkg-config >/dev/null && pkg-config --exists alsa; } || missing="$missing alsa"
+    alsa || missing="$missing alsa"
     [ -n "$missing" ] || return 0
     if command -v apt-get >/dev/null; then get="apt-get update -q && apt-get install -y -q git curl ca-certificates tar build-essential libclang-dev pkg-config libasound2-dev"
     elif command -v dnf >/dev/null; then get="dnf install -y git curl tar make gcc gcc-c++ clang pkgconf-pkg-config alsa-lib-devel"
@@ -50,7 +52,8 @@ basics() {
         root=sudo; echo "that needs your password, sudo asks for it"
     fi
     $root sh -c "$get" </dev/null || no "couldn't install those. try it yourself, then run this again:$missing"
-    for c in $missing; do [ $c = libclang ] && libclang || command -v $c >/dev/null || no "still no $c, install that first"; done
+    # those two aren't commands, they have a check of their own
+    for c in $missing; do case $c in libclang | alsa) $c ;; *) command -v $c >/dev/null ;; esac || no "still no $c, install that first"; done
 }
 
 # not next to the code? then get the code first, and go on with the install.sh in there
