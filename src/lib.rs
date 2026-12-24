@@ -21,6 +21,7 @@ mod res;
 mod schema;
 mod scouts;
 mod smali;
+mod sound;
 mod source;
 mod threads;
 mod unlock;

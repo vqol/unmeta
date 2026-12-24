@@ -11,7 +11,8 @@ PIC = [bytes((x * 12, y * 20, (x * y) % 256, 255 if x > y else 90)) for y in ran
 POS = [(0, 0, 0), (1, 0, 0), (1, 2, 0), (0, 2, 0.5)]
 UV = [(0, 0), (1, 0), (1, 1), (0, 1)]
 FACES = [(0, 1, 2), (0, 2, 3)]
-SOUND = b'FSB5' + bytes(range(60))
+SOUND = b'FSB5' + bytes(range(60))  # nobody can open that one
+BEEP = b'FSB5' + pack('<6I', 1, 1, 8, 0, 32, 2) + bytes(32) + pack('<Q', 8 << 1 | 6 << 34) + bytes(range(12)) + bytes(20)
 TEXT = 'level one\nспасибо\n'.encode()
 
 def s(b): return pack('<I', len(b)) + b + bytes(-len(b) % 4)
@@ -57,7 +58,7 @@ def mesh(v, name=b'house', parts=((0, 6),)):
     if v >= (6000, 2): b += pack('<2f', 0, 0) + i(1) + i(1) + i(1) + i(0, 6)
     return b
 
-def sound(): return s(b'boom') + i(1, 2, 44100, 16) + pack('<f', 1.5) + pack('??2x', False, False) + i(0) + pack('???x', True, False, False) + s(b'game.resource') + pack('<QQ', 5, len(SOUND)) + i(1)
+def sound(name=b'boom', at=5, len_=len(SOUND)): return s(name) + i(1, 2, 44100, 16) + pack('<f', 1.5) + pack('??2x', False, False) + i(0) + pack('???x', True, False, False) + s(b'game.resource') + pack('<QQ', at, len_) + i(1)
 
 def to(id, file=0): return pack('<iq', file, id)  # points at another object
 def thing(parts): return i(len(parts)) + b''.join(map(to, parts)) + i(0) + s(b'a house') + pack('<HB', 0, 1)
@@ -129,8 +130,8 @@ def make(out, version, how):
     v = tuple(map(int, version.split('.'))); bundled = how in ('plain', 'lz4', 'lzma', 'apart'); far = how == 'far' or bundled
     t, ress = texture(v, far)
     a = serialized(v, [(28, t), (43, mesh(v)), (83, sound()), (49, s(b'story') + s(TEXT)), (4, b'something else'),
-        (1, thing([5, 7, 8])), (33, has_mesh(6, to(2))), (23, draws(v, 6, [to(9)])), (21, stuff(v, b'brick', [(b'_BumpMap', to(0), NO), (b'_MainTex', to(1), (2, 1, .5, 0))], [(b'_Color', (1, .5, .25, 1))]))], bundled)
-    files = [('game.assets', a), ('game.resource', b'12345' + SOUND)] + ([('game.assets.resS', ress)] if far else [])
+        (1, thing([5, 7, 8])), (33, has_mesh(6, to(2))), (23, draws(v, 6, [to(9)])), (21, stuff(v, b'brick', [(b'_BumpMap', to(0), NO), (b'_MainTex', to(1), (2, 1, .5, 0))], [(b'_Color', (1, .5, .25, 1))])), (83, sound(b'beep', 5 + len(SOUND), len(BEEP)))], bundled)
+    files = [('game.assets', a), ('game.resource', b'12345' + SOUND + BEEP)] + ([('game.assets.resS', ress)] if far else [])
     with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:
         z.writestr('classes.dex', b'dex\n035\0' + bytes(100)); z.writestr('res/icon.png', b'\x89PNG\r\n\x1a\nnormal'); z.writestr('assets/readme.md', 'not an asset')
         if how == 'apart':
@@ -231,6 +232,7 @@ def check(d):
     assert [tuple(l[1:]) for l in obj if l[0] == 'f'] == [tuple('%d/%d' % (n + 1, n + 1) for n in reversed(f)) for f in FACES], 'faces'
     assert [' '.join(l) for l in obj if l[0] in ('mtllib', 'usemtl')] == ['mtllib house.mtl', 'usemtl brick']
     assert r(u + 'models/house.mtl') == b'newmtl brick\nKd 1 0.5 0.25\nmap_Kd -s 2 1 1 -o 0.5 0 0 ../pictures/hero_face.png\n'
+    assert r(u + 'sounds/beep.wav') == b'RIFF' + i(48) + b'WAVEfmt ' + i(16) + pack('<HHIIHH', 1, 1, 44100, 88200, 2, 16) + b'data' + i(12) + bytes(range(12))
     assert r(u + 'sounds/boom.fsb') == SOUND and r(u + 'texts/story.txt') == TEXT
     assert r('res/icon.png') == b'\x89PNG\r\n\x1a\nnormal'
 

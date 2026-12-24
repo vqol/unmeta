@@ -199,9 +199,11 @@ checksum fits or all of it reads right, everything else stays locked and it tell
   v24 to v108, besides v106: that one gets less. no real game yet
 - **`--smali` and back** → 17 `.dex` files of 9 real open source apps. google's `dexdump` says the code is the same before and after. there's
   no packing it into an apk yet, and nothing that was changed ran on a phone yet
-- **`--assets` on unity** (2017.1 to 6000.7) → pictures, models, sounds and texts out of made-up files come out exact. no real game yet. pictures
+- **`--assets` on unity** (2017.1 to 6000.7) → pictures, models, sounds and texts out of made-up files come out exact. two real games went through too: all of their 298
+  sounds play from start to end, nobody compared the pictures and models. pictures
   come out as png, models as obj without bones but with
-  their pictures and colors when the game says clearly which ones (`.mtl`), sounds as `.fsb` ([vgmstream](https://github.com/vgmstream/vgmstream) plays those). "crunched" pictures
+  their pictures and colors when the game says clearly which ones (`.mtl`), sounds as `.ogg` or `.wav`. unity
+  can pack sounds in more ways than that, a kind we don't know stays a `.fsb` ([vgmstream](https://github.com/vgmstream/vgmstream) plays those). "crunched" pictures
   and squeezed models don't work yet, it says how many it had to leave out
 - **made-up cocos apps**, js and lua, 7 ways to hide the key → byte-exact. not tried on a real one yet
 

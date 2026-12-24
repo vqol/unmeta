@@ -214,7 +214,7 @@ fn unity_assets() {
             let said = save(&whole, "");
             assert!(!said.contains("not saved"), "{version} {how}: {said}");
             run(&["check", &p("")]);
-            assert_eq!(files(Path::new(&p(""))).len(), 7, "{version} {how}: {said}");
+            assert_eq!(files(Path::new(&p(""))).len(), 8, "{version} {how}: {said}");
         }
     }
 }

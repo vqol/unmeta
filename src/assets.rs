@@ -918,8 +918,8 @@ fn way(from: &str, to: &str) -> String {
 
 // ---- sounds and texts
 
-/// still packed the way unity's sound engine wants it
-fn sound(b: &[u8], v: Version, big: bool, files: &Files) -> Result<(String, Vec<u8>), Why> {
+/// .ogg or .wav. a kind we can't open stays the way unity's sound engine wants it
+fn sound(b: &[u8], v: Version, big: bool, files: &Files) -> Result<(String, &'static str, Vec<u8>), Why> {
     let mut r = Reader::new(b, big);
     let _ = v; // the same since 2017
     let mut read = || {
@@ -931,7 +931,11 @@ fn sound(b: &[u8], v: Version, big: bool, files: &Files) -> Result<(String, Vec<
     };
     let (name, path, at, len) = read().ok_or(BROKEN)?;
     let b = far(files, &path, at, len)?;
-    if b.starts_with(b"FSB5") { Ok((name, b.into_owned())) } else { Err(OTHER) }
+    match crate::sound::open(&b) {
+        Some((ext, b)) => Ok((name, ext, b)),
+        None if b.starts_with(b"FSB5") => Ok((name, ".fsb", b.into_owned())),
+        None => Err(OTHER),
+    }
 }
 
 fn text(b: &[u8], big: bool) -> Result<(String, &[u8]), Why> {
@@ -1107,7 +1111,7 @@ impl Out {
                             }
                             (n, ".obj", o.into_bytes())
                         }
-                        2 => sound(&b, v, big, files).map(|(n, b)| (n, ".fsb", b))?,
+                        2 => sound(&b, v, big, files)?,
                         _ => text(&b, big).map(|(n, b)| {
                             // lots of them have an ending in the name already
                             let e = if !apk::ext(&n).is_empty() { "" } else if apk::is_text(b) { ".txt" } else { ".bytes" };
