@@ -18,6 +18,7 @@ pub struct Linked<'a> {
     /// where the code of every method is, same order as in the metadata. None = it has no code
     methods: Vec<Option<u64>>,
     types: Option<Types>,
+    generics: Option<Generics>,
     /// type definition -> the one it's inside of
     outer: HashMap<u32, u32>,
     /// field -> its class
@@ -40,6 +41,19 @@ struct Types {
     pointers: bool,
     /// the globals that get something from the metadata: where the list of them is, and how many. only before v27
     globals: Option<(u64, u64)>,
+    /// where the one that points at all of these lists says how many types there are
+    from: u64,
+}
+
+/// il2cpp's own list of every method that has its <T>s filled in, like `Get<Thing>()`
+struct Generics {
+    /// 3 numbers each: which method, what the class got, what the method got
+    specs: u64,
+    count: u64,
+    /// what goes into the <>, a pointer for each
+    insts: (u64, u64),
+    /// number of one of those -> its code. different ones can share it
+    code: HashMap<u32, u64>,
 }
 
 /// a pointer in the lib that points into the lib
@@ -115,7 +129,44 @@ pub fn link<'a>(e: &'a Elf, b: &'a [u8], s: &'a Solved) -> Result<Linked<'a>, St
             }
         }
     }
-    Ok(Linked { e, b, s, methods, types: types_table(b, s), outer, field_owner, props })
+    let types = types_table(b, s);
+    let generics = types.as_ref().and_then(|t| generics_table(b, t, methods.len() as u32, &code));
+    Ok(Linked { e, b, s, methods, types, generics, outer, field_owner, props })
+}
+
+/// that one says which code belongs to which method. only believed when every row of it makes sense and there's only one list of code that fits
+fn generics_table(b: &[u8], t: &Types, methods: u32, code: &dyn Fn(u64) -> bool) -> Option<Generics> {
+    let list = |at: u64| Some((u64at(b, at as usize), follow(b, at + 8)?));
+    let end = |(n, at): (u64, u64), size: u64| n.checked_mul(size)?.checked_add(at).filter(|e| n > 0 && *e <= b.len() as u64);
+    let (insts, table, specs) = (list(t.from.checked_sub(32)?)?, list(t.from - 16)?, list(t.from + 16)?);
+    (end(insts, 8)?, end(specs, 12)?, end(table, 12)?);
+    let num = |at: u64, i: u64| u32at(b, (at + i * 4) as usize);
+    let fine = |i: u32| i == NONE || (i as u64) < insts.0;
+    if !(0..specs.0).all(|i| num(specs.1 + i * 12, 0) < methods && fine(num(specs.1 + i * 12, 1)) && fine(num(specs.1 + i * 12, 2))) {
+        return None;
+    }
+    // a row got one number more in v24.5
+    for size in [16, 12] {
+        if end(table, size).is_none() {
+            continue;
+        }
+        let rows: HashMap<u32, u32> = (0..table.0).map(|i| (num(table.1 + i * size, 0), num(table.1 + i * size, 1))).collect();
+        if rows.len() as u64 != table.0 || !rows.iter().all(|(s, c)| (*s as u64) < specs.0 && (*c as u64) <= table.0) {
+            continue;
+        }
+        let n = *rows.values().max()? as u64 + 1;
+        let mut hit = None;
+        for at in (0..(b.len() as u64).saturating_sub(16)).step_by(8).filter(|at| u64at(b, *at as usize) == n) {
+            let Some(l) = list(at).filter(|l| end(*l, 8).is_some() && (0..n).all(|i| code(u64at(b, (l.1 + i * 8) as usize)))) else { continue };
+            if hit.replace(l.1).is_some_and(|old| old != l.1) {
+                return None;
+            }
+        }
+        let hit = hit?;
+        let code = rows.into_iter().filter_map(|(s, c)| Some((s, u64at(b, (hit + c as u64 * 8) as usize).checked_sub(LOAD_BASE)?))).collect();
+        return Some(Generics { specs: specs.1, count: specs.0, insts, code });
+    }
+    None
 }
 
 /// two lists in a row have one entry for every type definition, and somewhere before those is the one with all types.
@@ -147,7 +198,7 @@ fn types_table(b: &[u8], s: &Solved) -> Option<Types> {
             }
             // newer ones use the top bit for "it's a struct", and that pushed "ref" down
             let new = own.iter().any(|r| get(r[0]).is_some_and(|t| t.1 >> 16 & 0xff == 0x11 && t.1 >> 31 == 1));
-            let t = Types { at: list, count, offsets, sizes, by_ref: if new { 1 << 29 } else { 1 << 30 }, pointers: s.number() >= 27, globals: follow(b, at + 40).map(|p| (p, word(at + 32))) };
+            let t = Types { at: list, count, offsets, sizes, by_ref: if new { 1 << 29 } else { 1 << 30 }, pointers: s.number() >= 27, globals: follow(b, at + 40).map(|p| (p, word(at + 32))), from: back };
             if hit.replace(t).is_some_and(|old: Types| old.at != list) {
                 return None;
             }
@@ -161,16 +212,39 @@ impl csharp::Names for Linked<'_> {
         let [name, of] = self.s.row("fields", i, ["name", "type"])?;
         // fields don't say whose they are, but they're in order
         let owner = *self.field_owner.get(i as usize)?;
-        Some((self.own_name(&self.s.string(name)), self.letter(of), owner, self.bits(of) & 0x10 != 0))
+        Some((self.own_name(&self.s.string(name)), self.letter_fine(of), owner, self.bits(of) & 0x10 != 0))
     }
     fn method(&self, i: u32) -> Option<csharp::Method> {
         let [name, owner, flags, takes, back, p0] = self.s.row("methods", i, ["name", "owner", "flags", "paramCount", "return", "params"])?;
-        let kinds = (0..takes).map_while(|k| self.s.row("parameters", p0.checked_add(k)?, ["type"])).map(|r| self.letter(r[0])).collect();
-        Some(csharp::Method { name: self.s.string(name), owner, fixed: flags & 0x10 != 0, takes: takes as usize, kinds, back: self.letter(back), open: flags & 0x40 != 0, prop: self.props.get(&i).cloned() })
+        let kinds = (0..takes).map_while(|k| self.s.row("parameters", p0.checked_add(k)?, ["type"])).map(|r| self.letter_fine(r[0])).collect();
+        Some(csharp::Method { name: self.s.string(name), owner, fixed: flags & 0x10 != 0, takes: takes as usize, kinds, back: self.letter_fine(back), open: flags & 0x40 != 0, prop: self.props.get(&i).cloned(), of: None })
+    }
+    fn generic(&self, i: u32) -> Option<(csharp::Method, u64)> {
+        let g = self.generics.as_ref()?;
+        let [m, of, with] = self.spec(i)?;
+        let mut out = csharp::Names::method(self, m)?;
+        let [back, takes, p0] = self.s.row("methods", m, ["return", "paramCount", "params"])?;
+        let put = [self.inst(of), self.inst(with)];
+        let letter = |i: u32| self.type_place(i).map_or("?".into(), |at| self.letter_in(at, 0, Some(&put), true));
+        out.back = letter(back);
+        out.kinds = (0..takes).map_while(|k| self.s.row("parameters", p0.checked_add(k)?, ["type"])).map(|r| letter(r[0])).collect();
+        let t = self.types.as_ref()?;
+        let all = |p: &[u64]| p.iter().map(|p| short(&self.spell(t, *p, &Cell::new(100)))).collect::<Vec<_>>().join(", ");
+        if !put[1].is_empty() {
+            out.name = format!("{}<{}>", out.name, all(&put[1]));
+        }
+        if !put[0].is_empty() {
+            let n = short(&self.type_name(out.owner));
+            out.of = Some(format!("{}<{}>", n.rsplit_once('<').map_or(&n[..], |x| x.0), all(&put[0])));
+        }
+        Some((out, *g.code.get(&i)?))
+    }
+    fn type_name(&self, i: u32) -> Option<String> {
+        Some(short(&self.type_at(i))).filter(|n| !n.contains('?'))
     }
     fn param(&self, i: u32) -> Option<(String, String)> {
         let [name, of] = self.s.row("parameters", i, ["name", "type"])?;
-        Some((self.s.string(name), self.letter(of)))
+        Some((self.s.string(name), self.letter_fine(of)))
     }
     fn class(&self, i: u32) -> Option<String> {
         Some(short(&self.type_name(i)))
@@ -227,6 +301,8 @@ impl csharp::Names for Linked<'_> {
         let (c, rest) = (l.chars().next()?, l.get(1..)?);
         Some(match c {
             'c' | 's' => csharp::Names::class(self, rest.parse().ok()?)?,
+            // a class with its <T>s filled in, by where it is
+            'g' => short(&self.spell(self.types.as_ref()?, rest.parse().ok().filter(|at| *at < self.b.len() as u64)?, &Cell::new(100))),
             'a' => csharp::Names::spell(self, rest)? + "[]",
             _ => ["void", "bool", "char", "sbyte", "byte", "short", "ushort", "int", "uint", "long", "ulong", "float", "double", "string", "object"]["vbh12345678fdto".find(c)?].into(),
         })
@@ -774,6 +850,44 @@ impl Linked<'_> {
             // every one of them gets this behind the rest
             out.push_str("\to\tmethod\n");
         }
+        // the ones with their <T>s filled in that the code calls. ghidra has to know what they take, or it loses half of it
+        let mut filled: std::collections::BTreeMap<u64, (u32, Option<Vec<String>>)> = Default::default();
+        for n in self.filled().into_iter().filter(|f| f.1 == 6).map(|f| f.2) {
+            let Some((m, at)) = csharp::Names::generic(self, n).filter(|g| !same.contains_key(&g.1)) else { continue };
+            // every class looks the same from here
+            let plain = |l: &String| if l.starts_with(['g', 'c', 'o', 't', 'a']) { "o".into() } else { l.clone() };
+            let mut all = vec![m.back.clone()];
+            if !m.fixed {
+                all.push("o".into());
+            }
+            all.extend(m.kinds);
+            // it gives back a struct we don't know: that changes where everything else is
+            let fine = !all.iter().any(|l| l.contains('?')) && all.len() == m.takes + 1 + !m.fixed as usize;
+            match filled.entry(at) {
+                std::collections::btree_map::Entry::Vacant(e) => { e.insert((n, fine.then_some(all))); }
+                std::collections::btree_map::Entry::Occupied(mut e) => {
+                    let (first, old) = e.get_mut();
+                    *first = n.min(*first);
+                    if let (Some(o), true) = (&mut *old, fine) {
+                        if o.len() == all.len() && o.iter().zip(&all).all(|(a, b)| a == b || plain(a) == plain(b)) {
+                            o.iter_mut().zip(&all).filter(|(a, b)| a != b).for_each(|(a, _)| *a = "o".into());
+                            continue;
+                        }
+                    }
+                    *old = None;
+                }
+            }
+        }
+        for (at, (n, all)) in filled {
+            let Some(all) = all else {
+                let _ = writeln!(out, "M\t{at}\tgeneric_{n}\t0\t?");
+                continue;
+            };
+            let all: Vec<String> = all.into_iter().map(|l| if l.starts_with('g') { "o".into() } else if l.contains('g') { "ao".into() } else { l }).collect();
+            let _ = write!(out, "M\t{at}\tgeneric_{n}\t0\t{}", all[0]);
+            all[1..].iter().enumerate().for_each(|(i, l)| { let _ = write!(out, "\t{l}\ta{i}"); });
+            out.push_str("\to\tmethod\n");
+        }
         let (stops, stubs) = self.ends();
         // `return other(x);` is only a jump, looks like the other one is a part of this one
         let mut starts: Vec<u64> = self.e.funcs.iter().map(|f| f.0).chain(self.methods.iter().flatten().copied()).chain(stubs.iter().map(|s| s.0)).chain(stops.iter().copied()).collect();
@@ -977,8 +1091,13 @@ impl Linked<'_> {
             let what = match kind {
                 1 => match self.class_of(n) {
                     Some(c) => format!("cls_{c}"),
-                    None => format!("arr_{}", self.list_of(n)?),
+                    None => match self.list_of(n) {
+                        Some(l) => format!("arr_{l}"),
+                        // List<int> and so on
+                        None => self.type_place(n).filter(|at| u32at(self.b, *at as usize + 8) >> 16 & 0xff == 0x15).map(|_| format!("typ_{n}"))?,
+                    },
                 },
+                6 if self.generics.as_ref().is_some_and(|g| g.code.contains_key(&n)) => format!("gen_{n}"),
                 3 if (n as usize) < methods => format!("mth_{n}"),
                 5 if (n as usize) < strings => format!("str_{n}"),
                 _ => return None,
@@ -1052,15 +1171,38 @@ impl Linked<'_> {
         (l.starts_with('a') && !l.contains(['?', 'p']) && real).then_some(l)
     }
 
+    /// [method, what the class got, what the method got]
+    fn spec(&self, i: u32) -> Option<[u32; 3]> {
+        let g = self.generics.as_ref().filter(|g| (i as u64) < g.count)?;
+        Some([0, 4, 8].map(|k| u32at(self.b, (g.specs + i as u64 * 12 + k) as usize)))
+    }
+
+    /// what goes into the <>
+    fn inst(&self, i: u32) -> Vec<u64> {
+        let of = self.generics.as_ref().filter(|g| (i as u64) < g.insts.0).and_then(|g| follow(self.b, g.insts.1 + i as u64 * 8));
+        let of = of.filter(|p| p + 16 <= self.b.len() as u64).and_then(|p| Some((u32at(self.b, p as usize), follow(self.b, p + 8)?)));
+        of.map_or(vec![], |(n, list)| (0..n.min(64) as u64).map_while(|k| follow(self.b, list + k * 8).filter(|p| p + 12 <= self.b.len() as u64)).collect())
+    }
+
+    /// same as letter, but List<int> isn't just any object
+    fn letter_fine(&self, i: u32) -> String {
+        self.type_place(i).map_or("?".into(), |at| self.letter_in(at, 0, None, true))
+    }
+
     fn letter(&self, i: u32) -> String {
         let at = self.types.as_ref().and_then(|t| follow(self.b, t.at + i as u64 * 8).filter(|_| (i as u64) < t.count));
         at.map_or("?".into(), |at| self.letter_at(at, 0))
     }
 
     fn letter_at(&self, at: u64, deep: u32) -> String {
+        self.letter_in(at, deep, None, false)
+    }
+
+    /// put = what goes in for every T, the class's and the method's
+    fn letter_in(&self, at: u64, deep: u32, put: Option<&[Vec<u64>; 2]>, fine: bool) -> String {
         let Some(t) = &self.types else { return "?".into() };
         let (data, bits) = (u64at(self.b, at as usize), u32at(self.b, at as usize + 8));
-        let inside = || data.checked_sub(LOAD_BASE).filter(|p| *p < self.b.len() as u64 && deep < 8).map_or("?".into(), |p| self.letter_at(p, deep + 1));
+        let inside = || data.checked_sub(LOAD_BASE).filter(|p| *p < self.b.len() as u64 && deep < 8).map_or("?".into(), |p| self.letter_in(p, deep + 1, put, fine));
         let l = match bits >> 16 & 0xff {
             k @ 0x01..=0x0e => ["v", "b", "h", "1", "2", "3", "4", "5", "6", "7", "8", "f", "d", "t"][k as usize - 1].into(),
             0x0f => format!("p{}", inside()),
@@ -1079,9 +1221,14 @@ impl Linked<'_> {
                 let of = data.checked_sub(LOAD_BASE).filter(|p| *p < self.b.len() as u64);
                 let of = of.and_then(|g| if t.pointers { follow(self.b, g).map(|p| u64at(self.b, p as usize) as u32) } else { Some(u32at(self.b, g as usize)) });
                 match of.and_then(|d| self.s.row("typeDefinitions", d, ["bits"])) {
-                    Some([b]) if b & 1 == 0 => "o".into(),
+                    // with a T in it that nobody filled in it's not the same as the one it's from
+                    Some([b]) if b & 1 == 0 => if fine && !self.open(at, 0) { format!("g{at}") } else { "o".into() },
                     _ => "?".into(),
                 }
+            }
+            k @ (0x13 | 0x1e) if deep < 8 => {
+                let n = self.s.row("genericParameters", data as u32, ["num"]).map_or(NONE, |r| r[0]);
+                put.and_then(|p| p[(k == 0x1e) as usize].get(n as usize)).map_or("?".into(), |p| self.letter_in(*p, deep + 1, None, fine))
             }
             0x18 => "7".into(),
             0x19 => "8".into(),
@@ -1089,6 +1236,24 @@ impl Linked<'_> {
             _ => "?".into(),
         };
         if bits & t.by_ref != 0 { format!("p{l}") } else { l }
+    }
+
+    /// is there still a T in it?
+    fn open(&self, at: u64, deep: u32) -> bool {
+        if deep > 8 {
+            return true;
+        }
+        let inside = || u64at(self.b, at as usize).checked_sub(LOAD_BASE).filter(|p| *p + 16 <= self.b.len() as u64);
+        match u32at(self.b, at as usize + 8) >> 16 & 0xff {
+            0x13 | 0x1e => true,
+            0x0f | 0x1d => inside().is_none_or(|p| self.open(p, deep + 1)),
+            0x14 => inside().and_then(|p| follow(self.b, p)).is_none_or(|p| self.open(p, deep + 1)),
+            0x15 => {
+                let of = inside().and_then(|g| follow(self.b, g + 8)).filter(|p| p + 16 <= self.b.len() as u64).and_then(|a| Some((u32at(self.b, a as usize), follow(self.b, a + 8)?)));
+                of.is_none_or(|(n, list)| n > 16 || (0..n as u64).any(|i| follow(self.b, list + i * 8).is_none_or(|p| self.open(p, deep + 1))))
+            }
+            _ => false,
+        }
     }
 
     /// (with code, all of them)

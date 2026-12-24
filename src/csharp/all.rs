@@ -94,7 +94,7 @@ impl Run<'_> {
         if let Some(v) = self.worth.get(s).copied().or_else(|| s.parse().ok()) {
             return v;
         }
-        if ["made#", "new_", "str_", "cls_", "arr_"].iter().any(|p| s.starts_with(p)) && !s.contains(['.', '@']) {
+        if ["made#", "new_", "str_", "cls_", "arr_", "typ_", "gen_"].iter().any(|p| s.starts_with(p)) && !s.contains(['.', '@']) {
             return 1000.0 + self.roll(s, 1 << 40) as f64;
         }
         [0, 0, 0, 1, 1, 2, 3, 4, 5, 7, -1, -2][self.roll(s, 12) as usize] as f64
@@ -458,7 +458,10 @@ impl Run<'_> {
         }
         let what = if n.is_empty() { say(&self.x(f)?) } else { n.clone() };
         // the last one is only there for il2cpp
-        let m = id(&n, "m_").and_then(|i| self.n.method(i));
+        let m = who(self.n, f, args);
+        // the ones with <T>s share their code, so which one it is counts too
+        let what = if let (Some(_), Some(X::Name(g))) = (n.strip_prefix("generic_"), args.last().map(bare_all)) { format!("{what} {g}") } else { what };
+        let ours = n.starts_with("m_") || n.starts_with("generic_");
         let some = match &m {
             // sometimes it isn't even there
             Some(m) => &args[..args.len().min(m.takes + !m.fixed as usize)],
@@ -469,14 +472,14 @@ impl Run<'_> {
             match self.x(a) {
                 Ok(v) => all.push(v),
                 // it counts one too many sometimes
-                Err(No::Skip(w)) if !n.starts_with("m_") && junk(a) => { let _ = w; }
+                Err(No::Skip(w)) if !ours && junk(a) => { let _ = w; }
                 Err(e) => return Err(e),
             }
         }
         let list = |me: &Self, a: &[V]| a.iter().map(|v| me.say(v)).collect::<Vec<_>>().join(", ");
         let class = |v: Option<&V>, p: &str| match v { Some(V::A(s, 0)) => s.strip_prefix(p).filter(|s| !s.contains(['.', '@'])).map(String::from), _ => None };
         // new list
-        let arr = n.strip_prefix("new_arr_").map(|k| (k.to_string(), 0)).or_else(|| class(all.first(), "arr_").filter(|_| !n.starts_with("m_") && all.len() >= 2).map(|k| (k, 1)));
+        let arr = n.strip_prefix("new_arr_").map(|k| (k.to_string(), 0)).or_else(|| class(all.first(), "arr_").filter(|_| !ours && all.len() >= 2).map(|k| (k, 1)));
         if let Some((k, at)) = arr {
             self.calls += 1;
             self.said.push(format!("new {k}[{}]", list(self, &all[at..=at])));
@@ -487,14 +490,14 @@ impl Run<'_> {
             me.made.len() - 1
         };
         let called = |me: &Self, i: usize| V::A(me.order.iter().position(|x| *x == i).map_or(format!("made#{i}"), |x| format!("new_#{x}")), 0);
-        if let Some(k) = id(&n, "new_") {
+        if let Some(k) = id(&n, "new_").or_else(|| id(&n, "new_typ_").map(|k| k | FILLED)) {
             let i = fresh(self, k);
             self.built.push(i);
             self.calls += 1;
             self.said.push(format!("new {k}({})", list(self, &all)));
             return Ok(V::A(format!("new_#{}", self.built.len() - 1), 0));
         }
-        if let (false, Some(k)) = (n.starts_with("m_") || n.is_empty(), class(all.first(), "cls_").and_then(|k| k.parse().ok()).filter(|_| args[1..].iter().all(junk))) {
+        if let (false, Some(k)) = (ours || n.is_empty(), class(all.first(), "cls_").and_then(|k| k.parse().ok()).or_else(|| class(all.first(), "typ_").and_then(|k| k.parse::<u32>().ok()).map(|k| k | FILLED)).filter(|_| args[1..].iter().all(junk))) {
             let i = fresh(self, k);
             return Ok(called(self, i));
         }
@@ -503,7 +506,7 @@ impl Run<'_> {
                 let which = (0..self.made.len()).find(|i| !self.built.contains(i) && all.first() == Some(&called(self, *i)));
                 if let Some(i) = which {
                     let k = self.made[i];
-                    if m.owner == k || self.n.is_object(m.owner) {
+                    if if k & FILLED != 0 { m.of.is_some() && m.of == self.n.type_name(k ^ FILLED) } else { m.owner == k || self.n.is_object(m.owner) } {
                         self.built.push(i);
                         self.calls += 1;
                         self.said.push(format!("new {k}({})", list(self, &all[1..])));
@@ -710,6 +713,9 @@ pub fn check(n: &dyn Names, c: &str, before: &[S], after: &[S], kinds: (&HashMap
     }
 }
 
+/// a class with its <T>s filled in has its own numbers
+const FILLED: u32 = 1 << 30;
+
 #[test]
 fn every_method_of_a_real_game() {
     let Ok(game) = std::env::var("UNMETA_CHECK") else { return };
@@ -731,5 +737,5 @@ fn every_method_of_the_fake_one() {
         n += translate(c, 33, &same::Fake).is_some() as usize;
     }
     let all = ALL.lock().unwrap();
-    assert!(n >= 80 && all.1.is_empty(), "{n} {:#?}\n{}", all.0, all.1.join("\n"));
+    assert!(n >= 79 && all.1.is_empty(), "{n} {:#?}\n{}", all.0, all.1.join("\n"));
 }

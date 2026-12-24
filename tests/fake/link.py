@@ -19,7 +19,7 @@ for a in range(NA):
     first, last = starts(types)[a], starts(types)[a] + types[a]
     lo, hi = starts(methods)[first], starts(methods)[last - 1] + methods[last - 1]
     # tokens in the fake metadata don't start over for every dll, so the ones before it are empty. method 7 is abstract
-    c.append(f'static fn list{a}[] = {{' + ','.join('0' if i < lo or i == 7 else f'(fn)m{i}' for i in range(hi)) + '};')
+    c.append(f'static fn list{a}[] = {{' + ','.join('0' if i < lo or i == 7 or i in O.get('missing', []) else f'(fn)m{i}' for i in range(hi)) + '};')
     c.append(f'struct module mod{a} = {{"{get("names", f"Assembly{a}.dll", f"Assembly{a}.dll")}", {hi - (how == "bad" and a == 1)}, list{a}}};'); modules.append(f'&mod{a}')
 # il2cpp's types: what it is, and a number or pointer that goes with it
 new = V >= 29   # one bit moved when "is it a struct" got its own
@@ -32,14 +32,25 @@ if how == 'circle': c.append('extern struct type t64; const struct type *const a
 else: c.append('const struct type *const args[] = {&t61, &t62}; const struct inst pair = {2, args};')
 c.append('const struct array grid = {&t61, 2};')
 c.append(f'const struct generic gen = {{{"(u64)&t0" if V >= 27 else "0"}, &pair, 0}};')
-c.append('struct type t63 = {(u64)&t3, 0x1du << 16}, t64 = {(u64)&gen, 0x15u << 16}, t65 = {0, 0x13u << 16}, t66 = {(u64)&t61, 0xfu << 16}, t67 = {0, 8u << 16 | %uu}, t69 = {(u64)&grid, 0x14u << 16}, t70 = {2, 0x1eu << 16}, t73 = {(u64)&t61, 0x1du << 16}, t75 = {0, 8u << 16 | 0x10}, t76 = {(u64)&t31, 0x1du << 16}, t77 = {(u64)&t36, 0x1du << 16};' % ref)
-c.append('const struct type *const all[] = {' + ','.join(f'&t{i}' for i in range(78)) + '};')
+c.append('struct type t63 = {(u64)&t3, 0x1du << 16}, t64 = {(u64)&gen, 0x15u << 16}, t65 = {0, 0x13u << 16}, t66 = {(u64)&t61, 0xfu << 16}, t67 = {0, 8u << 16 | %uu}, t69 = {(u64)&grid, 0x14u << 16}, t70 = {2, 0x1eu << 16}, t73 = {(u64)&t61, 0x1du << 16}, t75 = {0, 8u << 16 | 0x10}, t76 = {(u64)&t31, 0x1du << 16}, t77 = {(u64)&t36, 0x1du << 16}, t78 = {1, 0x13u << 16};' % ref)
+c.append('const struct type *const all[] = {' + ','.join(f'&t{i}' for i in range(79)) + '};')
 fields = share(NF, NT); use = O.get('slots', []) if V < 27 else []   # older ones have a list of the globals that get filled in
 if use: c.append('void *const usages[] = {' + ','.join(f'(void *)&{n}' for n, _ in use) + '};')
 for i in range(NT): c.append(f'const int off{i}[] = {{' + ','.join(str(x) for x in get('offsets', i, [16 + 8 * k for k in range(fields[i])])) + '};')
 c.append('const int *const offs[] = {' + ','.join(f'off{i}' for i in range(NT)) + '}; const int size[4] = {16, 16, 0, 0}; ' + ''.join(f'const int size{i}[4] = {{{n}, {n - 16}, 0, 0}}; ' for i, n in O.get('sizes', {}).items()) + 'const int *const sizes[] = {' + ','.join(f'size{i}' if str(i) in O.get('sizes', {}) else 'size' for i in range(NT)) + '};')
 c.append('struct module *mods[] = {' + ','.join(modules) + '};')
-c.append(f'const u64 code_registration[] = {{0, 0, 0, 0, {NA}, (u64)mods}}; const u64 metadata_registration[] = {{1, (u64)&gen, 1, (u64)&pair, 0, 0, 78, (u64)all, 0, 0, {NT}, (u64)offs, {NT}, (u64)sizes, {len(use)}, {"(u64)usages" if use else 0}}};')
+# methods with their <T>s filled in: [which one, what its class got, what it got itself, its code]. -1 = nothing
+gen = O.get('generic', []); insts = []
+for _, *with_ in gen:
+    for a in with_[:2]:
+        if a != -1 and a not in insts: insts.append(a)
+for i, a in enumerate(insts): c.append(f'const struct type *const args{i}[] = {{' + ','.join(f'&t{x}' for x in a) + f'}}; const struct inst inst{i} = {{{len(a)}, args{i}}};')
+if gen:
+    c.append('const struct inst *const insts[] = {' + ','.join(f'&inst{i}' for i in range(len(insts))) + '};')
+    c.append('const int specs[][3] = {' + ','.join('{%d, %d, %d}' % (m, *(-1 if a == -1 else insts.index(a) for a in (x, y))) for m, x, y, _ in gen) + '};')
+    # the first one is nothing. a row got one number more in v24.5
+    c.append('const fn generic_code[] = {0, ' + ','.join(f'(fn){f}' for *_, f in gen) + '}; const int generic_rows[][%d] = {' % (4 if V >= 27 else 3) + ','.join('{%d, %d, 0}' % (i, i + 1) for i in range(len(gen))) + '};')
+c.append(f'const u64 code_registration[] = {{0, 0, {f"{len(gen) + 1}, (u64)generic_code" if gen else "0, 0"}, {NA}, (u64)mods}}; const u64 metadata_registration[] = {{1, (u64)&gen, {f"{len(insts)}, (u64)insts, {len(gen)}, (u64)generic_rows" if gen else "1, (u64)&pair, 0, 0"}, 79, (u64)all, {f"{len(gen)}, (u64)specs" if gen else "0, 0"}, {NT}, (u64)offs, {NT}, (u64)sizes, {len(use)}, {"(u64)usages" if use else 0}}};')
 if how == 'late': c.append('__attribute__((constructor)) static void fill(void) { for (int i = 0; i < 3; i++) mods[i]->count ^= 0x5555; }')
 src = '\n'.join(c)
 if how == 'late': src = re.sub(r'(struct module mod\d = \{"[^"]*", )(\d+)', lambda m: m[1] + str(int(m[2]) ^ 0x5555), src)
@@ -62,7 +73,7 @@ def letter(k): return {60: 'v', 72: 'f', 74: 'j'}.get(k, 'i')
 c_word = lambda n: '_' + n if n in ('int', 'default') else n
 takes, script = share(330, NM), []
 for i in range(NM):
-    if i == 7: continue
+    if i == 7 or i in O.get('missing', []): continue
     said, own, back = f'{name(owner[i])}$${get("names", f"Method{i}", f"Method{i}")}', owner[i], get('returns', i, i % 72)
     args = [(get('params', k, 1), get('names', f'param{k}', f'param{k}')) for k in range(starts(takes)[i], starts(takes)[i] + get('takes', i, takes[i]))]
     fixed = get('flags', i, 6) & 0x10

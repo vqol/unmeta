@@ -104,6 +104,11 @@ public class unmeta_ghidra extends GhidraScript {
 
     int odd;
 
+    boolean ours(Function f) {
+        String n = f.getName();
+        return n.startsWith("m_") || n.startsWith("same_") || n.startsWith("generic_");
+    }
+
     @Override
     public void run() throws Exception {
         String[] args = getScriptArgs();
@@ -148,6 +153,14 @@ public class unmeta_ghidra extends GhidraScript {
                 if (started == 0xe0) put(k, 0xe4, IntegerDataType.dataType, "started2");
                 t = pointer(k);
             }
+            // List<int> and so on
+            else if (l[2].startsWith("typ_")) {
+                Structure k = struct("K_any", 0x140);
+                put(k, where, pointer(VoidDataType.dataType), "statics");
+                put(k, started, IntegerDataType.dataType, "started");
+                if (started == 0xe0) put(k, 0xe4, IntegerDataType.dataType, "started2");
+                t = pointer(k);
+            }
             clearListing(at, at.add(7));
             createData(at, t);
             createLabel(at, l[2], true, SourceType.USER_DEFINED);
@@ -184,7 +197,7 @@ public class unmeta_ghidra extends GhidraScript {
             Address at = base.add(Long.parseLong(l[1]));
             Function f = funcs.getFunctionAt(at);
             if (f == null && funcs.getFunctionContaining(at) == null) f = funcs.createFunction(l[2] + "_" + l[1], at, new AddressSet(at, at), SourceType.USER_DEFINED);
-            if (f == null || f.getName().startsWith("m_") || f.getName().startsWith("same_")) return;
+            if (f == null || ours(f)) return;
             DataType any = pointer(VoidDataType.dataType);
             List<Variable> takes = new ArrayList<>();
             takes.add(new ParameterImpl("a", any, currentProgram));
@@ -199,7 +212,7 @@ public class unmeta_ghidra extends GhidraScript {
             if (f == null && funcs.getFunctionContaining(at) == null) f = funcs.createFunction("stop_" + l[1], at, new AddressSet(at, at), SourceType.USER_DEFINED);
             if (f == null) return;
             f.setNoReturn(true);
-            if (!f.getName().startsWith("m_") && !f.getName().startsWith("same_")) f.setName("stop_" + l[1], SourceType.USER_DEFINED);
+            if (!ours(f)) f.setName("stop_" + l[1], SourceType.USER_DEFINED);
         });
 
         // J = only jumps to that one, so it can have its name and everything

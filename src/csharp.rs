@@ -14,6 +14,10 @@ pub trait Names {
     /// (name, its type as a letter, class it's in, static)
     fn field(&self, i: u32) -> Option<(String, String, u32, bool)>;
     fn method(&self, i: u32) -> Option<Method>;
+    /// one with its <T>s filled in, and where its code is
+    fn generic(&self, i: u32) -> Option<(Method, u64)>;
+    /// type number 5 -> List<int>
+    fn type_name(&self, i: u32) -> Option<String>;
     fn param(&self, i: u32) -> Option<(String, String)>;
     fn class(&self, i: u32) -> Option<String>;
     fn text(&self, i: u32) -> Option<String>;
@@ -41,6 +45,8 @@ pub struct Method {
     pub open: bool,
     /// the property it belongs to, and if it's the one that sets it
     pub prop: Option<(String, bool)>,
+    /// List<int>, when its class has <T>s
+    pub of: Option<String>,
 }
 
 impl Method {
@@ -680,7 +686,18 @@ fn zero(x: &X) -> bool {
 
 /// il2cpp's own helpers. they never have a name
 fn helper(x: &X) -> bool {
-    matches!(x, X::Call(f, _) if name(f).is_some_and(|n| !["m_", "same_", "new_", "NEON_", "SUB", "ZEXT", "SEXT", "CONCAT", "Math"].iter().any(|p| n.starts_with(p))))
+    matches!(x, X::Call(f, _) if name(f).is_some_and(|n| !["m_", "generic_", "same_", "new_", "NEON_", "SUB", "ZEXT", "SEXT", "CONCAT", "Math"].iter().any(|p| n.starts_with(p))))
+}
+
+/// which method this calls. the ones with <T>s share their code, the last thing they get says which one it is. and the code has to be the same
+fn who(n: &dyn Names, f: &X, args: &[X]) -> Option<Method> {
+    let f = name(f)?;
+    if let Some(i) = id(f, "m_") {
+        return n.method(i);
+    }
+    let at = n.generic(id(f, "generic_")?)?.1;
+    let (m, code) = n.generic(id(name(bare_all(args.last()?))?, "gen_")?)?;
+    (code == at).then_some(m)
 }
 
 /// one that throws
@@ -868,11 +885,11 @@ impl Work<'_> {
         });
         change(b, &mut simpler);
         self.loops(b, false);
-        lists(b, &mut unasked);
+        lists(b, &mut |b| unasked(self.n, b));
         self.loops(b, true);
         // the loops want to see how it was before this
         lists(b, &mut |b| turned(b, true));
-        lists(b, &mut unasked);
+        lists(b, &mut |b| unasked(self.n, b));
         self.better_kinds(b);
         change(b, &mut |x| {
             // (int)x when x is one
@@ -1033,7 +1050,7 @@ impl Work<'_> {
         for (v, to) in &set {
             let [first @ X::Name(of), rest @ ..] = &to[..] else { continue };
             // these are always the same thing, so it can also be set twice
-            let one = ["cls_", "str_"].iter().any(|p| of.starts_with(p));
+            let one = ["cls_", "str_", "typ_", "gen_"].iter().any(|p| of.starts_with(p));
             if !rest.is_empty() && !(one && rest.iter().all(|x| x == first)) {
                 continue;
             }
@@ -1050,11 +1067,11 @@ impl Work<'_> {
     /// room for a thing, and its constructor on it: `new Thing(..)`. nobody else runs a constructor on something this fresh
     fn news(&mut self, b: &mut Vec<S>) {
         let mut made = vec![];
-        let mut unsure = false;
+        let (mut unsure, mut filled_in) = (false, false);
         change(b, &mut |x| {
             // a list's class and how many
             let X::Call(f, args) = x else { return };
-            if let ([X::Name(k), n, rest @ ..], true) = (&args[..], name(f).is_some_and(|f| !f.starts_with("m_") && !f.starts_with("same_"))) {
+            if let ([X::Name(k), n, rest @ ..], true) = (&args[..], name(f).is_some_and(|f| !["m_", "same_", "generic_"].iter().any(|p| f.starts_with(p)))) {
                 if k.starts_with("arr_") && rest.iter().all(junk) && self.kind(n).is_none_or(|k| k == "int" || k == "uint") {
                     *x = X::Call(Box::new(X::Name(format!("new_{k}"))), vec![bare(n).clone()]);
                 }
@@ -1073,18 +1090,20 @@ impl Work<'_> {
                 let room = if let X::Cast(_, a) = &**room { a } else { room };
                 let X::Call(_, args) = &**room else { continue };
                 let [X::Name(k), rest @ ..] = &args[..] else { continue };
-                let (Some(k), true) = (id(k, "cls_"), helper(room) && rest.iter().all(junk) && name(v).is_some_and(|v| self.kinds.contains_key(v))) else { continue };
+                let filled = id(k, "typ_").and_then(|i| self.n.type_name(i));
+                let (Some(k), true) = (id(k, "cls_").or(id(k, "typ_").filter(|_| filled.is_some())), helper(room) && rest.iter().all(junk) && name(v).is_some_and(|v| self.kinds.contains_key(v))) else { continue };
                 let v = (**v).clone();
                 // the first one who wants it
                 let Some(at) = (i..b.len()).find(|j| uses(&b[*j..=*j], &v) > 0) else { continue };
                 let S::Do(X::Call(f, args)) = &b[at] else { continue };
-                let Some(m) = name(f).and_then(|f| self.n.method(id(f, "m_")?)) else { continue };
+                let Some(m) = who(self.n, f, args) else { continue };
                 // a small constructor gets copied into whoever calls it, then only object's own one is left of it
-                let copied = if m.owner != k && self.n.is_object(m.owner) { self.n.empty_new(k) } else { None };
-                if !m.makes() || m.owner != k && copied.is_none() || args.len() != m.takes + 2 || (if let X::Cast(_, a) = &args[0] { a } else { &args[0] }) != &v || uses(&b[at..=at], &v) - args[1 + m.takes..].iter().filter(|x| **x == v).count() != 1 {
+                let copied = if filled.is_none() && m.owner != k && self.n.is_object(m.owner) { self.n.empty_new(k) } else { None };
+                if !m.makes() || (if filled.is_some() { m.of != filled } else { m.of.is_some() || m.owner != k && copied.is_none() }) || args.len() != m.takes + 2 || (if let X::Cast(_, a) = &args[0] { a } else { &args[0] }) != &v || uses(&b[at..=at], &v) - args[1 + m.takes..].iter().filter(|x| **x == v).count() != 1 {
                     continue;
                 }
-                let new = X::Call(Box::new(X::Name(format!("new_{k}"))), args[1..=m.takes].to_vec());
+                let new = X::Call(Box::new(X::Name(if filled.is_some() { format!("new_typ_{k}") } else { format!("new_{k}") })), args[1..=m.takes].to_vec());
+                filled_in |= filled.is_some();
                 if let Some(empty) = copied {
                     unsure |= !empty;
                     made.extend(name(&v).map(|v| (v.to_string(), k)));
@@ -1094,6 +1113,10 @@ impl Work<'_> {
                 b.remove(i);
             }
         });
+        if filled_in {
+            // now it's clear what those are
+            self.better_kinds(b);
+        }
         if unsure {
             self.odd("a constructor that isn't where they go");
         }
@@ -1245,11 +1268,12 @@ impl Work<'_> {
                 (items == "items").then_some(())?;
                 c_kind(self.kind(a)?.strip_prefix("A_")?.strip_suffix('*')?)?
             }
-            X::Call(f, _) => match name(f)? {
+            X::Call(f, args) => match name(f)? {
                 "Math.Max" => "int".into(),
                 f if f.starts_with("new_arr_a") => format!("A_{}*", &f[9..]),
+                f if f.starts_with("new_typ_") => format!("Y_{}*", &f[8..]),
                 f if f.starts_with("new_") => format!("T_{}*", &f[4..]),
-                n => c_kind(&self.n.method(id(n, "m_")?)?.back)?,
+                _ => c_kind(&who(self.n, f, args)?.back)?,
             },
             X::Bin("+" | "-" | "*" | "&", a, b) => {
                 let (a, b) = (self.kind(a), self.kind(b));
@@ -1372,6 +1396,8 @@ impl Work<'_> {
             ("uchar", 0) => Some("byte".into()),
             (_, 1) if base.starts_with("T_") => id(base, "T_").and_then(|i| self.n.class(i)),
             (_, 0) if base.starts_with("T_") => id(base, "T_").and_then(|i| self.n.class(i)),
+            (_, 1) if base.starts_with("Y_") => id(base, "Y_").and_then(|i| self.n.type_name(i)),
+            (_, 1) if base.starts_with("G_") => self.n.spell(&format!("g{}", &base[2..])),
             (_, 1) if base.starts_with("A_") => self.n.spell(&format!("a{}", &base[2..])),
             (_, 0) if BASE.contains(&base) && !base.starts_with("undefined") && !matches!(base, "code" | "void" | "STR") => Some(base.into()),
             _ => None,
@@ -1532,6 +1558,10 @@ impl Work<'_> {
                 if let Some(t) = id(n, "str_").and_then(|i| self.n.text(i)) {
                     return quote(&t);
                 }
+                if let Some(t) = id(n, "typ_").and_then(|i| self.n.type_name(i)) {
+                    self.odd("il2cpp's own calls");
+                    return format!("typeof({t})");
+                }
                 if let Some(c) = id(n, "cls_") {
                     self.odd("il2cpp's own calls");
                     return format!("typeof({})", self.short(c));
@@ -1617,6 +1647,9 @@ impl Work<'_> {
             }
             X::Call(f, args) => {
                 if let Some(new) = name(f).and_then(|f| f.strip_prefix("new_")) {
+                    if let Some(t) = id(new, "typ_").and_then(|i| self.n.type_name(i)) {
+                        return format!("new {t}({})", self.list(args, names));
+                    }
                     let Some(of) = new.strip_prefix("arr_a") else {
                         let class = new.parse().map_or("?".into(), |c| self.short(c));
                         return format!("new {class}({})", self.list(args, names));
@@ -1629,7 +1662,7 @@ impl Work<'_> {
                     };
                     return format!("new {kind}[{}]{}", self.list(args, names), "[]".repeat(deep));
                 }
-                let m = name(f).and_then(|n| id(n, "m_")).and_then(|i| self.n.method(i));
+                let m = who(self.n, f, args);
                 let Some(m) = m else {
                     if name(f).is_some_and(|n| n.starts_with("same_")) {
                         self.odd("calls to code that a few methods share");
@@ -1642,13 +1675,14 @@ impl Work<'_> {
                 }
                 if args.len() != m.takes + !m.fixed as usize + 1 {
                     self.odd("calls where it can't tell what goes in");
-                    return format!("{}.{}({})", self.short(m.owner), m.name, self.list(args, names));
+                    return format!("{}.{}({})", m.of.clone().unwrap_or_else(|| self.short(m.owner)), m.name, self.list(args, names));
                 }
                 let args = &args[..args.len() - 1];
                 let (of, args) = if m.fixed { (None, args) } else { (args.first(), &args[1.min(args.len())..]) };
                 let args: Vec<X> = args.iter().enumerate().map(|(i, x)| if m.kinds.get(i).is_some_and(|k| k == "f") { half(x) } else { x.clone() }).collect();
                 let args = &args[..];
                 let to = match of {
+                    None if m.of.is_some() => m.of.clone().unwrap_or_default() + ".",
                     None if m.owner == self.class => String::new(),
                     None => self.short(m.owner) + ".",
                     Some(X::Name(n)) if n == "this" => String::new(),
@@ -1700,11 +1734,11 @@ fn turned(b: &mut Vec<S>, any: bool) {
 }
 
 /// c# checks these by itself, but only drop the check when what's behind it really uses the thing
-fn unasked(b: &mut Vec<S>) {
+fn unasked(n: &dyn Names, b: &mut Vec<S>) {
     let mut i = 0;
     while i < b.len() {
         let gone = match &b[i] {
-            S::If(c, yes, no) if yes.len() == 1 && no.is_empty() && stops(&yes[0]) => implied(c, &b[i + 1..]),
+            S::If(c, yes, no) if yes.len() == 1 && no.is_empty() && stops(&yes[0]) => implied(n, c, &b[i + 1..]),
             _ => false,
         };
         if gone { drop(b.remove(i)) } else { i += 1 }
@@ -1760,7 +1794,7 @@ fn set_up(s: &S) -> bool {
             each_x(x, &mut |x| fine &= !matches!(x, X::Call(..)) && name(x).is_none_or(|_| *x == **k));
             fine
         });
-        return own && f.starts_with("started") && name(k).is_some_and(|n| n.starts_with("cls_")) && yes.len() == 1 && of(&yes[0]);
+        return own && f.starts_with("started") && name(k).is_some_and(|n| n.starts_with("cls_") || n.starts_with("typ_")) && yes.len() == 1 && of(&yes[0]);
     }
     if bits.is_some() {
         return false;
@@ -1807,12 +1841,12 @@ fn count(n: &str) -> Option<u64> {
 }
 
 /// `if (c) throw` that c# does without being asked: x is null and x.something comes right after, or i is outside of list and there's list[i]
-fn implied(c: &X, rest: &[S]) -> bool {
+fn implied(n: &dyn Names, c: &X, rest: &[S]) -> bool {
     match c {
         X::Bin("==", x, z) if zero(z) => surely(rest, x, &|y| match y {
             X::Dot(a, _) => a == x,
-            // x.Method()
-            X::Call(f, args) => name(f).is_some_and(|n| n.starts_with("m_")) && args.first().is_some_and(|a| *a == **x || matches!(a, X::Cast(k, a) if k.ends_with('*') && *a == *x)),
+            // x.Method(), a static one doesn't care
+            X::Call(f, args) => who(n, f, args).is_some_and(|m| !m.fixed) && args.first().is_some_and(|a| *a == **x || matches!(a, X::Cast(k, a) if k.ends_with('*') && *a == *x)),
             _ => false,
         }) == Sure::Yes,
         // `length < 5` and then list[4]
@@ -1917,6 +1951,10 @@ fn surely(b: &[S], of: &X, is: &dyn Fn(&X) -> bool) -> Sure {
         }
     }
     Sure::Later
+}
+
+fn bare_all(x: &X) -> &X {
+    if let X::Cast(_, x) = x { bare_all(x) } else { x }
 }
 
 fn bare(x: &X) -> &X {
@@ -2115,6 +2153,7 @@ fn c_kind(l: &str) -> Option<String> {
         'o' => "void*".into(),
         'c' => format!("T_{rest}*"),
         's' => format!("T_{rest}"),
+        'g' => format!("G_{rest}*"),
         'a' => format!("A_{rest}*"),
         _ => return None,
     })
