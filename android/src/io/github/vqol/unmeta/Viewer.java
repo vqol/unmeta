@@ -199,6 +199,9 @@ class Viewer {
         String why;
         boolean raw;
         Draw.Cam cam = Draw.Cam.START;
+        /** something to listen to, and how far it is */
+        boolean sound;
+        int at;
 
         int count() { return rows == null ? (b.length + 7) / 8 : rows.length; }
 
@@ -351,6 +354,7 @@ class Viewer {
             if (file != f) return;
             Doc d = read(f);
             solid(f, d);
+            d.sound = d.error == null && d.image == null && SoundView.is(f.getName());
             m.ui.post(() -> {
                 if (file != f || m.isDestroyed()) return;
                 doc = d;
@@ -371,12 +375,13 @@ class Viewer {
         LinearLayout v = m.col(0, 0, 0);
         String about = Main.size(file.length());
         if (d != null && d.b.length < file.length() && d.error == null) about += ", this is the first " + Main.size(d.b.length);
-        boolean solid = d != null && d.model != null && !d.raw;
-        if (d != null && d.rows == null && d.image == null && d.error == null && !solid) {
+        boolean solid = d != null && d.model != null && !d.raw, song = d != null && d.sound && !d.raw;
+        if (song) about = Main.size(file.length());
+        if (d != null && d.rows == null && d.image == null && d.error == null && !solid && !song) {
             about = file.getName().endsWith(".dex") ? new File(file + ".txt").exists() ? "The readable one is right next to it" : "Turn on readable code in settings to read this" : about + ", not text so it's raw bytes";
         }
         LinearLayout box = m.col(16, 6, 0);
-        View glass = d == null || solid || d.image != null || d.error != null ? null : m.icon(R.drawable.search, m.ink, "Find in here", () -> {
+        View glass = d == null || solid || song || d.image != null || d.error != null ? null : m.icon(R.drawable.search, m.ink, "Find in here", () -> {
             d.finding = !d.finding;
             if (!d.finding) d.hit = -1;
             showFile();
@@ -389,6 +394,13 @@ class Viewer {
             m.add(v, middle(m.text(d.error, 16, 450, m.dim)), 24);
         } else if (solid) {
             v.addView(model(d), new LinearLayout.LayoutParams(-1, 0, 1));
+        } else if (song) {
+            v.addView(new SoundView(m, file, d, why -> {
+                if (doc != d) return;
+                d.sound = false;
+                d.why = why;
+                showFile();
+            }), new LinearLayout.LayoutParams(-1, 0, 1));
         } else if (d.image != null) {
             ImageView i = new ImageView(m);
             i.setImageBitmap(d.image);
@@ -408,7 +420,7 @@ class Viewer {
             v.addView(list = list(rows), new LinearLayout.LayoutParams(-1, 0, 1));
             list.setSelection(d.spot);
         }
-        if (d != null && (d.model != null || d.why != null)) v.addView(about(d));
+        if (d != null && (d.model != null || d.sound || d.why != null)) v.addView(about(d));
         m.show(v, false);
         if (same) {   // still the same page, so don't slide it in again
             v.animate().cancel();
@@ -438,9 +450,9 @@ class Viewer {
     View about(Doc d) {
         LinearLayout l = m.line();
         l.setPadding(m.dp(20), m.dp(8), m.dp(16), m.dp(12));
-        l.addView(m.text(d.model != null ? d.model.about() : d.why, 13, 450, m.dim), m.rest(-2));
-        if (d.model == null) return l;
-        TextView b = (TextView) m.chip(d.raw ? "See it in 3d" : "What's in the file", false, () -> {
+        l.addView(m.text(d.model != null ? d.model.about() : d.sound ? "Stops when you leave this page" : d.why, 13, 450, m.dim), m.rest(-2));
+        if (d.model == null && !d.sound) return l;
+        TextView b = (TextView) m.chip(d.raw && d.sound ? "Listen to it" : d.raw ? "See it in 3d" : "What's in the file", false, () -> {
             d.raw = !d.raw;
             d.finding = false;
             d.hit = -1;
