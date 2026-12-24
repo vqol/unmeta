@@ -149,7 +149,7 @@ impl Work<'_> {
     }
 
     /// a variable of this method that nobody has the place of
-    fn var<'a>(&self, x: &'a X) -> Option<&'a str> {
+    pub(super) fn var<'a>(&self, x: &'a X) -> Option<&'a str> {
         name(x).filter(|v| self.kinds.contains_key(*v))
     }
 

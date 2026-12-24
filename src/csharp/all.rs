@@ -180,7 +180,47 @@ impl Run<'_> {
             }
         })
     }
+    /// `(&v[1].klass)` is 16 bytes into a new thing, when ghidra only knows that it's an object: (which one, its class, how far)
+    fn far(&mut self, x: &X) -> Option<(String, u32, u32)> {
+        let X::Dot(a, f) = x else { return None };
+        let (X::At(v, n), true) = (&**a, matches!(&f[..], "klass" | "monitor")) else { return None };
+        let k = id(self.kinds.get(name(v)?)?.strip_suffix('*')?, "T_")?;
+        let X::Num(n) = &**n else { return None };
+        let V::A(s, 0) = self.x(v).ok().filter(|_| self.n.is_object(k))? else { return None };
+        let which = match (id(&s, "made#"), id(&s, "new_#")) {
+            (Some(i), _) => i as usize,
+            (_, Some(i)) => *self.order.get(i as usize).or(self.built.get(i as usize))?,
+            _ => return None,
+        };
+        let k = self.made.get(which).copied().filter(|k| k & FILLED == 0)?;
+        Some((s, k, n.parse::<u32>().ok()?.checked_mul(16)? + if f == "monitor" { 8 } else { 0 }))
+    }
+    fn far_field(&self, (s, k, at): (String, u32, u32), size: u32) -> Result<P, No> {
+        self.n.field_at(k, at).filter(|f| f.1 == size).map(|f| P::In(s, format!("f_{}", f.0))).ok_or(No::Skip("memory after something"))
+    }
     fn place(&mut self, x: &X) -> Result<P, No> {
+        if let Some(at) = self.far(x) {
+            return self.far_field(at, 8);
+        }
+        if let X::Un("*", a) = x {
+            if let X::Cast(to, a) = &**a {
+                let (a, more) = match &**a {
+                    X::Bin("+", a, n) => (&**a, if let X::Num(n) = &**n { n.parse().unwrap_or(u32::MAX) } else { u32::MAX }),
+                    a => (a, 0),
+                };
+                if let X::Un("&", a) = bare_all(a) {
+                    if let Some((s, k, at)) = self.far(a) {
+                        let size = match to.trim_end_matches('*') {
+                            "bool" | "byte" | "sbyte" | "undefined1" => 1,
+                            "short" | "ushort" | "undefined2" => 2,
+                            "int" | "uint" | "float" | "undefined4" => 4,
+                            _ => 8,
+                        };
+                        return self.far_field((s, k, at.saturating_add(more)), size);
+                    }
+                }
+            }
+        }
         Ok(match x {
             X::Name(n) => P::Local(n.clone()),
             X::Un("*", a) => match self.x(a)? {
@@ -599,6 +639,21 @@ impl Run<'_> {
             me.made.len() - 1
         };
         let called = |me: &Self, i: usize| V::A(me.order.iter().position(|x| *x == i).map_or(format!("made#{i}"), |x| format!("new_#{x}")), 0);
+        if let Some((k, how)) = id(&n, "new_in_").and_then(|k| Some((k, self.n.starter(k)?))) {
+            let i = fresh(self, k);
+            self.built.push(i);
+            self.calls += 1;
+            self.said.push(format!("new {k}()"));
+            let it = format!("new_#{}", self.built.len() - 1);
+            for (f, x) in &how.sets {
+                let v = match name(x).and_then(|x| how.takes.iter().position(|t| t == x)) {
+                    Some(at) => all[at].clone(),
+                    None => self.x(x)?,
+                };
+                self.store(P::In(it.clone(), format!("f_{f}")), v)?;
+            }
+            return Ok(V::A(it, 0));
+        }
         if let Some(k) = id(&n, "new_").or_else(|| id(&n, "new_typ_").map(|k| k | FILLED)) {
             let i = fresh(self, k);
             self.built.push(i);

@@ -27,6 +27,7 @@ pub struct Linked<'a> {
     /// method -> its property, and if it's the one that sets it
     props: HashMap<u32, (String, bool)>,
     first_slot: OnceLock<Option<u64>>,
+    starters: OnceLock<HashMap<u32, csharp::Starter>>,
     list: OnceLock<Option<[u32; 3]>>,
     /// classes in il2cpp's own globals: where, which one
     basics: OnceLock<Vec<(u64, u32)>>,
@@ -140,7 +141,7 @@ pub fn link<'a>(e: &'a Elf, b: &'a [u8], s: &'a Solved) -> Result<Linked<'a>, St
     }
     let types = types_table(b, s);
     let generics = types.as_ref().and_then(|t| generics_table(b, t, methods.len() as u32, &code));
-    let mut me = Linked { e, b, s, methods, types, generics, outer, field_owner, props, first_slot: OnceLock::new(), list: OnceLock::new(), basics: OnceLock::new(), object: OnceLock::new(), first: OnceLock::new(), lays: OnceLock::new() };
+    let mut me = Linked { e, b, s, methods, types, generics, outer, field_owner, props, first_slot: OnceLock::new(), starters: OnceLock::new(), list: OnceLock::new(), basics: OnceLock::new(), object: OnceLock::new(), first: OnceLock::new(), lays: OnceLock::new() };
     me.share();
     Ok(me)
 }
@@ -307,8 +308,14 @@ impl csharp::Names for Linked<'_> {
             _ => self.def_of(self.types.as_ref()?, self.type_place(n)?),
         }
     }
+    fn starter(&self, class: u32) -> Option<&csharp::Starter> {
+        self.starters.get()?.get(&class)
+    }
     fn way(&self, p: u32) -> Option<&'static str> {
         self.way_of(self.s.row("parameters", p, ["type"])?[0])
+    }
+    fn is_public(&self, field: u32) -> bool {
+        self.s.row("fields", field, ["type"]).is_some_and(|r| self.bits(r[0]) & 7 == 6)
     }
     fn is_struct(&self, class: u32) -> bool {
         self.s.row("typeDefinitions", class, ["bits"]).is_some_and(|r| r[0] & 1 != 0)
@@ -376,7 +383,8 @@ impl csharp::Names for Linked<'_> {
             if self.is_object(b) && self.bits(up[0]) >> 16 & 0xff == 0x1c {
                 return true;
             }
-            match self.class_of(up[0]) {
+            // List<int> is a List too
+            match self.type_place(up[0]).and_then(|at| self.def_of(self.types.as_ref()?, at)) {
                 Some(p) if p == b => return true,
                 Some(p) => at = p,
                 None => return false,
@@ -839,6 +847,18 @@ impl Linked<'_> {
 
     /// a file for every class of these dlls, with the c# that ghidra's c turned into. (name, text), and (all c#, only partly, not at all)
     pub fn sources(&self, wanted: &dyn Fn(&str) -> bool, c: &HashMap<u32, String>) -> (Vec<(String, String)>, [usize; 3]) {
+        // constructors that take something, and which class is right under object
+        let mut makes: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
+        for (i, [name, owner, flags, takes]) in self.s.rows("methods", ["name", "owner", "flags", "paramCount"]).enumerate() {
+            if flags & 0x10 == 0 && self.s.string(name) == ".ctor" {
+                makes.entry(owner).or_default().push((i as u32, takes));
+            }
+        }
+        let small = makes.into_iter().filter_map(|(k, all)| match &all[..] {
+            [(m, 1..)] if csharp::Names::empty_new(self, k).is_some() => Some((k, csharp::starter(c.get(m)?, k, self)?)),
+            _ => None,
+        });
+        let _ = self.starters.set(small.collect());
         let (mut out, n) = (vec![], Cell::new([0; 3]));
         for [image, first, count] in self.s.rows("images", ["name", "types", "typeCount"]) {
             let dll = self.s.string(image);
