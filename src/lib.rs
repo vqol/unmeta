@@ -223,6 +223,8 @@ fn put_together(r: emu::Run, base: Option<&[u8]>, only: Option<u32>, verbose: bo
     // a small copy out of something that's there as a whole says nothing new, and by now the game can have something else in it.
     // not when it has the same start or end though, that can be one more layer
     let whole: Vec<(usize, usize)> = copies.iter().filter(|p| p.at > 0 && !p.soft && p.bytes != meta[p.at..p.at + p.bytes.len()]).map(|p| (p.at, p.at + p.bytes.len())).collect();
+    // where the header ends when it isn't at the very start but a few bytes in. it's the only thing the game reads from there
+    let mut top = None;
     for p in guesses.into_iter().chain(copies) {
         let (o, n) = (p.at, p.bytes.len());
         let changed = meta[o..].iter().zip(&p.bytes).filter(|(x, y)| x != y).count();
@@ -239,6 +241,9 @@ fn put_together(r: emu::Run, base: Option<&[u8]>, only: Option<u32>, verbose: bo
         }
         if whole.iter().any(|w| w.0 < o && o + n < w.1) {
             continue;
+        }
+        if !p.guess && changed > 0 && o <= 16 && o % 4 == 0 && n <= 0x4000 {
+            top = top.max(Some(o + n));
         }
         // the game already decrypted this in place, don't let a guess mess it up
         if p.guess && body[o..o + n] != meta[o..o + n] {
@@ -266,7 +271,19 @@ fn put_together(r: emu::Run, base: Option<&[u8]>, only: Option<u32>, verbose: bo
     if let Some(h) = header.as_ref().filter(|h| elf::u32at(h, 0) == layout::MAGIC) {
         body[..h.len()].copy_from_slice(h);
     }
-    match layout::solve(&body, header.as_deref(), &done, only) {
+    let mut solved = layout::solve(&body, header.as_deref(), &done, only);
+    if let (Err(_), None, Some(top)) = (&solved, &header, top) {
+        let done: Vec<_> = done.iter().filter(|d| d.0 >= top).copied().collect();
+        // what's between the header and the first section can be anything, but the header does say how big that one is
+        crate::also("looking for where the first part of the file starts");
+        let mut found = layout::starts(&body, top, &done).into_iter().map(|at| layout::solve_from(&body, Some(&body[..top]), &at, &done, only)).filter(|s| s.as_ref().is_ok_and(|s| s.failed.is_empty()));
+        solved = match (found.next(), found.next()) {
+            (Some(_), Some(_)) => Err("decrypted fine, but it can start in more than one place so I won't guess".into()),
+            (Some(s), None) => s,
+            _ => solved,
+        };
+    }
+    match solved {
         Ok(s) => {
             if verbose {
                 for (n, o, z) in &s.sections {

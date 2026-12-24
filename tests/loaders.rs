@@ -369,6 +369,27 @@ fn small_pieces_inside_a_section() {
     }
 }
 
+/// the header is a few bytes into the file, and there's something else between it and the first section
+#[test]
+fn header_further_in() {
+    std::thread::scope(|s| {
+        for v in ["24.4", "31", "35", "108"] {
+            s.spawn(move || {
+                for (gap, more) in [(0, ""), (12, ""), (4924, "nested"), (4924, "nested plain")] {
+                    let d = dir(&format!("further{v}_{gap}{}", more.replace(' ', "_")));
+                    let p = |n: &str| d.join(n).display().to_string();
+                    let (from, _) = made_up(&d, v);
+                    let how = more.split_whitespace().map(String::from);
+                    sh("python3", &[format!("{SRC}/fake/make.py"), from, d.display().to_string(), format!("behind={gap}")].into_iter().chain(how).collect::<Vec<_>>());
+                    for so in ["libO2.so", "libOs.so", "libO0.so"] {
+                        exact(unmeta(&p(so), &p("global-metadata.dat"), &p("out.dat")).map_err(|e| format!("v{v} {gap}{more} {so}: {e}")), &fs::read(p("want.dat")).unwrap());
+                    }
+                }
+            });
+        }
+    });
+}
+
 #[test]
 fn every_version() {
     let d = dir("versions");

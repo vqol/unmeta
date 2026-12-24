@@ -336,6 +336,7 @@ struct Search<'a> {
     t: Schema,
     pool: Vec<(usize, usize)>, // value, how many header slots hold it
     pieces: &'a [(usize, usize)],
+    spots: Option<&'a HashSet<usize>>,
     best: Option<Found>,
     cur: Layout,
     sizes: Sizes,
@@ -398,6 +399,9 @@ fn often_empty(s: &Sec) -> bool {
 impl Search<'_> {
     fn picks_at(&self, i: usize, at: usize, gap: usize, v: &mut Vec<Pick>) {
         let at = at + gap;
+        if self.spots.is_some_and(|s| !s.contains(&at)) {
+            return;
+        }
         for (size, &(sz, _)) in self.pool.iter().enumerate() {
             let end = at + sz;
             // decrypted pieces are exact, a section can't straddle one
@@ -735,6 +739,42 @@ pub fn unsupported(b: &[u8]) -> Option<u32> {
 /// b: full file w/ decrypted pieces patched in. header: decrypted header, slots in any order, or None if all we have
 /// is the file. only: the version, if somebody told us
 pub fn solve(b: &[u8], header: Option<&[u8]>, pieces: &[(usize, usize)], only: Option<u32>) -> Result<Solved, String> {
+    solve_from(b, header, &Start { at: header.map_or(0, |h| h.len()), spots: None }, pieces, only)
+}
+
+/// where the first section is. at = 0 when nobody knows the header either
+pub struct Start {
+    at: usize,
+    /// the only places where a section can be, if the header still says those
+    spots: Option<HashSet<usize>>,
+}
+
+/// where the first section could be, when there's something else behind the header. that one is always the string literals. it's
+/// close to the header, or it got decrypted, or it ends where the first decrypted piece starts
+pub fn starts(b: &[u8], top: usize, pieces: &[(usize, usize)]) -> Vec<Start> {
+    let first = pieces.iter().map(|p| p.0).min();
+    let sizes: HashSet<usize> = b[..top].chunks_exact(4).map(|c| u32at(c, 0) as usize).collect();
+    let mut v: Vec<usize> = schema::all().flat_map(|t| {
+        let s = t.secs[0].clone();
+        let ok = move |at: usize, n: usize| n > 0 && n % s.stride == 0 && at >= top && at % 4 == 0 && b.get(at..at + n).is_some_and(|b| check(&s, b, true));
+        sizes.iter().flat_map(|&n| first.and_then(|f| f.checked_sub(n)).into_iter().chain(first).chain((top..top + 64).step_by(4)).filter(|at| ok(*at, n)).collect::<Vec<_>>()).collect::<Vec<_>>()
+    }).collect();
+    v.sort();
+    v.dedup();
+    // whoever put something in front of the sections often leaves the offsets like they were, so all of them are off by the same
+    let mut fits: Vec<Start> = v.iter().filter(|_| pieces.iter().filter(|p| !v.contains(&p.0)).count() >= 2).flat_map(|&at| {
+        let sizes = &sizes;
+        sizes.iter().filter(move |w| **w <= at).map(move |w| at - w).filter(move |by| pieces.iter().all(|p| p.0.checked_sub(*by).is_some_and(|o| sizes.contains(&o))))
+            .map(move |by| Start { at, spots: Some(sizes.iter().map(|o| o + by).collect()) })
+    }).collect();
+    if fits.is_empty() {
+        fits = v.into_iter().map(|at| Start { at, spots: None }).collect();
+    }
+    fits
+}
+
+/// same, but the first section isn't right behind the header
+pub fn solve_from(b: &[u8], header: Option<&[u8]>, start: &Start, pieces: &[(usize, usize)], only: Option<u32>) -> Result<Solved, String> {
     if u32at(b, 0) == MAGIC {
         let slot = |i: usize| (u32at(b, 12 + i * 12) as usize, u32at(b, 16 + i * 12) as usize);
         let fine = schema::for_version(u32at(b, 4), slot).into_iter().filter_map(|t| Some(grade(b, &t, &read_header(b, &t)?)));
@@ -761,10 +801,10 @@ pub fn solve(b: &[u8], header: Option<&[u8]>, pieces: &[(usize, usize)], only: O
             pool.sort_by_key(|p| std::cmp::Reverse(p.0));
             let sizes = t.unknown_sizes();
             let mut s = Search {
-                b, pool, pieces, best: None, cur: vec![], sizes, nodes: 0, ticks: 0, verified: 0, cut: false, deepest: 0, alive: HashMap::new(),
+                b, pool, pieces, spots: start.spots.as_ref(), best: None, cur: vec![], sizes, nodes: 0, ticks: 0, verified: 0, cut: false, deepest: 0, alive: HashMap::new(),
                 picks: HashMap::new(), shapes: t.secs.iter().map(|s| shapes(s, &sizes)).collect(), needs: HashMap::new(), t: t.clone(),
             };
-            s.go(0, header.len());
+            s.go(0, if start.at > 0 { start.at } else { header.len() });
             // the memo looks further ahead than the search ever gets when nothing fits
             let deepest = s.deepest.max(s.alive.keys().map(|k| k.0).max().unwrap_or(0));
             (deepest, s.cut, s.best, s.t)
