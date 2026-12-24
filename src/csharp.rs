@@ -19,6 +19,10 @@ pub trait Names {
     fn spell(&self, letter: &str) -> Option<String>;
     /// is class a one of b's children, or their children?
     fn comes_from(&self, a: u32, b: u32) -> bool;
+    /// the field that's that far into one of these, and how many bytes it has. None when there's not exactly one
+    fn field_at(&self, class: u32, at: u32) -> Option<(u32, u32)>;
+    /// comes right from object, and `new Thing()` works without anything in there
+    fn empty_new(&self, class: u32) -> Option<bool>;
     /// the one that everything comes from
     fn is_object(&self, i: u32) -> bool;
 }
@@ -657,9 +661,23 @@ fn read(c: &str) -> Option<Parts> {
     }
     r.at -= 1;
     r.t[r.at] = T::One('{');
-    let b = r.body()?;
+    let mut b = r.body()?;
     if r.at != r.t.len() {
         return None;
+    }
+    // ghidra also calls something in the middle `this`. in c# that's always the one the method is on
+    let this = X::Name("this".into());
+    let mut set = false;
+    each(&b, &mut |x| set |= matches!(x, X::Bin(o, a, _) if power(o) == 1 && **a == this) || matches!(x, X::Un("&" | "++" | "--", a) | X::Post(a, _) if **a == this));
+    if let (Some(k), true) = (kinds.get("this").cloned(), set || !given.contains("this")) {
+        let other = X::Name("thisVar1".into());
+        change(&mut b, &mut |x| if *x == this { *x = other.clone() });
+        if given.contains("this") {
+            b.insert(0, S::Do(X::Bin("=", Box::new(other), Box::new(this))));
+        } else {
+            kinds.remove("this");
+        }
+        kinds.insert("thisVar1".into(), k);
     }
     Some((b, kinds, given))
 }
@@ -709,27 +727,16 @@ impl Work<'_> {
             b.retain(|s| !matches!(s, S::Label(l) if !left.contains(l)));
             b.retain(|s| !set_up(s));
         });
+        own(b);
         change(b, &mut simpler);
         self.points(b);
         self.copies(b);
-        lists(b, &mut |b| b.retain(|s| !set_up(s)));
-        // `if (x != null) { all of it } throw` is `if (x == null) throw; all of it`
         lists(b, &mut |b| {
-            for i in 0..b.len() {
-                let last = i + 2 == b.len() && stops(&b[i + 1]);
-                match &mut b[i] {
-                    S::If(X::Bin(o, x, z), yes, no) if last && no.is_empty() && *o == "!=" && zero(z) && matches!(yes.last(), Some(S::Return(_))) => {
-                        let throw = S::If(X::Bin("==", x.clone(), z.clone()), vec![b[i + 1].clone()], vec![]);
-                        let S::If(_, yes, _) = b.remove(i) else { unreachable!() };
-                        b.pop();
-                        b.push(throw);
-                        b.extend(yes);
-                        return;
-                    }
-                    _ => {}
-                }
-            }
+            b.retain(|s| !set_up(s));
+            // nothing left in there, and asking doesn't do anything either
+            b.retain(|s| !matches!(s, S::If(c, yes, no) if yes.is_empty() && no.is_empty() && quiet(c)));
         });
+        lists(b, &mut |b| turned(b, false));
         lists(b, &mut |b| {
             // else behind a throw isn't one
             let mut i = 0;
@@ -745,18 +752,11 @@ impl Work<'_> {
         });
         change(b, &mut simpler);
         self.loops(b, false);
-        lists(b, &mut |b| {
-            // c# checks these by itself, but only drop the check when what's behind it really uses the thing
-            let mut i = 0;
-            while i < b.len() {
-                let gone = match &b[i] {
-                    S::If(c, yes, no) if yes.len() == 1 && no.is_empty() && stops(&yes[0]) => implied(c, &b[i + 1..]),
-                    _ => false,
-                };
-                if gone { drop(b.remove(i)) } else { i += 1 }
-            }
-        });
+        lists(b, &mut unasked);
         self.loops(b, true);
+        // the loops want to see how it was before this
+        lists(b, &mut |b| turned(b, true));
+        lists(b, &mut unasked);
         self.better_kinds(b);
         change(b, &mut |x| {
             // (int)x when x is one
@@ -832,8 +832,13 @@ impl Work<'_> {
             }
         }
         for (v, to) in &set {
-            let [X::Name(of)] = &to[..] else { continue };
-            let fixed = ["cls_", "str_"].iter().any(|p| of.starts_with(p)) || self.given.contains(of) && !set.contains_key(of) && !never.contains(of);
+            let [first @ X::Name(of), rest @ ..] = &to[..] else { continue };
+            // these are always the same thing, so it can also be set twice
+            let one = ["cls_", "str_"].iter().any(|p| of.starts_with(p));
+            if !rest.is_empty() && !(one && rest.iter().all(|x| x == first)) {
+                continue;
+            }
+            let fixed = one || self.given.contains(of) && !set.contains_key(of) && !never.contains(of);
             if !fixed || never.contains(v) || !self.kinds.contains_key(v) || self.given.contains(v) {
                 continue;
             }
@@ -844,7 +849,9 @@ impl Work<'_> {
     }
 
     /// room for a thing, and its constructor on it: `new Thing(..)`. nobody else runs a constructor on something this fresh
-    fn news(&self, b: &mut Vec<S>) {
+    fn news(&mut self, b: &mut Vec<S>) {
+        let mut made = vec![];
+        let mut unsure = false;
         change(b, &mut |x| {
             // a list's class and how many
             let X::Call(f, args) = x else { return };
@@ -873,15 +880,83 @@ impl Work<'_> {
                 let Some(at) = (i..b.len()).find(|j| uses(&b[*j..=*j], &v) > 0) else { continue };
                 let S::Do(X::Call(f, args)) = &b[at] else { continue };
                 let Some(m) = name(f).and_then(|f| self.n.method(id(f, "m_")?)) else { continue };
-                if !m.makes() || m.owner != k || args.len() != m.takes + 2 || args[0] != v || uses(&b[at..=at], &v) - args[1 + m.takes..].iter().filter(|x| **x == v).count() != 1 {
+                // a small constructor gets copied into whoever calls it, then only object's own one is left of it
+                let copied = if m.owner != k && self.n.is_object(m.owner) { self.n.empty_new(k) } else { None };
+                if !m.makes() || m.owner != k && copied.is_none() || args.len() != m.takes + 2 || (if let X::Cast(_, a) = &args[0] { a } else { &args[0] }) != &v || uses(&b[at..=at], &v) - args[1 + m.takes..].iter().filter(|x| **x == v).count() != 1 {
                     continue;
                 }
                 let new = X::Call(Box::new(X::Name(format!("new_{k}"))), args[1..=m.takes].to_vec());
+                if let Some(empty) = copied {
+                    unsure |= !empty;
+                    made.extend(name(&v).map(|v| (v.to_string(), k)));
+                }
                 b[at] = S::Do(X::Bin("=", Box::new(v), Box::new(new)));
                 i -= 1;
                 b.remove(i);
             }
         });
+        if unsure {
+            self.odd("a constructor that isn't where they go");
+        }
+        for (v, k) in made {
+            self.inside(b, &v, k);
+        }
+    }
+
+    /// ghidra thinks it's an object and says "8 bytes, 2 objects after this one". say which field that is
+    fn inside(&mut self, b: &mut [S], v: &str, k: u32) {
+        if !self.kinds.get(v).and_then(|k| id(k.strip_suffix('*')?, "T_")).is_some_and(|k| self.n.is_object(k)) {
+            return;
+        }
+        let me = X::Name(v.into());
+        // an object is 16 bytes
+        let place = |x: &X| {
+            let X::Dot(a, f) = x else { return None };
+            let X::At(a, n) = &**a else { return None };
+            let X::Num(n) = &**n else { return None };
+            (**a == me).then_some(n.parse::<u32>().ok()?.checked_mul(16)? + match &f[..] {
+                "klass" => 0,
+                "monitor" => 8,
+                _ => return None,
+            })
+        };
+        let field = |at: u32, size: u32| self.n.field_at(k, at).filter(|f| f.1 == size).map(|f| X::Dot(Box::new(me.clone()), format!("f_{}", f.0)));
+        change(b, &mut |x| {
+            let new = match x {
+                X::Dot(..) => place(x).and_then(|at| field(at, 8)),
+                // *(undefined4 *)&v[1].klass  and  *(undefined4 *)((long)&v[1].klass + 4)
+                X::Un("*", a) => match &**a {
+                    X::Cast(to, a) => {
+                        let size = match &to[..] {
+                            "undefined1*" | "bool*" | "byte*" | "sbyte*" => 1,
+                            "undefined2*" | "short*" | "ushort*" => 2,
+                            "undefined4*" | "int*" | "uint*" | "float*" => 4,
+                            "undefined8*" | "long*" | "ulong*" | "double*" => 8,
+                            _ => return,
+                        };
+                        let (a, more) = match &**a {
+                            X::Bin("+", a, n) => match (&**a, &**n) {
+                                (X::Cast(_, a), X::Num(n)) => (a, n.parse::<u32>().ok()),
+                                _ => return,
+                            },
+                            _ => (a, Some(0)),
+                        };
+                        let (X::Un("&", a), Some(more)) = (&**a, more) else { return };
+                        place(a).and_then(|at| field(at.checked_add(more)?, size))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(new) = new {
+                *x = new;
+            }
+        });
+        let mut left = false;
+        each(b, &mut |x| left |= matches!(x, X::At(a, _) if **a == me));
+        if !left {
+            self.kinds.insert(v.into(), format!("T_{k}*"));
+        }
     }
 
     /// a constructor starts with another one: `: base(..)` or `: this(..)`. and with what its fields start with
@@ -1402,6 +1477,59 @@ impl Work<'_> {
             }
         }
     }
+}
+
+/// `if (x != null) { all of it } throw` is `if (x == null) throw; all of it; throw`, and that can have another one in it.
+/// any = also when it could get out of `all of it` at the end
+fn turned(b: &mut Vec<S>, any: bool) {
+    while let [.., S::If(X::Bin("!=", _, z), yes, no), end] = &b[..] {
+        let over = matches!(yes.last(), Some(S::Return(_) | S::Goto(_) | S::Break | S::Continue)) || yes.last().is_some_and(stops);
+        if !stops(end) || !no.is_empty() || !zero(z) || !any && !matches!(yes.last(), Some(S::Return(_))) {
+            break;
+        }
+        let (Some(end), Some(S::If(X::Bin(_, x, z), yes, _))) = (b.pop(), b.pop()) else { return };
+        b.push(S::If(X::Bin("==", x, z), vec![end.clone()], vec![]));
+        b.extend(yes);
+        if over {
+            break;
+        }
+        b.push(end);
+    }
+}
+
+/// c# checks these by itself, but only drop the check when what's behind it really uses the thing
+fn unasked(b: &mut Vec<S>) {
+    let mut i = 0;
+    while i < b.len() {
+        let gone = match &b[i] {
+            S::If(c, yes, no) if yes.len() == 1 && no.is_empty() && stops(&yes[0]) => implied(c, &b[i + 1..]),
+            _ => false,
+        };
+        if gone { drop(b.remove(i)) } else { i += 1 }
+    }
+}
+
+/// asking this changes nothing
+fn quiet(x: &X) -> bool {
+    let mut fine = true;
+    each_x(x, &mut |x| fine &= !matches!(x, X::Call(..) | X::Un("++" | "--", _) | X::Post(..)) && !matches!(x, X::Bin(o, ..) if power(o) == 1));
+    fine
+}
+
+/// what the feed says is il2cpp's own. c# does all of these by itself
+fn own(b: &mut Vec<S>) {
+    let is = |x: &X, p: &str| matches!(x, X::Call(f, _) if name(f).is_some_and(|n| n.starts_with(p)));
+    lists(b, &mut |b| b.retain(|s| !matches!(s, S::Do(x) if ["start_", "ready_", "barrier_"].iter().any(|p| is(x, p)))));
+    // this one also gives back what's in there
+    change(b, &mut |x| {
+        if is(x, "ready_") {
+            if let X::Call(_, args) = x {
+                if let [X::Un("&", what)] = &args[..] {
+                    *x = (**what).clone();
+                }
+            }
+        }
+    });
 }
 
 /// `if (!ready) { get everything this method needs; ready = true; }`, or `if (!Thing.started) start(Thing)`. c# does both by itself

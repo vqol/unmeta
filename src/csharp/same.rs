@@ -63,6 +63,12 @@ impl Names for Fake {
     fn is_object(&self, _: u32) -> bool {
         false
     }
+    fn field_at(&self, _: u32, _: u32) -> Option<(u32, u32)> {
+        None
+    }
+    fn empty_new(&self, _: u32) -> Option<bool> {
+        None
+    }
     fn text(&self, _: u32) -> Option<String> {
         None
     }

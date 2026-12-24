@@ -179,6 +179,19 @@ public class unmeta_ghidra extends GhidraScript {
         });
 
         want.addAll(after);
+        // W = one of il2cpp's own, and what it's for. ghidra can't see what they take by itself
+        each(feed, "W", l -> {
+            Address at = base.add(Long.parseLong(l[1]));
+            Function f = funcs.getFunctionAt(at);
+            if (f == null && funcs.getFunctionContaining(at) == null) f = funcs.createFunction(l[2] + "_" + l[1], at, new AddressSet(at, at), SourceType.USER_DEFINED);
+            if (f == null || f.getName().startsWith("m_") || f.getName().startsWith("same_")) return;
+            DataType any = pointer(VoidDataType.dataType);
+            List<Variable> takes = new ArrayList<>();
+            takes.add(new ParameterImpl("a", any, currentProgram));
+            if (l[2].equals("barrier")) takes.add(new ParameterImpl("b", any, currentProgram));
+            f.setName(l[2] + "_" + l[1], SourceType.USER_DEFINED);
+            f.updateFunction(null, new ReturnParameterImpl(l[2].equals("ready") || l[2].equals("make") ? any : VoidDataType.dataType, currentProgram), takes, Function.FunctionUpdateType.DYNAMIC_STORAGE_FORMAL_PARAMS, true, SourceType.USER_DEFINED);
+        });
         // N = never comes back
         each(feed, "N", l -> {
             Address at = base.add(Long.parseLong(l[1]));

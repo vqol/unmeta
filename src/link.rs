@@ -194,6 +194,32 @@ impl csharp::Names for Linked<'_> {
         }
         false
     }
+    fn field_at(&self, class: u32, at: u32) -> Option<(u32, u32)> {
+        let [first, n] = self.s.row("typeDefinitions", class, ["fields", "fieldCount"])?;
+        let o = follow(self.b, self.types.as_ref()?.offsets + class as u64 * 8)?;
+        let mut all = (0..n).filter_map(|k| {
+            let f = first.checked_add(k)?;
+            let [of] = self.s.row("fields", f, ["type"])?;
+            (self.bits(of) & 0x50 == 0 && self.b.get((o + k as u64 * 4) as usize..)?.len() >= 4 && u32at(self.b, (o + k as u64 * 4) as usize) == at).then(|| (f, self.letter(of)))
+        });
+        let (f, of) = all.next()?;
+        let size = match of.chars().next()? {
+            'b' | '1' | '2' => 1,
+            'h' | '3' | '4' => 2,
+            '5' | '6' | 'f' => 4,
+            's' | 'v' => return None,
+            _ => 8,
+        };
+        all.next().is_none().then_some((f, size))
+    }
+    fn empty_new(&self, class: u32) -> Option<bool> {
+        let [up] = self.s.row("typeDefinitions", class, ["parent"])?;
+        if self.bits(up) >> 16 & 0xff != 0x1c {
+            return None;
+        }
+        let mine = self.s.rows("methods", ["owner", "name", "paramCount", "flags"]).filter(|m| m[0] == class);
+        Some(mine.into_iter().any(|m| m[2] == 0 && m[3] & 0x10 == 0 && self.s.string(m[1]) == ".ctor"))
+    }
     fn is_object(&self, i: u32) -> bool {
         self.s.row("typeDefinitions", i, ["byval"]).is_some_and(|r| self.bits(r[0]) >> 16 & 0xff == 0x1c)
     }
@@ -761,6 +787,9 @@ impl Linked<'_> {
                 }
             }
         }
+        for (at, what) in self.helpers(started as u64, &stubs.iter().copied().collect()).into_iter().filter(|h| stops.binary_search(&h.0).is_err()) {
+            let _ = writeln!(out, "W\t{at}\t{what}");
+        }
         for at in stops {
             let _ = writeln!(out, "N\t{at}");
         }
@@ -846,6 +875,99 @@ impl Linked<'_> {
         let mut stops: Vec<u64> = stops.into_iter().collect();
         stops.sort_unstable();
         (stops, stubs)
+    }
+
+    /// il2cpp's own funcs that the code calls all the time. they don't have names, but how they get used gives them away:
+    /// start = gets a class right after asking if it's set up, ready = gets the place of a string or class, barrier = gets a place and what
+    /// was just written there (that's for cleaning up memory), make = what comes out of it goes right into a constructor
+    fn helpers(&self, started: u64, stubs: &HashMap<u64, u64>) -> Vec<(u64, &'static str)> {
+        /// what's in a register, as far as anybody can tell
+        #[derive(Clone, Copy, PartialEq)]
+        enum R {
+            Where(u64),
+            /// this much more than what was in a register at some point
+            More(u32, u64, u64),
+        }
+        const NAMES: [&str; 4] = ["start", "ready", "barrier", "make"];
+        let slots: HashSet<u64> = self.slots().into_iter().map(|s| s.0).collect();
+        let named: HashSet<u64> = self.methods.iter().flatten().copied().collect();
+        let makers: HashSet<u64> = self.s.rows("methods", ["name"]).zip(&self.methods).filter(|(r, _)| self.s.string(r[0]) == ".ctor").filter_map(|(_, at)| *at).collect();
+        let word = |a: u64| self.b.get(a as usize..a as usize + 4).map_or(0, |b| u32at(b, 0));
+        let mut votes: HashMap<u64, [u32; 5]> = HashMap::new();
+        for x in &self.e.exec {
+            let mut r: [Option<R>; 32] = [None; 32];
+            // where it wrote something last, what, and when
+            let mut wrote: Option<(R, Option<R>, u32, u64)> = None;
+            // who got called last, and what it gave back
+            let mut called: Option<(u64, R)> = None;
+            for at in (x.0.next_multiple_of(4)..x.1.min(self.b.len() as u64)).step_by(4) {
+                if named.contains(&at) {
+                    (r, wrote, called) = ([None; 32], None, None);
+                }
+                let w = word(at);
+                let (to, from, n) = ((w & 31) as usize, (w >> 5 & 31) as usize, (w >> 10 & 0xfff) as u64);
+                let now = |r: &[Option<R>; 32], i: usize| r[i].unwrap_or(R::More(i as u32, at, 0));
+                let plus = |r: R, n: u64| match r {
+                    R::Where(a) => R::Where(a.wrapping_add(n)),
+                    R::More(i, t, m) => R::More(i, t, m.wrapping_add(n)),
+                };
+                if w & 0x9f00_0000 == 0x9000_0000 {
+                    let far = ((w >> 5 & 0x7_ffff) << 2 | w >> 29 & 3) as i32;
+                    r[to] = Some(R::Where((at & !0xfff).wrapping_add_signed(((far << 11 >> 11) as i64) << 12)));
+                } else if w & 0xffc0_0000 == 0x9100_0000 {
+                    let v = now(&r, from);
+                    r[from] = Some(v);
+                    r[to] = Some(plus(v, n));
+                } else if w & 0xffc0_0000 == 0xf940_0000 {
+                    // the place of a slot is in another list most of the time
+                    r[to] = match r[from] {
+                        Some(R::Where(a)) => follow(self.b, a.wrapping_add(n * 8)).map(R::Where),
+                        _ => None,
+                    };
+                } else if w & 0xffe0_ffe0 == 0xaa00_03e0 {
+                    let m = (w >> 16 & 31) as usize;
+                    let v = now(&r, m);
+                    r[m] = Some(v);
+                    r[to] = Some(v);
+                } else if w & 0xffc0_0000 == 0xf900_0000 || w & 0xffe0_0c00 == 0xf800_0c00 {
+                    // str x, [y, 8]  and  str x, [y, 8]! which moves y too
+                    let moves = w >> 24 == 0xf8;
+                    let v = now(&r, from);
+                    let place = plus(v, if moves { ((w << 11) as i32 >> 23) as i64 as u64 } else { n * 8 });
+                    r[from] = Some(if moves { place } else { v });
+                    let what = now(&r, to);
+                    r[to] = Some(what);
+                    wrote = Some((place, Some(what), to as u32, at));
+                } else if let Step::Call(t) = step(w, at) {
+                    let t = stubs.get(&t).copied().unwrap_or(t);
+                    if let Some((h, _)) = called.filter(|c| makers.contains(&t) && r[0] == Some(c.1)) {
+                        votes.entry(h).or_default()[3] += 1;
+                    }
+                    let v = votes.entry(t).or_default();
+                    v[4] += 1;
+                    v[1] += matches!(r[0], Some(R::Where(a)) if slots.contains(&a)) as u32;
+                    // ldr w, [class, started]; cbnz w, over it; bl
+                    let asked = (1..=2).any(|k| word(at.wrapping_sub(k * 4)) >> 24 == 0x35) && (2..=6).any(|k| {
+                        let w = word(at.wrapping_sub(k * 4));
+                        w & 0xffc0_0000 == 0xb940_0000 && (w >> 10 & 0xfff) as u64 * 4 == started
+                    });
+                    v[0] += asked as u32;
+                    v[2] += wrote.is_some_and(|(place, what, reg, when)| at - when <= 24 && r[0] == Some(place) && (r[1] == what && what.is_some() || reg == 1 && r[1].is_none())) as u32;
+                    // whoever got called can change all of these
+                    r[..19].fill(None);
+                    wrote = None;
+                    r[0] = Some(R::More(32, at, 0));
+                    called = r[0].map(|r| (t, r));
+                } else if !matches!(step(w, at), Step::Jump(_) | Step::Maybe(_)) {
+                    r[to] = None;
+                }
+            }
+        }
+        // nearly always used like that, and not only a few times
+        votes.into_iter().filter(|v| !named.contains(&v.0)).filter_map(|(t, v)| {
+            let k = (0..4).max_by_key(|k| v[*k])?;
+            (v[k] >= 4 && v[k] as u64 * 100 >= v[4] as u64 * [90, 50, 50, 20][k]).then_some((t, NAMES[k]))
+        }).collect::<std::collections::BTreeMap<_, _>>().into_iter().collect()
     }
 
     /// what the script should call them
