@@ -8,6 +8,7 @@ mod inside;
 mod look;
 mod model;
 mod phone;
+mod sound;
 mod viewer;
 
 use eframe::egui::{self, pos2, vec2, Align, Color32, Layout, Rect, RichText, Sense, Ui};

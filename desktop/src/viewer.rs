@@ -2,6 +2,7 @@
 use crate::engine::size;
 use crate::look::{icon, mix, Look};
 use crate::model::{Beside, Model};
+use crate::sound::Sound;
 use eframe::egui::{self, pos2, vec2, Align, Color32, FontId, Layout, Rect, RichText, Sense, Ui};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
@@ -57,6 +58,7 @@ struct Doc {
     kind: Kind,
     /// a 3d file, or why it can't be shown
     model: Option<Result<Model, String>>,
+    sound: Option<Sound>,
     /// what's in the file instead of the model
     raw: bool,
     /// a match, and the row to scroll to because of it
@@ -280,7 +282,8 @@ impl Doc {
             _ => Kind::Hex,
         };
         let model = Model::new(name, &bytes, bytes.len() as u64 == total, beside);
-        Doc { name: name.into(), bytes, total, kind, model, raw: false, hit: None, jump: None, missed: false, hits: vec![] }
+        let sound = Sound::new(name, &bytes, bytes.len() as u64 == total, ctx);
+        Doc { name: name.into(), bytes, total, kind, model, sound, raw: false, hit: None, jump: None, missed: false, hits: vec![] }
     }
 
     fn row_at(&self, at: usize) -> usize {
@@ -326,6 +329,9 @@ impl Doc {
         if let (Some(Ok(m)), false) = (&self.model, self.raw) {
             return format!("3d  ·  {}", m.about());
         }
+        if let (Some(s), false) = (&self.sound, self.raw) {
+            return format!("Sound  ·  {}", s.about());
+        }
         match &self.kind {
             Kind::Image(t) => format!("Picture  ·  {} × {}", t.size()[0], t.size()[1]),
             Kind::Hex => "Raw bytes".into(),
@@ -342,6 +348,9 @@ impl Doc {
     fn show(&mut self, ui: &mut Ui, l: Look) {
         if let (Some(Ok(m)), false) = (&mut self.model, self.raw) {
             return m.show(ui, l);
+        }
+        if let (Some(s), false) = (&mut self.sound, self.raw) {
+            return s.show(ui, l);
         }
         if let Kind::Image(t) = &self.kind {
             // never blurry: a small one gets whole steps bigger, a big one only gets smaller
@@ -545,7 +554,7 @@ impl Viewer {
         };
         let has = |n: String| self.all.iter().any(|f| f.0 == n);
         let big = if t.total > t.bytes.len() as u64 { format!("{}, this is the first {}", size(t.total), size(t.bytes.len() as u64)) } else { size(t.total) };
-        let why = if let Some(Err(e)) = &t.model { e } else if !matches!(t.kind, Kind::Hex) || matches!((&t.model, t.raw), (Some(Ok(_)), false)) { "" } else if !t.name.ends_with(".dex") { "This isn't text, so these are its raw bytes" } else if has(format!("{}.txt", t.name)) { "The readable one is right next to it" } else { "Turn on readable code in settings to read this" };
+        let why = if let Some(Err(e)) = &t.model { e } else if !matches!(t.kind, Kind::Hex) || matches!((&t.model, t.raw), (Some(Ok(_)), false)) || t.sound.is_some() && !t.raw { "" } else if !t.name.ends_with(".dex") { "This isn't text, so these are its raw bytes" } else if has(format!("{}.txt", t.name)) { "The readable one is right next to it" } else { "Turn on readable code in settings to read this" };
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(l.text(&format!("{}  ·  {big}", t.kind()), 12.0).color(l.dim));
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -758,16 +767,25 @@ impl Viewer {
         if let Some(i) = close {
             self.close(i);
         }
-        let Some(t) = self.tabs.get(self.on) else { return };
+        // only the one that's open makes noise
+        for (_, t) in self.tabs.iter().enumerate().filter(|(i, _)| *i != self.on) {
+            t.sound.iter().for_each(Sound::pause);
+        }
+        let Some(t) = self.tabs.get_mut(self.on) else { return };
+        // broken ones only have their bytes to look at
+        if let Some(why) = t.sound.as_mut().and_then(Sound::broken) {
+            (t.sound, t.model) = (None, Some(Err(why)));
+        }
+        let song = t.sound.is_some();
         let solid = matches!(t.model, Some(Ok(_)));
-        let (picture, name) = (matches!(t.kind, Kind::Image(_)) || solid && !t.raw, t.name.clone());
+        let (picture, name) = (matches!(t.kind, Kind::Image(_)) || (solid || song) && !t.raw, t.name.clone());
         egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 0)).show(ui, |ui| ui.horizontal(|ui| {
             ui.set_height(38.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if solid {
+                if solid || song {
                     let t = &mut self.tabs[self.on];
-                    if l.quiet(ui, if t.raw { "See it in 3d" } else { "See what's in the file" }).clicked() {
+                    if l.quiet(ui, if t.raw && song { "Listen to it" } else if t.raw { "See it in 3d" } else { "See what's in the file" }).clicked() {
                         t.raw = !t.raw;
                     }
                 }
