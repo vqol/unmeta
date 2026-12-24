@@ -34,6 +34,8 @@ fn main() -> eframe::Result {
     }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../android/res/drawable-nodpi/mark.png")).unwrap_or_default();
     let view = egui::ViewportBuilder::default().with_title("unmeta").with_app_id("unmeta").with_inner_size([1120.0, 740.0]).with_min_inner_size([620.0, 480.0]).with_drag_and_drop(true).with_icon(icon);
+    // macs: no grey bar, the app goes all the way up and the three dots sit on it. does nothing anywhere else
+    let view = view.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions { viewport: view, ..Default::default() };
     // quit in the menu macs get from winit ends the program without asking anybody. without that menu cmd + q comes to us
@@ -44,6 +46,25 @@ fn main() -> eframe::Result {
         }));
     }
     eframe::run_native("unmeta", options, Box::new(|cc| Ok(Box::new(App::new(cc, args.iter().map(PathBuf::from).collect())))))
+}
+
+/// the room for the three dots on a mac. it does what the bar that's gone did: moves the window, and twice makes it big
+fn top(ctx: &egui::Context, color: Color32) {
+    // in full screen the dots are gone
+    if ctx.input(|i| i.viewport().fullscreen) == Some(true) {
+        return;
+    }
+    // the dots don't get bigger with cmd and +
+    let high = 28.0 / ctx.zoom_factor();
+    egui::TopBottomPanel::top("dots").exact_height(high).show_separator_line(false).frame(egui::Frame::new().fill(color)).show(ctx, |ui| {
+        let r = ui.interact(ui.max_rect(), ui.id().with("move"), Sense::click_and_drag());
+        if r.double_clicked() {
+            let big = ctx.input(|i| i.viewport().maximized) == Some(true);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!big));
+        } else if r.drag_started_by(egui::PointerButton::Primary) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+    });
 }
 
 /// what's remembered for next time
@@ -1187,6 +1208,9 @@ impl eframe::App for App {
         }
         let l = self.look;
         let fill = |x: i8, y: i8| egui::Frame::new().fill(l.bg).inner_margin(egui::Margin::symmetric(x, y));
+        if cfg!(target_os = "macos") {
+            top(ctx, l.bg);
+        }
         egui::SidePanel::left("side").exact_width(72.0).resizable(false).show_separator_line(false).frame(fill(8, 0)).show(ctx, |ui| self.side(ui));
         let run = self.engine.as_ref().filter(|_| self.page == Page::App).map(|e| e.now()).filter(|r| r.state(self.unlocking) == engine::State::Done);
         let edge = if run.is_some() { fill(8, 8) } else { fill(24, 0) };
@@ -1220,6 +1244,35 @@ impl eframe::App for App {
 mod tests {
     use super::*;
     use engine::State::*;
+
+    /// nobody can see a mac in the tests, but what the strip asks the window for can be checked
+    #[test]
+    fn the_strip_moves_the_window() {
+        let run = |full: bool, zoom: f32, events: Vec<Vec<egui::Event>>| {
+            let ctx = egui::Context::default();
+            ctx.set_zoom_factor(zoom);
+            let (mut said, mut left) = (vec![], 0.0);
+            for (n, events) in events.into_iter().enumerate() {
+                let mut i = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))), time: Some(n as f64 * 0.05), events, ..Default::default() };
+                i.viewports.entry(egui::ViewportId::ROOT).or_default().fullscreen = Some(full);
+                let out = ctx.run(i, |ctx| {
+                    top(ctx, Color32::BLACK);
+                    left = ctx.available_rect().top();
+                });
+                said.extend(out.viewport_output[&egui::ViewportId::ROOT].commands.clone());
+            }
+            (said, left)
+        };
+        let at = |y: f32| egui::Event::PointerMoved(pos2(300.0, y));
+        let press = |y: f32, pressed| egui::Event::PointerButton { pos: pos2(300.0, y), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let drag = |y: f32| vec![vec![at(y)], vec![at(y)], vec![press(y, true)], vec![at(y + 9.0)], vec![at(y + 12.0)]];
+        assert_eq!(run(false, 1.0, drag(10.0)), (vec![egui::ViewportCommand::StartDrag], 28.0));
+        assert_eq!(run(false, 1.0, drag(200.0)), (vec![], 28.0));
+        assert_eq!(run(true, 1.0, drag(10.0)), (vec![], 0.0));
+        let twice = vec![vec![at(10.0)], vec![at(10.0)], vec![press(10.0, true)], vec![press(10.0, false)], vec![press(10.0, true)], vec![press(10.0, false)]];
+        assert_eq!(run(false, 1.0, twice), (vec![egui::ViewportCommand::Maximized(true)], 28.0));
+        assert!((run(false, 2.0, vec![vec![], vec![]]).1 - 14.0).abs() < 0.6);
+    }
 
     #[test]
     fn dropping_only_where_it_works() {
