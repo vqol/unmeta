@@ -40,7 +40,7 @@ jobs:
             ~/.cargo/registry
             target
           key: ${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-apps
-      - run: sudo apt-get update && sudo apt-get install -y clang cmake
+      - run: sudo apt-get update && sudo apt-get install -y clang cmake libasound2-dev
       - run: cargo test --locked -p unmeta-desktop
       - run: android/test.sh
       - run: rustup target add aarch64-linux-android

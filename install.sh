@@ -34,13 +34,15 @@ basics() {
     local c missing= root= get
     for c in git curl tar make cc c++; do command -v $c >/dev/null || missing="$missing $c"; done
     libclang || missing="$missing libclang"
+    # so the window can play sounds
+    { command -v pkg-config >/dev/null && pkg-config --exists alsa; } || missing="$missing alsa"
     [ -n "$missing" ] || return 0
-    if command -v apt-get >/dev/null; then get="apt-get update -q && apt-get install -y -q git curl ca-certificates tar build-essential libclang-dev"
-    elif command -v dnf >/dev/null; then get="dnf install -y git curl tar make gcc gcc-c++ clang"
+    if command -v apt-get >/dev/null; then get="apt-get update -q && apt-get install -y -q git curl ca-certificates tar build-essential libclang-dev pkg-config libasound2-dev"
+    elif command -v dnf >/dev/null; then get="dnf install -y git curl tar make gcc gcc-c++ clang pkgconf-pkg-config alsa-lib-devel"
     elif command -v pacman >/dev/null; then 
         # a fresh one has no list of packages yet. an old list isn't touched, arch breaks when only some things get updated
-        get="ls /var/lib/pacman/sync/*.db >/dev/null 2>&1 || pacman -Sy; pacman -S --needed --noconfirm git curl tar base-devel clang"
-    elif command -v zypper >/dev/null; then get="zypper --non-interactive install git curl tar gzip make gcc gcc-c++ clang-devel"
+        get="ls /var/lib/pacman/sync/*.db >/dev/null 2>&1 || pacman -Sy; pacman -S --needed --noconfirm git curl tar base-devel clang alsa-lib"
+    elif command -v zypper >/dev/null; then get="zypper --non-interactive install git curl tar gzip make gcc gcc-c++ clang-devel pkg-config alsa-devel"
     else no "needs these, and doesn't know how to get them on this system:$missing"; fi
     echo "getting what's missing from your system:$missing"
     if [ "$(id -u)" != 0 ]; then

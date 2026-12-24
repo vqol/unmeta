@@ -62,6 +62,8 @@ jobs:
       - uses: actions/checkout@v7
       - if: runner.os == 'Windows' # so nobody has to install the visual c++ runtime
         run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+      - if: runner.os == 'Linux' # the window plays sounds
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - run: cargo build --release --locked -p unmeta -p unmeta-desktop
       - uses: actions/download-artifact@v8
         with:
