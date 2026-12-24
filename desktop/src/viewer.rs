@@ -288,11 +288,65 @@ fn own_code(all: &[(String, u64)], code: Code, read: &dyn Fn(usize) -> Option<St
         if package.is_empty() || !package.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) {
             return None;
         }
-        let dir = format!("source/java/{}", package.replace('.', "/"));
         // these two get made by a program
-        let made = |n: &str| ["R.java", "BuildConfig.java"].contains(&n);
-        all.iter().any(|f| f.0.strip_prefix(&dir).and_then(|n| n.strip_prefix('/')).is_some_and(|n| n.ends_with(".java") && !made(n.rsplit('/').next().unwrap_or(n)))).then_some(dir)
+        let made = |n: &str| ["R.java", "BuildConfig.java"].contains(&n.rsplit('/').next().unwrap_or(n));
+        let has = |dir: &str| all.iter().any(|f| f.0.strip_prefix(dir).is_some_and(|n| n.starts_with('/') && n.ends_with(".java") && !made(n)));
+        let dir = format!("source/java/{}", package.replace('.', "/"));
+        if has(&dir) {
+            return Some(dir);
+        }
+        // the id can be made up. where the screen is that opens first can't
+        let dir = format!("source/java/{}", first_screen(&text, package, &|class| all.iter().any(|f| f.0.strip_prefix("source/java/").and_then(|n| n.strip_suffix(".java")) == Some(class)))?);
+        has(&dir).then_some(dir)
     })
+}
+
+/// the folder of the screen an app starts with, or the one above when more of the app is in there. none when that screen is somebody else's
+fn first_screen(manifest: &str, package: &str, there: &dyn Fn(&str) -> bool) -> Option<String> {
+    let value = |tag: &str, name: &str| tag.split_once(&format!("android:{name}=\"")).and_then(|t| t.1.split_once('"')).map(|t| t.0.to_owned());
+    // ".Main" and "Main" are in the package, and that one was looked at already. a class in a class is in the same file
+    let folder = |class: &str| class.split('$').next().unwrap_or("").rsplit_once('.').map(|c| c.0.split('.').map(str::to_owned).collect::<Vec<_>>());
+    let (mut first, mut app): (Vec<String>, Option<String>) = (vec![], None);
+    for part in manifest.split('<') {
+        let (tag, _) = part.split_once('>').unwrap_or((part, ""));
+        match tag.split_whitespace().next() {
+            Some("application") => app = value(tag, "name"),
+            Some("activity") => first.push(value(tag, "name").unwrap_or_default()),
+            Some("activity-alias") => first.push(value(tag, "targetActivity").unwrap_or_default()),
+            Some("category") if value(tag, "name").as_deref() == Some("android.intent.category.LAUNCHER") => {
+                // marks the one it's in
+                if let Some(l) = first.last_mut().filter(|l| !l.starts_with('!')) {
+                    l.insert(0, '!');
+                }
+            }
+            _ => {}
+        }
+    }
+    let first: Vec<&str> = first.iter().filter_map(|f| f.strip_prefix('!')).collect();
+    if first.is_empty() || !first.iter().all(|f| there(&f.split('$').next().unwrap_or("").replace('.', "/"))) {
+        return None;
+    }
+    let mut dir = folder(first[0])?;
+    let same = |a: &[String], b: &[String]| a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    let id: Vec<String> = package.split('.').map(str::to_owned).collect();
+    let others = dir.first().is_some_and(|d| d == "android" || d == "androidx") || dir.first().is_some_and(|d| d == "com") && dir.get(1).is_some_and(|d| ["google", "facebook", "unity3d"].contains(&&d[..]));
+    if dir.len() < 2 || others && same(&dir, &id) < 3 {
+        return None;
+    }
+    // two starts have to agree
+    for f in &first[1..] {
+        let n = same(&dir, &folder(f)?);
+        (n >= 3 || n == dir.len()).then_some(())?;
+        dir.truncate(n);
+    }
+    // com.foo says nothing, everybody with a github page is in io.github
+    for o in [Some(id), app.as_deref().and_then(folder)].into_iter().flatten() {
+        let n = same(&dir, &o);
+        if n >= 3 {
+            dir.truncate(n);
+        }
+    }
+    Some(dir.join("/"))
 }
 
 /// more than one folder can be in the same row of the tree. is this one of them?
@@ -1116,6 +1170,20 @@ mod tests {
         assert_eq!(own(&java[..4], Code::Java, m), None);
         for m in ["", "<manifest >", "<manifest package=\"a..b\">", "<manifest package=\"../a\">", "<manifest package=\"\">", "<manifest a=\"1\"> package=\"a.b.c\""] {
             assert_eq!(own(&java, Code::Java, m), None, "{m}");
+        }
+        // the id of an app can be something else than where its code is. then the screen that opens first says it
+        let app = |id: &str, rest: &str| format!("<manifest package=\"{id}\">\n<application\n    android:icon=\"@x\"\n    android:name=\"com.foo.app.App\">\n<activity android:name=\"com.lib.Ad\">\n<meta-data android:name=\"x\" /></activity>{rest}</application>");
+        let first = |name: &str| format!("<activity\n    android:name=\"{name}\">\n<intent-filter><category android:name=\"android.intent.category.LAUNCHER\" /></intent-filter></activity>");
+        let java = ["AndroidManifest.xml", "source/java/a/b/c/R.java", "source/java/a/b/c/BuildConfig.java", "source/java/com/foo/app/ui/Main.java", "source/java/com/foo/app/App.java", "source/java/com/lib/Ad.java", "source/java/com/google/x/Main.java", "source/java/a/a.java", "source/java/a/b/c/ui/R.java"];
+        assert_eq!(own(&java, Code::Java, &app("a.b.c", &first("com.foo.app.ui.Main"))).as_deref(), Some("source/java/com/foo/app"));
+        assert_eq!(own(&java, Code::Java, &app("a.b.c", &first("com.foo.app.ui.Main").replace("com.foo.app.App", "x.App"))).as_deref(), Some("source/java/com/foo/app"));
+        assert_eq!(own(&java, Code::Java, &app("com.foo.app.debug", &first("com.foo.app.ui.Main$In"))).as_deref(), Some("source/java/com/foo/app"));
+        // only the icon has another name
+        let alias = "<activity-alias android:name=\"a.b.c.Icon\" android:targetActivity=\"com.foo.app.ui.Main\"><category android:name=\"android.intent.category.LAUNCHER\"/></activity-alias>";
+        assert_eq!(own(&java, Code::Java, &app("a.b.c", alias)).as_deref(), Some("source/java/com/foo/app"));
+        // somebody else's screen, one that isn't there, two that don't agree, no screen at all
+        for rest in [first("com.google.x.Main"), first("com.foo.app.ui.Gone"), first(".Main"), first("a.a"), first("..a"), first("com.foo.app.ui.Main") + &first("com.lib.Ad"), String::new()] {
+            assert_eq!(own(&java, Code::Java, &app("a.b.c", &rest)), None, "{rest}");
         }
         // java is never the code of a game
         for c in [Code::Unity, Code::Locked, Code::Other] {
