@@ -1,5 +1,5 @@
 //! the files that came out, like a code editor: a tree on the left, open files in tabs on the right. only for reading
-use crate::engine::size;
+use crate::engine::{size, Code};
 use crate::look::{icon, mix, Look};
 use crate::model::{Beside, Model};
 use crate::sound::Sound;
@@ -30,8 +30,11 @@ pub struct Viewer {
     all: Arc<Vec<(String, u64)>>,
     /// good places to start
     best: Vec<usize>,
-    /// it's a game and its own code stayed locked
-    no_code: bool,
+    code: Code,
+    /// the folder with the app's own code
+    main: Option<String>,
+    /// a folder to scroll the tree to
+    go: Option<String>,
     /// which tab got scrolled to, counted from 1
     shown: usize,
     /// tabs that are still being read
@@ -251,6 +254,56 @@ fn paint(s: &str, ext: &str) -> Vec<(usize, Ink)> {
         }
     }
     out
+}
+
+fn own_name(c: Code) -> &'static str {
+    if c == Code::Java { "App code" } else { "Game code" }
+}
+
+fn own_about(c: Code) -> &'static str {
+    if c == Code::Java { "what the people who made this app wrote themselves. the rest is mostly from others" } else { "what the people who made this game wrote themselves" }
+}
+
+/// the folder with the code people came for. only when it's sure, nothing marked beats the wrong one marked.
+/// read = the text of one of the files
+fn own_code(all: &[(String, u64)], code: Code, read: &dyn Fn(usize) -> Option<String>) -> Option<String> {
+    if code == Code::Unity {
+        // one folder for every dll. unity puts everything in this one, unless somebody split it up themselves
+        let dlls: HashSet<&str> = all.iter().filter(|f| f.0.ends_with(".cs")).filter_map(|f| Some(f.0.strip_prefix("source/csharp/")?.split_once('/')?.0)).collect();
+        return match dlls.iter().next() {
+            _ if dlls.contains("Assembly-CSharp") => Some("source/csharp/Assembly-CSharp".into()),
+            Some(d) if dlls.len() == 1 => Some(format!("source/csharp/{d}")),
+            Some(_) => Some("source/csharp".into()),
+            None => None,
+        };
+    }
+    if code != Code::Java {
+        return None; // the java in a game or a flutter app only starts it
+    }
+    all.iter().enumerate().filter(|f| f.1.0.rsplit('/').next() == Some("AndroidManifest.xml")).find_map(|(i, _)| {
+        let text = read(i)?;
+        let head = text.split_once("<manifest")?.1.split_once('>')?.0;
+        let package = head.split_once(" package=\"").or_else(|| head.split_once("\n    package=\""))?.1.split_once('"')?.0;
+        // it goes into a path, and it's from the app
+        if package.is_empty() || !package.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) {
+            return None;
+        }
+        let dir = format!("source/java/{}", package.replace('.', "/"));
+        // these two get made by a program
+        let made = |n: &str| ["R.java", "BuildConfig.java"].contains(&n);
+        all.iter().any(|f| f.0.strip_prefix(&dir).and_then(|n| n.strip_prefix('/')).is_some_and(|n| n.ends_with(".java") && !made(n.rsplit('/').next().unwrap_or(n)))).then_some(dir)
+    })
+}
+
+/// more than one folder can be in the same row of the tree. is this one of them?
+fn is_row_of(path: &str, name: &str, folder: &str) -> bool {
+    (path == folder || path.strip_prefix(folder).is_some_and(|r| r.starts_with('/'))) && path.len() - name.len() < folder.len()
+}
+
+/// when there's nothing in a folder but another folder, that one
+fn only_folder(all: &Dir, path: &str) -> Option<String> {
+    let d = path.split('/').try_fold(all, |d, p| d.dirs.get(p))?;
+    (d.files.is_empty() && d.dirs.len() == 1).then(|| format!("{path}/{}", d.dirs.keys().next().unwrap()))
 }
 
 /// which file "../pictures/a.png" is when that's in from. often it's a path on somebody's computer, then the name has to do,
@@ -482,18 +535,54 @@ impl Doc {
 
 impl Viewer {
     /// got = the names of the ones that were locked
-    pub fn new(root: PathBuf, all: Vec<(String, u64)>, got: &[String], no_code: bool, ctx: &egui::Context) -> Viewer {
+    pub fn new(root: PathBuf, all: Vec<(String, u64)>, got: &[String], code: Code, ctx: &egui::Context) -> Viewer {
         // "global-metadata.dat v31" is just the file
         let got: HashSet<String> = got.iter().map(|g| if g.starts_with("global-metadata.dat v") { "global-metadata.dat".into() } else { g.clone() }).collect();
-        let mut v = Viewer { root, got, tree: tree(all.iter().enumerate().map(|(i, f)| (i, &f.0[..]))), all: Arc::new(all), best: vec![], no_code, shown: 0, coming: vec![], open: HashSet::new(), filter: String::new(), rows: vec![], tabs: vec![], on: 0, find: String::new(), show_it: false, search: false };
+        let mut v = Viewer { root, got, tree: tree(all.iter().enumerate().map(|(i, f)| (i, &f.0[..]))), all: Arc::new(all), best: vec![], code, main: None, go: None, shown: 0, coming: vec![], open: HashSet::new(), filter: String::new(), rows: vec![], tabs: vec![], on: 0, find: String::new(), show_it: false, search: false };
         // start with something worth looking at
-        let first = v.all.iter().position(|f| f.0 == "dump.cs").or_else(|| v.all.iter().position(|f| v.unlocked(&f.0)));
+        v.main = own_code(&v.all, code, &|i| {
+            let mut s = String::new();
+            std::fs::File::open(v.root.join(&v.all[i].0)).ok()?.take(1 << 20).read_to_string(&mut s).ok()?;
+            Some(s)
+        });
+        if let Some(m) = v.main.clone() {
+            v.unfold(&m);
+            v.go = Some(m);
+        }
+        let first = v.all.iter().position(|f| f.0 == "dump.cs").filter(|_| v.main.is_none()).or_else(|| v.all.iter().position(|f| v.unlocked(&f.0)).filter(|_| v.main.is_none()));
         if let Some(i) = first {
             v.open(i, ctx);
         }
         v.best = v.good();
         v.refresh();
         v
+    }
+
+    /// is there a file that starts and ends like that?
+    pub fn has(&self, start: &str, end: &str) -> bool {
+        self.all.iter().any(|f| f.0.starts_with(start) && f.0.ends_with(end))
+    }
+
+    /// where a file with that name is. an apk can have one for every kind of phone, the 64 bit one's the one that counts
+    pub fn path_of(&self, name: &str) -> Option<PathBuf> {
+        let mut all = self.all.iter().filter(|f| f.0.rsplit('/').next() == Some(name)).peekable();
+        let first = *all.peek()?;
+        Some(self.root.join(&all.find(|f| f.0.contains("arm64")).unwrap_or(first).0))
+    }
+
+    pub fn open_file(&mut self, name: &str, ctx: &egui::Context) {
+        if let Some(i) = self.all.iter().position(|f| f.0 == name) {
+            self.open(i, ctx);
+            self.show_it = true;
+            self.refresh();
+        }
+    }
+
+    /// opens every folder on the way there, so it can be seen
+    fn unfold(&mut self, path: &str) {
+        for (at, _) in path.match_indices('/') {
+            self.open.insert(path[..at].into());
+        }
     }
 
     fn unlocked(&self, path: &str) -> bool {
@@ -513,10 +602,8 @@ impl Viewer {
 
     fn open(&mut self, i: usize, ctx: &egui::Context) {
         // its folders open too, so it's in the tree when the search is over
-        for (at, _) in self.all[i].0.match_indices('/') {
-            self.open.insert(self.all[i].0[..at].into());
-        }
         let (name, total) = self.all[i].clone();
+        self.unfold(&name);
         if let Some(on) = self.tabs.iter().position(|t| t.name == name) {
             self.on = on;
             return;
@@ -656,6 +743,9 @@ impl Viewer {
         let row_of = self.tabs.get(self.on).and_then(|t| self.rows.iter().position(|r| r.what.as_ref().is_ok_and(|f| self.all[*f].0 == t.name)));
         let here = row_of.and_then(|i| around(&self.rows, i));
         let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        if let Some(i) = self.go.take().and_then(|g| self.rows.iter().position(|r| r.what.as_ref().is_err_and(|p| is_row_of(p, &r.name, &g)))) {
+            area = area.vertical_scroll_offset((i as f32 * high - ui.available_height() / 2.0).max(0.0));
+        }
         if let (true, Some(i)) = (std::mem::take(&mut self.show_it), row_of) {
             area = area.vertical_scroll_offset((i as f32 * high - ui.available_height() / 2.0).max(0.0));
         }
@@ -675,11 +765,20 @@ impl Viewer {
                 }
                 let mut right = r.right() - 8.0;
                 let mut hint = row.name.clone();
+                let own = self.main.as_ref().filter(|m| row.what.as_ref().is_err_and(|p| is_row_of(p, &row.name, m)));
                 let (pic, tint) = match &row.what {
                     Err(path) => {
                         let open = !self.filter.trim().is_empty() || self.open.contains(path);
                         l.icon(ui, pos2(x + 5.5, mid), if open { icon::DOWN } else { icon::RIGHT }, 11.0, l.dim);
-                        (if open { icon::FOLDER_OPEN } else { icon::FOLDER }, l.dim)
+                        if let Some(m) = own {
+                            hint = format!("{m}\n{}", own_about(self.code));
+                            let g = ui.painter().layout_no_wrap(own_name(self.code).into(), l.bold_font(11.0), l.accent_text());
+                            let tag = Rect::from_min_max(pos2(right - g.size().x - 14.0, mid - 9.0), pos2(right, mid + 9.0));
+                            ui.painter().rect_filled(tag, l.round(9), mix(l.card, l.accent, if l.dark { 0.3 } else { 0.12 }));
+                            ui.painter().galley(tag.center() - g.size() / 2.0, g, l.ink);
+                            right = tag.left() - 4.0;
+                        }
+                        (if open { icon::FOLDER_OPEN } else { icon::FOLDER }, if own.is_some() { l.accent_text() } else { l.dim })
                     }
                     Ok(f) => {
                         let (name, bytes) = &self.all[*f];
@@ -732,7 +831,7 @@ impl Viewer {
                 "dump.cs" => 0,
                 _ if self.unlocked(n) => 1,
                 // none of that is the game's
-                _ if self.no_code && (last.ends_with(".java") || last.ends_with(".dex.txt")) => 9,
+                _ if matches!(self.code, Code::Locked | Code::Unity) && (last.ends_with(".java") || last.ends_with(".dex.txt")) => 9,
                 "AndroidManifest.xml" => 2,
                 "MainActivity.java" | "MainApplication.java" => 3,
                 "classes.dex.txt" => 4,
@@ -748,24 +847,25 @@ impl Viewer {
     /// nothing's open yet
     fn start(&mut self, ui: &mut Ui, l: Look) {
         let (all, wide) = (ui.available_rect_before_wrap(), 420.0f32.min(ui.available_width() - 32.0));
-        let high = self.best.len() as f32 * 44.0 + 120.0;
+        let high = (self.best.len() + self.main.is_some() as usize) as f32 * 44.0 + 120.0;
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_center_size(all.center(), vec2(wide, high))));
         ui.spacing_mut().item_spacing.y = 2.0;
-        ui.label(l.bold(if self.best.is_empty() { "Pick a file on the left" } else { "Good places to start" }, 16.0));
-        if self.no_code {
+        ui.label(l.bold(if self.best.is_empty() && self.main.is_none() { "Pick a file on the left" } else { "Good places to start" }, 16.0));
+        if self.code == Code::Locked {
             ui.label(l.text("The game's own code isn't in here, it's still locked", 13.0).color(l.dim));
         }
         ui.add_space(8.0);
         let mut click = None;
-        for &i in &self.best {
-            let name = &self.all[i].0;
-            let (dir, last) = name.rsplit_once('/').unwrap_or(("", name));
+        for i in self.main.iter().map(|_| None).chain(self.best.iter().map(|i| Some(*i))) {
+            // the folder comes first, with what it is as its name
+            let name = i.map_or_else(|| self.main.as_ref().unwrap(), |i| &self.all[i].0);
+            let (dir, last) = if i.is_none() { (&name[..], own_name(self.code)) } else { name.rsplit_once('/').unwrap_or(("", name)) };
             let (r, resp) = ui.allocate_exact_size(vec2(wide, 42.0), Sense::click());
             if resp.hovered() || resp.has_focus() {
                 ui.painter().rect_filled(r, l.round(12), l.high);
             }
             l.ring(&ui, r, &resp, l.round(12));
-            let (pic, c) = badge(name, l);
+            let (pic, c) = if i.is_none() { (icon::FOLDER_OPEN, l.accent_text()) } else { badge(name, l) };
             l.icon(&ui, pos2(r.left() + 20.0, r.center().y), pic, 20.0, c);
             let y = if dir.is_empty() { r.center().y } else { r.top() + 14.0 };
             ui.painter().text(pos2(r.left() + 40.0, y), egui::Align2::LEFT_CENTER, last, l.font(14.0), l.ink);
@@ -782,10 +882,26 @@ impl Viewer {
         let key = |k| ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, k));
         let say = format!("{}  find a file     {}  find in a file     {}  close a tab", key(egui::Key::P), key(egui::Key::F), key(egui::Key::W));
         ui.label(l.text(&say, 12.5).color(l.dim));
-        if let Some(i) = click {
-            self.open(i, ui.ctx());
-            self.show_it = true;
-            self.refresh();
+        match click {
+            Some(Some(i)) => {
+                self.open(i, ui.ctx());
+                self.show_it = true;
+                self.refresh();
+            }
+            Some(None) => {
+                let m = self.main.clone().unwrap();
+                self.unfold(&m);
+                // a folder with only one folder in it is the same row
+                let mut at = m;
+                while let Some(one) = only_folder(&self.tree, &at) {
+                    at = one;
+                }
+                self.open.insert(at.clone());
+                self.filter.clear();
+                self.go = Some(at);
+                self.refresh();
+            }
+            None => {}
         }
     }
 
@@ -982,12 +1098,36 @@ mod tests {
     #[test]
     fn java_isnt_the_code_of_a_locked_game() {
         let all = ["source/java/com/unity3d/player/UnityPlayerActivity.java", "source/java/a/MainActivity.java", "AndroidManifest.xml", "classes.dex.txt", "assets/open.json"];
-        let best = |no_code| {
-            let v = Viewer::new("nowhere".into(), all.map(|n| (n.into(), 1)).into(), &["assets/open.json".into()], no_code, &egui::Context::default());
+        let best = |code| {
+            let v = Viewer::new("nowhere".into(), all.map(|n| (n.into(), 1)).into(), &["assets/open.json".into()], code, &egui::Context::default());
             v.best.iter().map(|i| all[*i]).collect::<Vec<_>>()
         };
-        assert_eq!(best(true), ["assets/open.json", "AndroidManifest.xml"]);
-        assert_eq!(best(false).len(), 5);
+        assert_eq!(best(Code::Unity).len(), 2);
+        assert_eq!(best(Code::Locked), ["assets/open.json", "AndroidManifest.xml"]);
+        assert_eq!(best(Code::Java).len(), 5);
+    }
+
+    #[test]
+    fn finds_the_apps_own_code() {
+        let own = |names: &[&str], code, manifest: &str| own_code(&names.iter().map(|n| (n.to_string(), 1)).collect::<Vec<_>>(), code, &|_| Some(manifest.into()));
+        let java = ["AndroidManifest.xml", "source/java/a/b/c/R.java", "source/java/a/b/c/BuildConfig.java", "source/java/a/b/cd/X.java", "source/java/a/b/c/ui/Main.java"];
+        let m = "<?xml?>\n<manifest xmlns:android=\"x\"\n    package=\"a.b.c\">\n<application package=\"no\"/>";
+        assert_eq!(own(&java, Code::Java, m).as_deref(), Some("source/java/a/b/c"));
+        assert_eq!(own(&java[..4], Code::Java, m), None);
+        for m in ["", "<manifest >", "<manifest package=\"a..b\">", "<manifest package=\"../a\">", "<manifest package=\"\">", "<manifest a=\"1\"> package=\"a.b.c\""] {
+            assert_eq!(own(&java, Code::Java, m), None, "{m}");
+        }
+        // java is never the code of a game
+        for c in [Code::Unity, Code::Locked, Code::Other] {
+            assert_eq!(own(&java, c, m), None);
+        }
+        let cs = ["source/csharp/Assembly-CSharp/Player.cs", "source/csharp/Plugins/A/B.cs", "source/java/a/b/c/ui/Main.java"];
+        assert_eq!(own(&cs, Code::Unity, m).as_deref(), Some("source/csharp/Assembly-CSharp"));
+        assert_eq!(own(&cs[1..], Code::Unity, m).as_deref(), Some("source/csharp/Plugins"));
+        assert_eq!(own(&["source/csharp/A/1.cs", "source/csharp/B/1.cs"], Code::Unity, m).as_deref(), Some("source/csharp"));
+        // which row that is, when some folders are in one
+        assert!(is_row_of("source/csharp/A", "source/csharp/A", "source/csharp") && is_row_of("source/csharp/A", "A", "source/csharp/A") && is_row_of("s/A/B", "A/B", "s/A"));
+        assert!(!is_row_of("s/A/B", "B", "s/A") && !is_row_of("s/A", "A", "s/A/B") && !is_row_of("s/AB", "AB", "s/A"));
     }
 
     #[test]
@@ -996,7 +1136,7 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("a.txt"), "hello").unwrap();
         let ctx = egui::Context::default();
-        let mut v = Viewer::new(d.clone(), vec![("a.txt".into(), 5), ("gone.txt".into(), 5)], &[], false, &ctx);
+        let mut v = Viewer::new(d.clone(), vec![("a.txt".into(), 5), ("gone.txt".into(), 5)], &[], Code::Other, &ctx);
         v.open(0, &ctx);
         v.open(1, &ctx);
         let (tx, rx) = channel::<()>();

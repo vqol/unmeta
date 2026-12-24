@@ -651,11 +651,11 @@ impl App {
         let (l, ctx) = (self.look, ui.ctx().clone());
         if self.viewer.is_none() {
             let rx = self.coming.get_or_insert_with(|| {
-                let ((tx, rx), out, got, no_code, ctx) = (channel(), self.out.clone(), run.got.clone(), run.no_game_code(), ctx.clone());
+                let ((tx, rx), out, got, code, ctx) = (channel(), self.out.clone(), run.got.clone(), run.code(), ctx.clone());
                 std::thread::spawn(move || {
                     let (all, bad) = files_in(&out).map_or_else(|e| (vec![], format!("Couldn't list the files: {e}")), |a| (a, String::new()));
                     all.iter().for_each(|f| fonts::need(&ctx, f.0.as_bytes()));
-                    let _ = tx.send((all.iter().map(|f| f.1).sum(), Viewer::new(out, all, &got, no_code, &ctx), bad));
+                    let _ = tx.send((all.iter().map(|f| f.1).sum(), Viewer::new(out, all, &got, code, &ctx), bad));
                     ctx.request_repaint();
                 });
                 rx

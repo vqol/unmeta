@@ -187,6 +187,16 @@ impl Run {
             if source { " That's also why there are no .cs files. What's in source/java is only the part Unity adds to every game." } else { "" })
     }
 
+    /// what the code people came for would be, whether it's there or not
+    pub fn code(&self) -> Code {
+        match &self.made[..] {
+            _ if self.no_game_code() => Code::Locked,
+            _ if self.version.is_some() => Code::Unity,
+            "plain java / kotlin" => Code::Java,
+            _ => Code::Other,
+        }
+    }
+
     pub fn made(&self) -> String {
         sentence(&self.made).trim_end_matches('.').into()
     }
@@ -262,6 +272,15 @@ fn gently(exe: std::path::PathBuf) -> Command {
     let mut c = Command::new(nice);
     c.args(["-n", "10"]).arg(exe);
     c
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Code {
+    /// a unity game, and the file that says what's what in its code didn't open
+    Locked,
+    Unity,
+    Java,
+    Other,
 }
 
 /// dropping it stops it
