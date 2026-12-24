@@ -568,3 +568,21 @@ fn does_the_same_as_before() {
     println!("{ran} runs, {changed} changed");
     assert!(ran > 10_000 && changed > 1000);
 }
+
+/// `a = &this.x; *a = v; .. *a ..` with one `a` for several fields
+#[test]
+fn a_pointer_to_a_field_goes_away() {
+    let c = "\nvoid m_1(T_33 *this,void *method)\n\n{\n  T_31 **a;\n  T_31 *b;\n  \n  a = &this->f_153;\n  *a = (T_31 *)0x0;\n  barrier_1(a,0);\n  b = *a;\n  a = &this->f_157;\n  *a = b;\n  barrier_1(a,b);\n  if (*a != (T_31 *)0x0) {\n    this->f_167 = *a;\n  }\n  return;\n}\n";
+    let (mut b, kinds, given) = read(c).unwrap();
+    let mut w = Work { n: &Fake, kinds, odd: BTreeSet::new(), taken: HashSet::new(), class: 33, given, me: None };
+    w.clean(&mut b);
+    let out = text(&b, &w.kinds);
+    assert!(!out.contains('*') && !out.contains('&'), "{out}");
+    // the thing it's in is another one by then, so it has to stay
+    let c = "\nvoid m_1(T_33 *this,void *method)\n\n{\n  T_31 **a;\n  T_33 *b;\n  \n  b = this;\n  a = &b->f_153;\n  b = (T_33 *)m_7(this);\n  *a = (T_31 *)0x0;\n  a = &b->f_157;\n  *a = (T_31 *)0x0;\n  return;\n}\n";
+    let (mut b, kinds, given) = read(c).unwrap();
+    let mut w = Work { n: &Fake, kinds, odd: BTreeSet::new(), taken: HashSet::new(), class: 33, given, me: None };
+    w.clean(&mut b);
+    let out = text(&b, &w.kinds);
+    assert!(out.contains("a = &b.field153;\nb = Type30.Method7(this);\n*a = null;"), "{out}");
+}

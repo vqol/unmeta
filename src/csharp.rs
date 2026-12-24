@@ -892,6 +892,7 @@ impl Work<'_> {
         self.little_ones(b);
         self.boxes(b);
         self.points(b);
+        self.pointers(b);
         self.carry(b);
         self.copies(b);
         self.last_ones(b);
@@ -950,6 +951,73 @@ impl Work<'_> {
         lists(b, &mut |b| b.iter_mut().for_each(shorter));
         if b.last() == Some(&S::Return(None)) {
             b.pop();
+        }
+    }
+
+    /// `p = &a.x; *p = 5; use(*p)` is `a.x = 5; use(a.x)`, til p or a is something else. ghidra has one p for lots of fields
+    fn pointers(&self, b: &mut Vec<S>) {
+        // what it's in, as long as finding it again always gives the same thing
+        fn from<'a>(x: &'a X, all: &mut Vec<&'a X>) -> bool {
+            match x {
+                X::Name(n) => { all.push(x); !helper(x) && !n.starts_with("m_") }
+                X::Dot(a, l) => l == "statics" && name(a).is_some_and(|n| n.starts_with("cls_")) || l == "items" && from(a, all),
+                X::Num(_) => true,
+                X::Cast(_, a) => from(a, all),
+                _ => false,
+            }
+        }
+        fn steady(x: &X) -> Option<Vec<&X>> {
+            let mut all = vec![];
+            match x {
+                X::Dot(a, _) => from(a, &mut all),
+                X::At(a, i) => from(a, &mut all) && from(i, &mut all),
+                _ => false,
+            }.then_some(all)
+        }
+        let to = |s: &S| match s {
+            S::Do(X::Bin("=", p, x)) => match (&**p, &**x) {
+                (X::Name(p), X::Un("&", of)) => {
+                    let k = self.kinds.get(p)?.strip_suffix('*')?;
+                    (k.ends_with('*') || self.kind(of).as_deref() == Some(k)).then(|| (p.clone(), (**of).clone()))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let mut shared = vec![];
+        each(b, &mut |x| if let X::Un("&", a) = x { shared.push((**a).clone()) });
+        let mut all = HashSet::new();
+        lists(b, &mut |b| for i in 0..b.len() {
+            let Some((p, of)) = to(&b[i]) else { continue };
+            let me = X::Name(p.clone());
+            let Some(names) = steady(&of).filter(|all| !all.iter().any(|x| **x == me || shared.contains(x))) else { continue };
+            if shared.contains(&me) {
+                continue;
+            }
+            all.insert(p);
+            let there = X::Un("*", Box::new(me.clone()));
+            for s in &mut b[i + 1..] {
+                let s = std::slice::from_mut(s);
+                let mut stop = false;
+                lists_ref(s, &mut |s| stop |= matches!(s, S::Label(_) | S::Case(_)));
+                each(s, &mut |x| stop |= match x {
+                    X::Bin(o, a, _) if power(o) == 1 => **a == me || names.contains(&&**a),
+                    X::Un("++" | "--", a) | X::Post(a, _) => **a == me || names.contains(&&**a),
+                    _ => false,
+                });
+                if stop {
+                    break;
+                }
+                change(s, &mut |x| if *x == there { *x = of.clone() });
+            }
+        });
+        for p in all {
+            let me = X::Name(p.clone());
+            let mut sets = 0;
+            lists_ref(b, &mut |s| sets += to(s).is_some_and(|(v, of)| v == p && steady(&of).is_some()) as usize);
+            if sets == uses(b, &me) {
+                lists(b, &mut |b| b.retain(|s| to(s).is_none_or(|(v, _)| v != p)));
+            }
         }
     }
 
