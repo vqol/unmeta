@@ -3,6 +3,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
+mod calls;
 mod loops;
 #[cfg(test)]
 mod all;
@@ -16,6 +17,24 @@ pub trait Names {
     fn method(&self, i: u32) -> Option<Method>;
     /// one with its <T>s filled in, and where its code is
     fn generic(&self, i: u32) -> Option<(Method, u64)>;
+    /// what's in slot 3 of a class: v_12. the class is T_5, Y_5 = type 5 or G_5 = the type at 5
+    fn slot(&self, class: &str, slot: u32) -> Option<String>;
+    /// (its slot, its class, is that an interface). the metadata says so
+    #[cfg(test)]
+    fn slot_of(&self, _: u32) -> Option<(u32, u32, bool)> {
+        None
+    }
+    /// T_5 or Y_5: which class
+    #[cfg(test)]
+    fn class_in(&self, _: &str) -> Option<u32> {
+        None
+    }
+    /// where in il2cpp's class the slots start
+    fn first_slot(&self) -> Option<u64>;
+    /// method 5 of the type at 12, with its <T>s filled in
+    fn method_of(&self, i: u32, at: u64) -> Option<Method>;
+    /// cls_5 or typ_5
+    fn is_delegate(&self, class: &str) -> bool;
     /// type number 5 -> List<int>
     fn type_name(&self, i: u32) -> Option<String>;
     fn param(&self, i: u32) -> Option<(String, String)>;
@@ -688,7 +707,7 @@ fn zero(x: &X) -> bool {
 
 /// il2cpp's own helpers. they never have a name
 fn helper(x: &X) -> bool {
-    matches!(x, X::Call(f, _) if name(f).is_some_and(|n| !["m_", "generic_", "same_", "new_", "NEON_", "SUB", "ZEXT", "SEXT", "CONCAT", "Math"].iter().any(|p| n.starts_with(p))))
+    matches!(x, X::Call(f, _) if name(f).is_some_and(|n| !["m_", "v_", "generic_", "same_", "new_", "NEON_", "SUB", "ZEXT", "SEXT", "CONCAT", "Math"].iter().any(|p| n.starts_with(p))))
 }
 
 /// which method this calls. the ones with <T>s share their code, the last thing they get says which one it is. and the code has to be the same
@@ -696,6 +715,9 @@ fn who(n: &dyn Names, f: &X, args: &[X]) -> Option<Method> {
     let f = name(f)?;
     if let Some(i) = id(f, "m_") {
         return n.method(i);
+    }
+    if f.starts_with("v_") {
+        return calls::virt(n, f);
     }
     let at = n.generic(id(f, "generic_")?)?.1;
     let (m, code) = n.generic(id(name(bare_all(args.last()?))?, "gen_")?)?;
@@ -859,8 +881,13 @@ impl Work<'_> {
         });
         own(b);
         change(b, &mut simpler);
+        self.little_ones(b);
         self.points(b);
+        self.carry(b);
         self.copies(b);
+        self.last_ones(b);
+        self.interfaces(b);
+        self.virtuals(b);
         lists(b, &mut |b| {
             b.retain(|s| !set_up(s));
             // nothing left in there, and asking doesn't do anything either
@@ -871,6 +898,10 @@ impl Work<'_> {
         for (v, k) in all {
             self.before_cast(b, &v, k);
         }
+        lists(b, &mut |b| {
+            self.checked_casts(b);
+            b.retain(|s| !matches!(s, S::If(X::Num(_), yes, no) if yes.is_empty() && no.is_empty()));
+        });
         lists(b, &mut |b| turned(b, false));
         lists(b, &mut |b| {
             // else behind a throw isn't one
@@ -893,6 +924,7 @@ impl Work<'_> {
         lists(b, &mut |b| turned(b, true));
         lists(b, &mut |b| unasked(self.n, b));
         self.better_kinds(b);
+        self.bools(b);
         change(b, &mut |x| {
             // (int)x when x is one
             if let X::Cast(k, a) = x {
@@ -1308,6 +1340,8 @@ impl Work<'_> {
             }
             X::Call(f, args) => match name(f)? {
                 "Math.Max" => "int".into(),
+                f if f.starts_with("is_") => calls::wanted(args.get(1)?)?,
+                f if f.starts_with("swap_") => if let X::Un("&", to) = args.first()? { self.kind(to)? } else { return None },
                 f if f.starts_with("new_arr_a") => format!("A_{}*", &f[9..]),
                 f if f.starts_with("new_typ_") => format!("Y_{}*", &f[8..]),
                 f if f.starts_with("new_") => format!("T_{}*", &f[4..]),
@@ -1592,6 +1626,22 @@ impl Work<'_> {
         if self.taken.contains(&n) { format!("this.{n}") } else { n }
     }
 
+    /// a method nobody calls yet
+    fn method_name(&mut self, of: &X, m: &X, names: &HashMap<String, String>) -> Option<String> {
+        let m = name(bare_all(m))?;
+        let m = id(m, "mth_").and_then(|i| self.n.method(i)).or_else(|| Some(self.n.generic(id(m, "gen_")?)?.0))?;
+        let to = match of {
+            of if m.fixed => {
+                zero(of).then_some(())?;
+                if m.owner == self.class && m.of.is_none() { String::new() } else { m.of.clone().unwrap_or_else(|| self.short(m.owner)) + "." }
+            }
+            of if name(bare_all(of)) == Some("this") => String::new(),
+            of if zero(of) => return None,
+            of => self.x(of, 14, names) + ".",
+        };
+        Some(to + &m.name)
+    }
+
     fn short(&self, class: u32) -> String {
         self.n.class(class).unwrap_or_else(|| "?".into())
     }
@@ -1599,6 +1649,7 @@ impl Work<'_> {
     /// outer = how strong what's around it is, so it knows if it needs ( )
     fn x(&mut self, x: &X, outer: u8, names: &HashMap<String, String>) -> String {
         const TOP: u8 = 14;
+        let whole = x;
         match x {
             X::Name(n) => {
                 if let Some(n) = names.get(n) {
@@ -1696,6 +1747,15 @@ impl Work<'_> {
             }
             X::Call(f, args) => {
                 if let Some(new) = name(f).and_then(|f| f.strip_prefix("new_")) {
+                    let made;
+                    let mut args = args;
+                    // new Action(this, Method) is new Action(this.Method)
+                    if let ([of, m], true) = (&args[..], self.n.is_delegate(new)) {
+                        if let Some(m) = self.method_name(of, m, names) {
+                            made = vec![X::Text(m)];
+                            args = &made;
+                        }
+                    }
                     if let Some(t) = id(new, "typ_").and_then(|i| self.n.type_name(i)) {
                         return format!("new {t}({})", self.list(args, names));
                     }
@@ -1710,6 +1770,16 @@ impl Work<'_> {
                         return format!("{}({})", self.x(f, TOP, names), self.list(args, names));
                     };
                     return format!("new {kind}[{}]{}", self.list(args, names), "[]".repeat(deep));
+                }
+                if let (Some([x, k, ..]), Some(kind)) = (calls::own_call(whole, "is_"), args.get(1).and_then(calls::wanted)) {
+                    let _ = k;
+                    let s = format!("{} as {}", self.x(x, 9, names), self.spell(&kind));
+                    return if outer > 8 { format!("({s})") } else { s };
+                }
+                if let Some([X::Un("&", to), new, old]) = calls::own_call(whole, "swap_") {
+                    if matches!(&**to, X::Dot(_, f) if id(f, "f_").is_some()) {
+                        return format!("Interlocked.CompareExchange(ref {}, {}, {})", self.x(to, 0, names), self.x(new, 0, names), self.x(old, 0, names));
+                    }
                 }
                 let m = who(self.n, f, args);
                 let Some(m) = m else {

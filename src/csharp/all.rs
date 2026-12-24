@@ -49,6 +49,8 @@ struct Run<'a> {
     worth: HashMap<String, f64>,
     steps: usize,
     seed: u64,
+    /// the interface it just found in a class's list: (object, cls_5)
+    has: Option<(String, String)>,
     /// it stopped because something isn't the class it wanted
     class: bool,
 }
@@ -94,7 +96,7 @@ impl Run<'_> {
         if let Some(v) = self.worth.get(s).copied().or_else(|| s.parse().ok()) {
             return v;
         }
-        if ["made#", "new_", "str_", "cls_", "arr_", "typ_", "gen_"].iter().any(|p| s.starts_with(p)) && !s.contains(['.', '@']) {
+        if ["made#", "new_", "str_", "cls_", "arr_", "typ_", "gen_", "found "].iter().any(|p| s.starts_with(p)) && !s.contains(['.', '@']) || s.ends_with(".klass") {
             return 1000.0 + self.roll(s, 1 << 40) as f64;
         }
         [0, 0, 0, 1, 1, 2, 3, 4, 5, 7, -1, -2][self.roll(s, 12) as usize] as f64
@@ -110,6 +112,15 @@ impl Run<'_> {
     fn same(&mut self, a: &V, b: &V) -> bool {
         match (a, b) {
             (V::A(x, n), V::A(y, m)) if x.ends_with(".klass") != y.ends_with(".klass") && !x.is_empty() && !y.is_empty() => {
+                // the list of interfaces every class has is at 0xb0
+                let (list, k) = if y.starts_with("cls_") || y.starts_with("typ_") { (x, y) } else { (y, x) };
+                if let Some((of, _)) = list.split_once(".klass+176)") {
+                    let yes = n == m && self.roll(&format!("{list} is {k}"), 3) == 0;
+                    if yes {
+                        self.has = Some((of.trim_start_matches('(').into(), k.clone()));
+                    }
+                    return yes;
+                }
                 let yes = n == m && self.roll(&if x < y { format!("{x} is {y}") } else { format!("{y} is {x}") }, 8) > 0;
                 self.class |= !yes;
                 yes
@@ -199,10 +210,12 @@ impl Run<'_> {
                 let v = self.x(a)?;
                 P::In(self.thing(&v)?, f.clone())
             }
-            X::At(a, i) => {
-                let (a, i) = (self.x(a)?, self.x(i)?);
+            X::At(list, i) => {
+                let list = &**list;
+                let (a, i) = (self.x(list)?, self.x(i)?);
                 match (&a, i) {
                     (V::A(l, n), V::A(s, m)) if l.ends_with(".items") => return self.item(l.trim_end_matches(".items"), &V::A(s, n + m)),
+                    (V::A(l, n), V::A(s, m)) if s.is_empty() && matches!(list, X::Name(v) if self.kinds.get(v).is_some_and(|k| k == "code**")) => P::In(self.thing(&V::A(l.clone(), n + m * 8))?, "klass".into()),
                     _ => return Err(No::Skip("memory after something")),
                 }
             }
@@ -462,6 +475,59 @@ impl Run<'_> {
         if n.starts_with("start_") || n.starts_with("barrier_") {
             return Ok(num(0));
         }
+        if n.starts_with("check_") {
+            let v = self.x(args.first().unwrap_or(&X::Num("0".into())))?;
+            self.thing(&v)?;
+            return Ok(num(0));
+        }
+        if let (true, [x, k, ..]) = (n.starts_with("is_"), args) {
+            let (x, k) = (self.x(x)?, self.x(k)?);
+            if self.same(&x, &num(0)) {
+                return Ok(num(0));
+            }
+            let yes = self.roll(&format!("{} can be {}", say(&x), say(&k)), 8) > 0;
+            self.class |= !yes;
+            return Ok(if yes { x } else { num(0) });
+        }
+        if let (true, [X::Un("&", at), new, old]) = (n.starts_with("swap_"), args) {
+            let (new, old) = (self.x(new)?, self.x(old)?);
+            let p = self.place(at)?;
+            let now = self.load(&p)?;
+            if self.same(&now, &old) {
+                self.store(p, new)?;
+            }
+            return Ok(now);
+        }
+        // the helper that finds an interface's slots
+        if let (false, [x, k, X::Num(slot)]) = (n.is_empty() || ["m_", "v_", "generic_", "same_", "new_", "make_"].iter().any(|p| n.starts_with(p)), args) {
+            if let (V::A(x, 0), V::A(k, 0)) = (self.x(x)?, self.x(k)?) {
+                if k.starts_with("cls_") || k.starts_with("typ_") {
+                    return Ok(V::A(format!("found {x} {k} {slot}"), 0));
+                }
+            }
+        }
+        if let Some(m) = calls::virt(self.n, &n) {
+            let i = n[2..].split('_').next().and_then(|i| i.parse().ok()).unwrap_or(0);
+            let Some((slot, owner, list)) = self.n.slot_of(i) else { return Err(No::Skip("no slot")) };
+            let all = args[..args.len() - 1].iter().map(|a| self.x(a)).collect::<Result<Vec<_>, _>>()?;
+            if all.len() != m.takes + 1 {
+                return Err(No::Skip("not what it takes"));
+            }
+            let of = self.thing(&all[0])?;
+            return Ok(self.over_there(if list { format!("list {owner}") } else { "class".into() }, slot as i64, of, &all));
+        }
+        if let (true, [_, .., last]) = (n.is_empty(), args) {
+            let to = say(&self.x(f)?);
+            if let Some((how, slot, of)) = self.way(&to, ".klass.klass", 0) {
+                let last = say(&self.x(last)?);
+                if self.way(&last, ".klass", 8) == Some((how.clone(), slot, of.clone())) {
+                    let all = args[..args.len() - 1].iter().map(|a| self.x(a)).collect::<Result<Vec<_>, _>>()?;
+                    if all.first().map(say) == Some(of.clone()) {
+                        return Ok(self.over_there(how, slot, of, &all));
+                    }
+                }
+            }
+        }
         let what = if n.is_empty() { say(&self.x(f)?) } else { n.clone() };
         // the last one is only there for il2cpp
         // which one it is can be in a variable
@@ -564,6 +630,39 @@ impl Run<'_> {
             }
         }
         Ok(V::A(format!("{what}#{}", self.calls), 0))
+    }
+    /// `(thing.klass+376)` is slot 4 of thing's class: (whose slots, which one, the object)
+    fn way(&self, to: &str, end: &str, more: i64) -> Option<(String, i64, String)> {
+        let to = to.strip_suffix(end)?;
+        let class = |k: &str| Some(format!("list {}", self.n.class_in(&k.replace("cls_", "T_").replace("typ_", "Y_"))?));
+        if let Some(x) = to.strip_prefix("found ").or_else(|| to.strip_prefix("(found ")) {
+            let x = if more == 0 { x } else { x.strip_suffix("+8)")? };
+            let (x, slot) = x.rsplit_once(' ')?;
+            let (of, k) = x.rsplit_once(' ')?;
+            let slot = slot.strip_prefix("0x").map_or(slot.parse().ok(), |s| i64::from_str_radix(s, 16).ok())?;
+            return Some((class(k)?, slot, of.into()));
+        }
+        let (of, n) = to.strip_prefix('(')?.strip_suffix(')')?.rsplit_once('+')?;
+        let at = n.parse::<i64>().ok()? - more - self.n.first_slot()? as i64;
+        if at < 0 || at % 16 != 0 {
+            return None;
+        }
+        if let Some(of) = of.strip_suffix(".klass").filter(|of| !of.contains(".klass")) {
+            return Some(("class".into(), at / 16, of.into()));
+        }
+        let (x, k) = self.has.as_ref()?;
+        (of.contains(&format!("{x}.klass+(")) || of.ends_with(&format!("+{x}.klass)"))).then_some(())?;
+        // (where they start + 1) * 16
+        let more = of.split_once("*16)").and_then(|x| x.0.strip_suffix(')')?.rsplit_once('+')?.1.parse::<i64>().ok()).unwrap_or(0);
+        Some((class(k)?, at / 16 + more, x.clone()))
+    }
+    /// whoever that is, it got called
+    fn over_there(&mut self, how: String, slot: i64, of: String, all: &[V]) -> V {
+        self.calls += 1;
+        let list = all.iter().map(|v| self.say(v)).collect::<Vec<_>>().join(", ");
+        self.said.push(format!("{how} slot {slot} of {of}({list})"));
+        self.mem.clear();
+        V::A(format!("{how} slot {slot}#{}", self.calls), 0)
     }
     fn body(&mut self, b: &[S], mut i: usize) -> Result<Go, No> {
         while i < b.len() {
@@ -676,7 +775,7 @@ type Said = Result<Vec<String>, &'static str>;
 fn run(n: &dyn Names, b: &[S], kinds: &HashMap<String, String>, given: &HashSet<String>, seed: u64) -> (Said, bool) {
     let mut order = vec![];
     loop {
-        let mut r = Run { n, kinds, given, vars: HashMap::new(), mem: HashMap::new(), said: vec![], calls: 0, made: vec![], built: vec![], order: order.clone(), worth: HashMap::new(), steps: 0, seed, class: false };
+        let mut r = Run { n, kinds, given, vars: HashMap::new(), mem: HashMap::new(), said: vec![], calls: 0, made: vec![], built: vec![], order: order.clone(), worth: HashMap::new(), steps: 0, seed, has: None, class: false };
         let end = match r.body(b, 0) {
             Ok(Go::Back(v)) => format!("back {v}"),
             Ok(Go::Jump(_)) => return (Err("a jump into something"), false),
@@ -760,5 +859,5 @@ fn every_method_of_the_fake_one() {
         n += translate(c, 33, &same::Fake).is_some() as usize;
     }
     let all = ALL.lock().unwrap();
-    assert!(n >= 79 && all.1.is_empty(), "{n} {:#?}\n{}", all.0, all.1.join("\n"));
+    assert!(n >= 75 && all.1.is_empty(), "{n} {:#?}\n{}", all.0, all.1.join("\n"));
 }

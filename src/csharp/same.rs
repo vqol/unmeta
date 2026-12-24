@@ -66,6 +66,18 @@ impl Names for Fake {
     fn comes_from(&self, _: u32, _: u32) -> bool {
         false
     }
+    fn slot(&self, _: &str, _: u32) -> Option<String> {
+        None
+    }
+    fn first_slot(&self) -> Option<u64> {
+        None
+    }
+    fn method_of(&self, _: u32, _: u64) -> Option<Method> {
+        None
+    }
+    fn is_delegate(&self, _: &str) -> bool {
+        false
+    }
     fn is_error(&self, _: u32) -> bool {
         false
     }
