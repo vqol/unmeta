@@ -845,3 +845,19 @@ fn types_and_full_lists() {
         assert!(s.contains("InitializeArray") && !clean, "{of} {n}: {s}");
     }
 }
+
+#[test]
+fn where_the_statics_are() {
+    let say = |body: &str| {
+        let d = translate(&format!("int m_1(T_33 *this,int a,void *method)\n{{\n  S_33 *s;\n  S_33 *w;\n{body}\n}}\n"), 33, &Fake).unwrap();
+        d.body.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    // both ways in get it from the same place
+    let s = say("if (a == 1) { s = cls_33->statics; } else { m_81(&a,(void *)0x0); s = cls_33->statics; } s->f_160 = s->f_161 + a; return s->f_160;");
+    assert!(!s.contains("statics;") && !s.contains("S_33"), "{s}");
+    // it could be another one, or somebody else has it
+    let s = say("s = cls_33->statics; if (a == 1) { s = w; } return s->f_160;");
+    assert!(s.contains("S_33*"), "{s}");
+    let s = say("s = cls_33->statics; m_80(&s,(void *)0x0); return s->f_160;");
+    assert!(s.contains("S_33*"), "{s}");
+}

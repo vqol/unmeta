@@ -1003,6 +1003,7 @@ impl Work<'_> {
         self.little_ones(b);
         self.always_there(b);
         self.boxes(b);
+        self.statics(b);
         self.points(b);
         self.pointers(b);
         self.carry(b);
@@ -1068,6 +1069,39 @@ impl Work<'_> {
         lists(b, &mut |b| b.iter_mut().for_each(shorter));
         if b.last() == Some(&S::Return(None)) {
             b.pop();
+        }
+    }
+
+    /// `s = Vector3's statics; s.up` is `Vector3.up`. where a class keeps those never changes
+    fn statics(&self, b: &mut Vec<S>) {
+        let of = |x: &X| match bare_all(x) {
+            X::Dot(k, s) if s == "statics" => id(name(k)?, "cls_"),
+            _ => None,
+        };
+        // only when it's never anything else
+        let mut all: HashMap<String, Option<u32>> = HashMap::new();
+        let mut set: HashMap<String, usize> = HashMap::new();
+        each(b, &mut |x| match x {
+            X::Bin(o, a, to) if power(o) == 1 => if let Some(v) = name(a).filter(|v| self.kinds.contains_key(*v)) {
+                let k = of(to).filter(|k| *o == "=" && self.kinds[v] == format!("S_{k}*") && !self.given.contains(v));
+                all.entry(v.into()).and_modify(|was| if *was != k { *was = None }).or_insert(k);
+                *set.entry(v.into()).or_default() += 1;
+            },
+            X::Un("&" | "++" | "--", a) | X::Post(a, _) => if let Some(v) = name(a) {
+                all.insert(v.into(), None);
+            },
+            _ => {}
+        });
+        for (v, k) in all.into_iter().filter_map(|(v, k)| Some((X::Name(v), k?))) {
+            let whole = X::Dot(Box::new(X::Name(format!("cls_{k}"))), "statics".into());
+            change(b, &mut |x| if matches!(x, X::Dot(a, _) if **a == v) {
+                if let X::Dot(a, _) = x {
+                    **a = whole.clone();
+                }
+            });
+            if uses(b, &v) == name(&v).map_or(0, |v| set[v]) {
+                lists(b, &mut |b| b.retain(|s| !matches!(s, S::Do(X::Bin("=", a, _)) if **a == v)));
+            }
         }
     }
 

@@ -101,7 +101,7 @@ impl Run<'_> {
         if let Some(v) = self.worth.get(s).copied().or_else(|| s.parse().ok()) {
             return v;
         }
-        if ["made#", "new_", "str_", "cls_", "arr_", "typ_", "gen_", "hnd_", "fld_", "found "].iter().any(|p| s.starts_with(p)) && !s.contains(['.', '@']) || s.ends_with(".klass") || s.starts_with("box(") && s.ends_with(')') {
+        if ["made#", "new_", "str_", "cls_", "arr_", "typ_", "gen_", "hnd_", "fld_", "found "].iter().any(|p| s.starts_with(p)) && !s.contains(['.', '@']) || s.strip_suffix(".statics").is_some_and(|k| id(k, "cls_").is_some()) || s.ends_with(".klass") || s.starts_with("box(") && s.ends_with(')') {
             return 1000.0 + self.roll(s, 1 << 40) as f64;
         }
         // a List always has one
@@ -189,6 +189,8 @@ impl Run<'_> {
             P::In(a, _) if id(a, "hnd_").is_some() => V::A(a.clone(), 0),
             // nobody writes in a box
             P::In(a, f) if f == "boxed" || f.starts_with("boxed.") => V::A(format!("{a}.{f}"), 0),
+            // and where a class keeps its static ones
+            P::In(a, f) if f == "statics" && id(a, "cls_").is_some() => V::A(format!("{a}.{f}"), 0),
             P::In(a, f) if f == "field_0x40" && a.starts_with("cls_") => V::A(format!("{a}.field_0x40"), 0),
             P::In(a, f) => {
                 let k = format!("{a}.{f}");
