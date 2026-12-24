@@ -809,7 +809,8 @@ impl Linked<'_> {
         called.sort_unstable();
         called.dedup();
         // it doesn't when no way through it gets to a return. one of those can be why the next one doesn't
-        for _ in 0..6 {
+        // a real throw goes through a lot of them. every round finds at least one, so this ends
+        loop {
             let new: Vec<u64> = called.iter().copied().filter(|t| !stops.contains(t)).filter(|t| {
                 let (mut todo, mut seen) = (vec![*t], HashSet::new());
                 while let Some(mut a) = todo.pop() {

@@ -102,7 +102,11 @@ extern void *volatile text3, *volatile text4; extern Class *volatile counter_cla
 __attribute__((noinline)) void set_up(void *slot) { __asm__ volatile("" :: "r"(slot) : "memory"); }
 __attribute__((noinline)) void start_class(Class *k) { __asm__ volatile("" :: "r"(k) : "memory"); }
 __attribute__((noinline, noreturn)) void null_error(void) { __asm__ volatile("brk 1"); __builtin_unreachable(); }
-__attribute__((noinline, noreturn)) void range_error(void) { __asm__ volatile("brk 2"); __builtin_unreachable(); }
+__attribute__((noinline)) void throw0(void) { __asm__ volatile("brk 2"); }
+// real ones go through a lot of others before anything gets thrown, and none of them says it never comes back, not even to the compiler
+#define DEEPER(n, m) __attribute__((noinline)) void throw##n(void) { throw##m(); __asm__ volatile("nop"); }
+DEEPER(1, 0) DEEPER(2, 1) DEEPER(3, 2) DEEPER(4, 3) DEEPER(5, 4) DEEPER(6, 5) DEEPER(7, 6) DEEPER(8, 7) DEEPER(9, 8)
+__attribute__((noinline)) void range_error(void) { throw9(); __asm__ volatile("nop"); }
 static inline void check(void *p) { if (!p) null_error(); }
 static inline void inside(int i, u64 max) { if ((unsigned)i >= (unsigned)max) range_error(); }
 typedef struct Coin { HEAD int worth; struct Coin *next; char rare; Ints *marks; float weight; } Coin;

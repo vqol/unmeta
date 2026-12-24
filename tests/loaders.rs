@@ -798,6 +798,15 @@ fn slots_of_every_version() {
             let to = format!("all{i}");
             let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).args([p("game.so"), p("game.dat"), p(&to), "--source".into()]).env("GHIDRA_INSTALL_DIR", home).output().unwrap();
             assert!(o.status.success(), "{version} {o:?}");
+            if i == 0 {
+                // every one of these throws by calling the one before it
+                let feed = fs::read_to_string(d.join("feed.txt")).unwrap();
+                let names = Command::new("nm").arg(d.join("game.so")).output().map(|o| String::from_utf8(o.stdout).unwrap());
+                for l in names.unwrap().lines().filter(|l| l.contains(" throw") || l.ends_with(" range_error")) {
+                    let (at, name) = l.split_once(' ').unwrap();
+                    assert!(feed.contains(&format!("\nN\t{}\n", u64::from_str_radix(at, 16).unwrap())), "{version}: {name} never comes back");
+                }
+            }
             for f in fs::read_dir(format!("{SRC}/fake/csharp")).unwrap() {
                 let f = f.unwrap();
                 let got = plain(&d.join(&to).join("source/csharp/Assembly-CSharp/Fake/Space").join(f.file_name()));
