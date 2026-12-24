@@ -49,8 +49,8 @@ if gen:
     c.append('const struct inst *const insts[] = {' + ','.join(f'&inst{i}' for i in range(len(insts))) + '};')
     c.append('const int specs[][3] = {' + ','.join('{%d, %d, %d}' % (m, *(-1 if a == -1 else insts.index(a) for a in (x, y))) for m, x, y, _ in gen) + '};')
     # the first one is nothing. a row got one number more in v24.5
-    c.append('const fn generic_code[] = {0, ' + ','.join(f'(fn){f}' for *_, f in gen) + '}; const int generic_rows[][%d] = {' % (4 if V >= 27 else 3) + ','.join('{%d, %d, 0}' % (i, i + 1) for i in range(len(gen))) + '};')
-c.append(f'const u64 code_registration[] = {{0, 0, {f"{len(gen) + 1}, (u64)generic_code" if gen else "0, 0"}, {NA}, (u64)mods}}; const u64 metadata_registration[] = {{1, (u64)&gen, {f"{len(insts)}, (u64)insts, {len(gen)}, (u64)generic_rows" if gen else "1, (u64)&pair, 0, 0"}, 79, (u64)all, {f"{len(gen)}, (u64)specs" if gen else "0, 0"}, {NT}, (u64)offs, {NT}, (u64)sizes, {len(use)}, {"(u64)usages" if use else 0}}};')
+    c.append('const fn generic_code[] = {0, ' + ','.join(f'(fn){f}' for *_, f in gen if f) + '}; const int generic_rows[][%d] = {' % (4 if V >= 27 else 3) + ','.join('{%d, %d, 0}' % (i, k + 1) for k, i in enumerate(i for i, g in enumerate(gen) if g[3])) + '};')
+c.append(f'const u64 code_registration[] = {{0, 0, {f"{sum(g[3] is not None for g in gen) + 1}, (u64)generic_code" if gen else "0, 0"}, {NA}, (u64)mods}}; const u64 metadata_registration[] = {{1, (u64)&gen, {f"{len(insts)}, (u64)insts, {sum(g[3] is not None for g in gen)}, (u64)generic_rows" if gen else "1, (u64)&pair, 0, 0"}, 79, (u64)all, {f"{len(gen)}, (u64)specs" if gen else "0, 0"}, {NT}, (u64)offs, {NT}, (u64)sizes, {len(use)}, {"(u64)usages" if use else 0}}};')
 if how == 'late': c.append('__attribute__((constructor)) static void fill(void) { for (int i = 0; i < 3; i++) mods[i]->count ^= 0x5555; }')
 src = '\n'.join(c)
 if how == 'late': src = re.sub(r'(struct module mod\d = \{"[^"]*", )(\d+)', lambda m: m[1] + str(int(m[2]) ^ 0x5555), src)

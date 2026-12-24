@@ -100,7 +100,9 @@ method(W, 'Mix', COIN, 'c', COIN, True); method(W + 1, 'Sum', INT, 'n', INT, Tru
 # T is a different type for a class than for a method
 method(0, '.ctor', VOID); method(1, 'Put', VOID, 'a', 65); method(2, 'Get', 78, 'n', INT); method(100, 'Pick', 70, 'a', 70, True)
 # which one, what its class got, what it got, its code
-generic = [(100, -1, [COIN], 'pick_any'), (100, -1, [INT], 'pick_int'), (0, [INT, STR], -1, 'pair_new'), (1, [INT, STR], -1, 'pair_put'), (2, [INT, STR], -1, 'pair_get'), (100, -1, [STR], 'pick_any')]
+# every class shares the code that's there for object, those don't get a row of their own
+generic = [(100, -1, [COIN], None), (100, -1, [INT], 'pick_int'), (0, [INT, STR], -1, None), (1, [INT, STR], -1, None), (2, [INT, STR], -1, None), (100, -1, [STR], None),
+    (100, -1, [68], 'pick_any'), (0, [INT, 68], -1, 'pair_new'), (1, [INT, 68], -1, 'pair_put'), (2, [INT, 68], -1, 'pair_get'), (2, [68, 68], -1, 'pair_new')]
 names.update(Prop29='Worth', Prop30='Rare')
 for k, f in enumerate([('worth', INT), ('next', COIN), ('<Rare>k__BackingField', BOOL), ('marks', INTS), ('weight', FLOAT)]): field(180 + k, *f)
 for k, f in enumerate([('coins', COINS), ('best', COIN), ('note', STR), ('full', INT), ('empty', INT)]): field(185 + k, *f)

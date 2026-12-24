@@ -131,7 +131,9 @@ pub fn link<'a>(e: &'a Elf, b: &'a [u8], s: &'a Solved) -> Result<Linked<'a>, St
     }
     let types = types_table(b, s);
     let generics = types.as_ref().and_then(|t| generics_table(b, t, methods.len() as u32, &code));
-    Ok(Linked { e, b, s, methods, types, generics, outer, field_owner, props })
+    let mut me = Linked { e, b, s, methods, types, generics, outer, field_owner, props };
+    me.share();
+    Ok(me)
 }
 
 /// that one says which code belongs to which method. only believed when every row of it makes sense and there's only one list of code that fits
@@ -1236,6 +1238,67 @@ impl Linked<'_> {
             _ => "?".into(),
         };
         if bits & t.by_ref != 0 { format!("p{l}") } else { l }
+    }
+
+    /// il2cpp has one copy of the code for all classes: `Get<Thing>()` has no row, it uses the one of `Get<object>()`. same for enums
+    fn share(&mut self) {
+        let Some(g) = &self.generics else { return };
+        let mut all: HashMap<(u32, Vec<String>, Vec<String>), Option<u64>> = HashMap::new();
+        let key = |i: u32, exact: bool| {
+            let [m, a, b] = self.spec(i)?;
+            let of = |i: u32| if i == NONE { Some(vec![]) } else { Some(self.inst(i)).filter(|l| !l.is_empty())?.iter().map(|p| self.shared(*p, exact, 0)).collect() };
+            Some((m, of(a)?, of(b)?))
+        };
+        for (i, at) in &g.code {
+            if let Some(k) = key(*i, true) {
+                all.entry(k).and_modify(|old| *old = old.filter(|o| o == at)).or_insert(Some(*at));
+            }
+        }
+        let more: Vec<(u32, u64)> = (0..g.count as u32).filter(|i| !g.code.contains_key(i)).filter_map(|i| Some((i, (*all.get(&key(i, false)?)?)?))).collect();
+        if let Some(g) = &mut self.generics {
+            g.code.extend(more);
+        }
+    }
+
+    /// what a type counts as when code gets shared. exact = only if it's the one the code is made for
+    fn shared(&self, at: u64, exact: bool, deep: u32) -> Option<String> {
+        let t = self.types.as_ref().filter(|_| deep < 8)?;
+        let (data, bits) = (u64at(self.b, at as usize), u32at(self.b, at as usize + 8));
+        if bits & t.by_ref != 0 {
+            return None;
+        }
+        let object = || (!exact).then(|| "o".to_string());
+        Some(match bits >> 16 & 0xff {
+            0x1c => "o".into(),
+            0x0e | 0x14 | 0x1d => object()?,
+            k @ (0x02..=0x0d | 0x18 | 0x19) => format!("k{k}"),
+            0x11 | 0x12 => {
+                let [b, f, name] = self.s.row("typeDefinitions", data as u32, ["bits", "fields", "name"])?;
+                match b & 3 {
+                    0 | 2 => object()?,
+                    1 => format!("s{data}"),
+                    _ => {
+                        // there's one made up enum for every kind of number
+                        if exact && !matches!(&self.s.string(name)[..], "SByteEnum" | "ByteEnum" | "Int16Enum" | "UInt16Enum" | "Int32Enum" | "UInt32Enum" | "Int64Enum" | "UInt64Enum") {
+                            return None;
+                        }
+                        let of = self.type_place(self.s.row("fields", f, ["type"])?[0])?;
+                        format!("e{}", u32at(self.b, of as usize + 8) >> 16 & 0xff)
+                    }
+                }
+            }
+            0x15 => {
+                let d = self.def_of(t, at)?;
+                if self.s.row("typeDefinitions", d, ["bits"])?[0] & 1 == 0 {
+                    return object();
+                }
+                let of = follow(self.b, data.checked_sub(LOAD_BASE)?.checked_add(8)?).filter(|p| p + 16 <= self.b.len() as u64)?;
+                let (n, list) = (u32at(self.b, of as usize), follow(self.b, of + 8)?);
+                let all: Option<Vec<String>> = (0..n.min(64) as u64).map(|i| self.shared(follow(self.b, list + i * 8).filter(|p| p + 12 <= self.b.len() as u64)?, exact, deep + 1)).collect();
+                format!("s{d}<{}>", all?.join(","))
+            }
+            _ => return None,
+        })
     }
 
     /// is there still a T in it?
