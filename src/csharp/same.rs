@@ -38,9 +38,13 @@ enum No {
 
 pub struct Fake;
 impl Names for Fake {
+    fn list(&self) -> Option<[u32; 3]> {
+        Some([901, 902, 903])
+    }
     fn field(&self, i: u32) -> Option<(String, String, u32, bool)> {
         let of = match i {
-            154 | 165 | 175 => "a5",
+            154 | 165 | 175 | 901 => "a5",
+            904 => "as40",
             166 | 176 => "ac31",
             153 => "c31",
             157 | 167 | 177 => "c30",

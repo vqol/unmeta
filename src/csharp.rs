@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 mod calls;
+mod lists;
 mod loops;
 #[cfg(test)]
 mod all;
@@ -54,6 +55,10 @@ pub trait Names {
     fn comes_from(&self, a: u32, b: u32) -> bool;
     /// the field that's that far into one of these, and how many bytes it has. None when there's not exactly one
     fn field_at(&self, class: u32, at: u32) -> Option<(u32, u32)>;
+    /// the fields of a List: what's in it, how many, and how often it changed
+    fn list(&self) -> Option<[u32; 3]> {
+        None
+    }
     /// comes right from object, and `new Thing()` works without anything in there
     fn empty_new(&self, class: u32) -> Option<bool>;
     /// the one that everything comes from
@@ -898,6 +903,7 @@ impl Work<'_> {
         own(b);
         change(b, &mut simpler);
         self.little_ones(b);
+        self.always_there(b);
         self.boxes(b);
         self.points(b);
         self.pointers(b);
@@ -953,6 +959,7 @@ impl Work<'_> {
                 }
             }
         });
+        self.lists(b);
         lists(b, &mut bigger);
         self.news(b);
         self.once(b);
@@ -1434,7 +1441,7 @@ impl Work<'_> {
                     let filled = self.kind(a).and_then(|k| k.strip_prefix("G_")?.strip_suffix('*')?.parse().ok());
                     c_kind(&filled.and_then(|at| self.n.field_in(at, i)).or_else(|| Some(self.n.field(i)?.1))?)?
                 }
-                None if f == "Length" => "int".into(),
+                None if f == "Length" || f == "Count" => "int".into(),
                 None => return self.kind(a).filter(|_| false),
             },
             X::At(a, _) => {
@@ -1831,7 +1838,7 @@ impl Work<'_> {
             }
             X::Dot(a, f) => {
                 let Some((n, _, owner, fixed)) = id(f, "f_").and_then(|i| self.n.field(i)) else {
-                    if f != "Length" {
+                    if f != "Length" && f != "Count" {
                         self.odd("leftovers from the machine code");
                     }
                     return format!("{}.{f}", self.x(a, TOP, names));
@@ -1845,12 +1852,32 @@ impl Work<'_> {
                     }
                     self.odd("leftovers from the machine code");
                 }
+                if self.n.list().is_some_and(|l| l.iter().any(|i| id(f, "f_") == Some(*i))) {
+                    self.odd("the inside of a list");
+                }
                 if name(a) == Some("this") {
                     return self.mine(n);
                 }
                 format!("{}.{n}", self.x(a, TOP, names))
             }
             X::Call(f, args) => {
+                match (name(f), &args[..]) {
+                    (Some(lists::ADD), [l, v, ..]) => return format!("{}.Add({})", self.x(l, TOP, names), self.x(v, 0, names)),
+                    (Some(lists::MADE), [X::Text(k), all @ ..]) => {
+                        let k = self.n.spell(k).unwrap_or_else(|| {
+                            self.odd("a type nobody knows");
+                            "?".into()
+                        });
+                        let all: Vec<String> = all.chunks(2).map(|p| {
+                            let f = if let X::Num(f) = &p[0] { f.parse().ok().and_then(|f| self.n.field(f)) } else { None };
+                            let v = if f.as_ref().is_some_and(|f| f.1 == "f") { half(&p[1]) } else { p[1].clone() };
+                            format!("{} = {}", f.map_or("?".into(), |f| f.0), self.x(&v, 1, names))
+                        }).collect();
+                        return format!("new {k} {{ {} }}", all.join(", "));
+                    }
+                    (Some(lists::CLEAR), [l, ..]) => return format!("{}.Clear()", self.x(l, TOP, names)),
+                    _ => {}
+                }
                 if let Some(new) = name(f).and_then(|f| f.strip_prefix("new_")) {
                     let made;
                     let mut args = args;

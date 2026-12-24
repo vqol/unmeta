@@ -36,7 +36,7 @@ fn sets<'a>(s: &'a S, v: &X) -> Option<&'a X> {
 }
 
 /// does anything in here put something new in there
-fn changes(b: &[S], v: &X) -> bool {
+pub fn changes(b: &[S], v: &X) -> bool {
     let mut yes = false;
     each(b, &mut |x| yes |= matches!(x, X::Bin(o, a, _) if power(o) == 1 && **a == *v) || matches!(x, X::Un("&" | "++" | "--", a) | X::Post(a, _) if **a == *v));
     yes
@@ -545,7 +545,7 @@ fn swap_name(x: &mut X, v: &X, to: &X) {
 }
 
 /// variables that only helped to find out who to call: the lines that fill them can go when nobody reads what's in there
-fn unread(b: &mut Vec<S>, all: &HashSet<String>) {
+pub fn unread(b: &mut Vec<S>, all: &HashSet<String>) {
     // those can be a part of the thing next to them
     let all: Vec<&String> = all.iter().filter(|v| !v.contains("Stack_")).collect();
     loop {

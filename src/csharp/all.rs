@@ -58,6 +58,9 @@ struct Run<'a> {
 fn num(n: i64) -> V {
     V::A(String::new(), n)
 }
+fn say_num(x: &X) -> String {
+    if let X::Num(n) = x { n.clone() } else { String::new() }
+}
 fn times(a: &V, n: i64) -> V {
     match (n, say(a)) {
         (0, _) => num(0),
@@ -98,6 +101,12 @@ impl Run<'_> {
         }
         if ["made#", "new_", "str_", "cls_", "arr_", "typ_", "gen_", "found "].iter().any(|p| s.starts_with(p)) && !s.contains(['.', '@']) || s.ends_with(".klass") || s.starts_with("box(") && s.ends_with(')') {
             return 1000.0 + self.roll(s, 1 << 40) as f64;
+        }
+        // a List always has one
+        if let (Some(l), Some((_, last))) = (self.n.list(), s.rsplit_once('.')) {
+            if last.split('@').next().and_then(|f| id(f, "f_")) == Some(l[0]) && !last.contains(['(', ' ', ')']) {
+                return 1000.0 + self.roll(s, 1 << 40) as f64;
+            }
         }
         [0, 0, 0, 1, 1, 2, 3, 4, 5, 7, -1, -2][self.roll(s, 12) as usize] as f64
     }
@@ -208,7 +217,8 @@ impl Run<'_> {
                     });
                 }
                 let v = self.x(a)?;
-                P::In(self.thing(&v)?, f.clone())
+                let f = if f == "Count" { format!("f_{}", self.n.list().map_or(0, |l| l[1])) } else { f.clone() };
+                P::In(self.thing(&v)?, f)
             }
             X::At(list, i) => {
                 let list = &**list;
@@ -457,6 +467,9 @@ impl Run<'_> {
     }
     fn call(&mut self, f: &X, args: &[X]) -> Result<V, No> {
         let n = name(f).unwrap_or("").to_string();
+        if n == lists::ADD || n == lists::CLEAR {
+            return self.list(&n, args);
+        }
         if n.starts_with("stop_") {
             // what it throws, if that's something of its own
             if let (false, Some(x)) = (n.starts_with("stop_null_") || n.starts_with("stop_range_"), args.first().filter(|x| !junk(x))) {
@@ -560,7 +573,11 @@ impl Run<'_> {
             _ => args,
         };
         let mut all = vec![];
-        for a in some {
+        for (i, a) in some.iter().enumerate() {
+            // and which list it is
+            if n.starts_with("func_") && i > 1 && i + 1 == some.len() && matches!(self.x(a), Ok(v) if say(&v).contains("gen_")) {
+                continue;
+            }
             match self.x(a) {
                 Ok(v) => all.push(v),
                 // it counts one too many sometimes
@@ -640,6 +657,66 @@ impl Run<'_> {
             }
         }
         Ok(V::A(format!("{what}#{}", self.calls), 0))
+    }
+    /// everything those do on the inside, the long way
+    fn list(&mut self, what: &str, args: &[X]) -> Result<V, No> {
+        let [items, size, version] = self.n.list().ok_or(No::Skip("no list"))?.map(|i| X::Dot(Box::new(args[0].clone()), format!("f_{i}")));
+        let set = |a: &X, b: X| X::Bin("=", Box::new(a.clone()), Box::new(b));
+        let one = || Box::new(X::Num("1".into()));
+        let zero = || X::Num("0".into());
+        if what == lists::ADD {
+            self.x(&set(&version, X::Bin("+", Box::new(version.clone()), one())))?;
+            let all = self.x(&items)?;
+            let all = self.thing(&all)?;
+            let n = self.x(&size)?;
+            let long = self.load(&P::In(all.clone(), "Length".into()))?;
+            let parts = match &args[1] {
+                X::Call(f, p) if name(f) == Some(lists::MADE) => p[1..].chunks(2).map(|p| (say_num(&p[0]), p[1].clone())).collect(),
+                _ => vec![],
+            };
+            if !self.less(&n, &long)? {
+                if parts.is_empty() {
+                    return self.call(&args[2], &args[..2]);
+                }
+                let all: Vec<X> = parts.into_iter().map(|p| p.1).chain([args[0].clone()]).collect();
+                return self.call(&args[2], &all);
+            }
+            let grow = set(&size, X::Bin("+", Box::new(X::Name("many".into())), one()));
+            self.vars.insert("many".into(), n.clone());
+            let late = matches!(args.get(3), Some(X::Num(n)) if n == "1");
+            if !late {
+                self.x(&grow)?;
+            }
+            if !parts.is_empty() {
+                self.vars.insert("list".into(), V::A(all, 0));
+                let at = X::At(Box::new(X::Dot(Box::new(X::Name("list".into())), "items".into())), Box::new(X::Name("many".into())));
+                for (f, v) in parts {
+                    self.x(&set(&X::Dot(Box::new(at.clone()), format!("f_{f}")), v))?;
+                }
+                return Ok(num(0));
+            }
+            let (v, p) = (self.x(&args[1])?, self.item(all.trim_end_matches(".items"), &n)?);
+            self.store(p, v)?;
+            if late {
+                self.x(&grow)?;
+            }
+            return Ok(num(0));
+        }
+        let n = self.x(&size)?;
+        let mut two = [set(&size, zero()), set(&version, X::Bin("+", Box::new(version.clone()), one()))];
+        if matches!(&args[1], X::Num(n) if n == "1") {
+            two.reverse();
+        }
+        for x in &two {
+            self.x(x)?;
+        }
+        if let (Some(f), true) = (args.get(2), self.less(&num(0), &n)?) {
+            let all = self.x(&items)?;
+            self.vars.insert("list".into(), all);
+            self.vars.insert("many".into(), n);
+            self.call(f, &[X::Name("list".into()), zero(), X::Name("many".into()), zero()])?;
+        }
+        Ok(num(0))
     }
     /// `(thing.klass+376)` is slot 4 of thing's class: (whose slots, which one, the object)
     fn way(&self, to: &str, end: &str, more: i64) -> Option<(String, i64, String)> {

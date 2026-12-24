@@ -27,6 +27,7 @@ pub struct Linked<'a> {
     /// method -> its property, and if it's the one that sets it
     props: HashMap<u32, (String, bool)>,
     first_slot: OnceLock<Option<u64>>,
+    list: OnceLock<Option<[u32; 3]>>,
     /// classes in il2cpp's own globals: where, which one
     basics: OnceLock<Vec<(u64, u32)>>,
     object: OnceLock<Option<u32>>,
@@ -139,7 +140,7 @@ pub fn link<'a>(e: &'a Elf, b: &'a [u8], s: &'a Solved) -> Result<Linked<'a>, St
     }
     let types = types_table(b, s);
     let generics = types.as_ref().and_then(|t| generics_table(b, t, methods.len() as u32, &code));
-    let mut me = Linked { e, b, s, methods, types, generics, outer, field_owner, props, first_slot: OnceLock::new(), basics: OnceLock::new(), object: OnceLock::new(), first: OnceLock::new(), lays: OnceLock::new() };
+    let mut me = Linked { e, b, s, methods, types, generics, outer, field_owner, props, first_slot: OnceLock::new(), list: OnceLock::new(), basics: OnceLock::new(), object: OnceLock::new(), first: OnceLock::new(), lays: OnceLock::new() };
     me.share();
     Ok(me)
 }
@@ -294,6 +295,14 @@ impl csharp::Names for Linked<'_> {
             "G" => self.def_of(self.types.as_ref()?, n as u64),
             _ => self.def_of(self.types.as_ref()?, self.type_place(n)?),
         }
+    }
+    fn list(&self) -> Option<[u32; 3]> {
+        *self.list.get_or_init(|| {
+            let mut all = self.s.rows("typeDefinitions", ["name", "namespace", "fields", "fieldCount"]).filter(|r| self.s.string(r[0]) == "List`1" && self.s.string(r[1]) == "System.Collections.Generic");
+            let [_, _, first, many] = all.next().filter(|_| all.next().is_none())?;
+            let of = |name: &str| (first..first.checked_add(many)?).find(|i| self.s.row("fields", *i, ["name"]).is_some_and(|r| self.s.string(r[0]) == name));
+            Some([of("_items")?, of("_size")?, of("_version")?])
+        })
     }
     fn first_slot(&self) -> Option<u64> {
         *self.first_slot.get_or_init(|| self.count_slots())
