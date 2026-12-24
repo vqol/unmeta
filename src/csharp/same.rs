@@ -861,3 +861,33 @@ fn where_the_statics_are() {
     let s = say("s = cls_33->statics; m_80(&s,(void *)0x0); return s->f_160;");
     assert!(s.contains("S_33*"), "{s}");
 }
+
+#[test]
+fn small_leftovers() {
+    let say = |vars: &str, body: &str| {
+        let d = translate(&format!("int m_1(T_33 *this,int a,float t,void *method)\n{{\n{vars}\n{body}\n}}\n"), 33, &Fake).unwrap();
+        (d.body.split_whitespace().collect::<Vec<_>>().join(" "), d.odd.len())
+    };
+    // nobody ever looks at these two
+    let s = say("  T_33 *p;\n  T_33 *q;", "p = (T_33 *)(ulong)(uint)a; q = p; return a;");
+    assert_eq!(s, ("return num;".into(), 0));
+    let s = say("  void *p;", "p = (void *)(ulong)(uint)a; m_80(this,1,p); return a;").0;
+    assert!(!s.contains("ulong"), "{s}");
+    // this one can go wrong, and somebody has this one's address
+    let s = say("  T_33 *p;", "p = this->f_160; return a;").0;
+    assert!(s.contains("field160"), "{s}");
+    let s = say("  int n;", "n = 5; m_80(&n,(void *)0x0); return a;").0;
+    assert!(s.contains("= 5;"), "{s}");
+    // smaller, but never more than 1
+    let s = say("  float f;", "f = (float)NEON_fmin(t,0x3f800000); this->f_160 = (int)(f * 5.0); return a;");
+    assert!(s.0.contains("Math.Min(") && s.0.contains("1f)") && s.1 == 0, "{s:?}");
+    // (int)t, the way il2cpp has to say it
+    let s = say("  int n;", "n = -0x80000000; if (t != INFINITY) { n = (int)t; } return n;");
+    assert_eq!(s, ("return (int)value;".into(), 0));
+    let s = say("  int n;", "n = -0x80000000; if (t != INFINITY) { n = (int)(t + 1.0); } return n;").0;
+    assert!(s.contains("INFINITY"), "{s}");
+    let s = say("  int n;", "n = 5; if (t != INFINITY) { n = (int)t; } return n;").0;
+    assert!(s.contains("INFINITY"), "{s}");
+    let s = say("  float f;", "f = (float)NEON_ucvtf((uint)a); this->f_160 = (int)f; return a;");
+    assert!(s.0.contains("(float)(uint)num") && s.1 == 0, "{s:?}");
+}

@@ -406,14 +406,16 @@ impl Run<'_> {
                 _ => V::A(s.clone(), 0),
             },
             // a * b + c
-            X::Call(f, args) if name(f) == Some("NEON_fmadd") && args.len() == 3 => {
+            X::Call(f, args) if matches!((name(f), args.len()), (Some("NEON_fmadd"), 3) | (Some("NEON_fmin" | "NEON_fmax"), 2)) => {
                 // it doesn't always see that this is 0.5
                 let half = |x: &X| match x {
                     X::Num(n) => n.strip_prefix("0x").and_then(|h| u32::from_str_radix(h, 16).ok()).filter(|n| *n > 0xffff).map_or(x.clone(), |n| X::Num(f32::from_bits(n).to_string())),
                     x => x.clone(),
                 };
-                let [a, b, c] = [half(&args[0]), half(&args[1]), half(&args[2])].map(Box::new);
-                self.x(&X::Bin("+", Box::new(X::Bin("*", a, b)), c))?
+                match &args.iter().map(half).collect::<Vec<_>>()[..] {
+                    [a, b, c] => self.x(&X::Bin("+", Box::new(X::Bin("*", Box::new(a.clone()), Box::new(b.clone()))), Box::new(c.clone())))?,
+                    all => self.call(&X::Name(if name(f) == Some("NEON_fmin") { "Math.Min" } else { "Math.Max" }.into()), all)?,
+                }
             }
             X::Cast(_, a) => self.x(a)?,
             X::Un("&", a) => {
@@ -471,6 +473,9 @@ impl Run<'_> {
                 let c = self.yes(c)?;
                 self.x(if c { a } else { b })?
             }
+            // no number in here is that big
+            X::Bin(o @ ("==" | "!="), _, b) if name(b) == Some("INFINITY") => num((*o == "!=") as i64),
+            X::Call(f, args) if name(f) == Some("NEON_ucvtf") && args.len() == 1 => self.x(&args[0])?,
             X::Bin(o, a, b) => {
                 let (a, b) = (self.x(a)?, self.x(b)?);
                 match *o {
@@ -792,6 +797,7 @@ impl Run<'_> {
             let of: Vec<f64> = all.iter().map(|v| if let V::A(s, n) = v { self.all(s, *n) } else { 0.0 }).collect();
             let v = match (n.rsplit(['.', '_']).next().unwrap_or("").to_lowercase().as_str(), &of[..]) {
                 ("max", [a, b]) => a.max(*b),
+                ("min", [a, b]) => a.min(*b),
                 ("abs", [a]) => a.abs(),
                 ("sqrt", [a]) => a.sqrt(),
                 ("nan", [_]) => 0.0,

@@ -1061,14 +1061,64 @@ impl Work<'_> {
                 }
             }
         });
+        lists(b, &mut rounded);
+        change(b, &mut |x| if let X::Bin("=", a, to) = x {
+            // a whole number to a float
+            if let X::Call(f, args) = bare_all(to) {
+                let whole = |x: &X| self.kind(x).is_some_and(|k| ["uint", "ulong", "ushort", "byte"].contains(&&k[..]));
+                let k = self.kind(a).filter(|k| k == "float" || k == "double");
+                if let (Some("NEON_ucvtf"), [n], Some(k)) = (name(f), &args[..], k) {
+                    if whole(n) {
+                        **to = X::Cast(k, Box::new(n.clone()));
+                    }
+                }
+            }
+        });
         self.typeofs(b);
         self.lists(b);
         lists(b, &mut bigger);
         self.news(b);
         self.once(b);
+        self.unread(b);
         lists(b, &mut |b| b.iter_mut().for_each(shorter));
         if b.last() == Some(&S::Return(None)) {
             b.pop();
+        }
+    }
+
+    /// a variable nobody ever looks at. only when working out what goes in there can't do anything
+    fn unread(&self, b: &mut Vec<S>) {
+        let harmless = |x: &X| {
+            let mut fine = quiet(x);
+            each_x(x, &mut |x| fine &= !matches!(x, X::Un("*", _) | X::At(..) | X::Dot(..) | X::Bin("/" | "%", ..)));
+            fine
+        };
+        // nobody sees il2cpp's last one, and it's often just what was still lying around
+        change(b, &mut |x| if let X::Call(f, args) = x {
+            if who(self.n, f, args).is_some_and(|m| args.len() == m.takes + !m.fixed as usize + 1) {
+                if let Some(a) = args.last_mut().filter(|a| name(bare_all(a)).is_some_and(|v| self.kinds.contains_key(v))) {
+                    *a = X::Num("0".into());
+                }
+            }
+        });
+        loop {
+            let (mut all, mut set): (HashMap<String, usize>, HashMap<String, usize>) = Default::default();
+            each(b, &mut |x| if let X::Name(v) = x { *all.entry(v.clone()).or_default() += 1 });
+            lists_ref(b, &mut |s| if let S::Do(X::Bin("=", v, _)) = s {
+                if let Some(v) = name(v) {
+                    *set.entry(v.into()).or_default() += 1;
+                }
+            });
+            let mut gone = false;
+            lists(b, &mut |b| b.retain(|s| {
+                let S::Do(X::Bin("=", v, to)) = s else { return true };
+                let dead = name(v).is_some_and(|v| self.kinds.contains_key(v) && !self.given.contains(v) && all[v] == set[v]) && harmless(to);
+                gone |= dead;
+                !dead
+            }));
+            if !gone {
+                return;
+            }
         }
     }
 
@@ -1692,7 +1742,7 @@ impl Work<'_> {
                 c_kind(self.kind(a)?.strip_prefix("A_")?.strip_suffix('*')?)?
             }
             X::Call(f, args) => match name(f)? {
-                "Math.Max" => "int".into(),
+                "Math.Max" | "Math.Min" => args.iter().find_map(|a| self.kind(a).filter(|k| k == "float" || k == "double")).unwrap_or("int".into()),
                 f if f.starts_with("box_") => c_kind("o")?,
                 f if f.starts_with("isa_") => "bool".into(),
                 f if f.starts_with("unbox_") => c_kind(&self.n.unboxed(id(f, "unbox_")?)?)?,
@@ -2171,7 +2221,7 @@ impl Work<'_> {
                     self.odd("il2cpp's own calls");
                     return format!("typeof({})", self.short(c));
                 }
-                if !matches!(&n[..], "true" | "false" | "Math.Max" | "Mathf.Sqrt" | "Mathf.Abs") {
+                if !matches!(&n[..], "true" | "false" | "Math.Max" | "Math.Min" | "Mathf.Sqrt" | "Mathf.Abs") {
                     self.odd(if n.starts_with("func_0x") || n.starts_with("FUN_") || n == "method" { "il2cpp's own calls" } else { "leftovers from the machine code" });
                 }
                 n.clone()
@@ -2278,6 +2328,7 @@ impl Work<'_> {
                         }).collect();
                         return format!("new {k} {{ {} }}", all.join(", "));
                     }
+                    (Some(of @ ("Math.Min" | "Math.Max")), [a, b]) if self.kind(whole).as_deref() == Some("float") => return format!("{of}({}, {})", self.x(&half(a), 0, names), self.x(&half(b), 0, names)),
                     (Some(lists::CLEAR), [l, ..]) => return format!("{}.Clear()", self.x(l, TOP, names)),
                     _ => {}
                 }
@@ -2378,6 +2429,11 @@ impl Work<'_> {
                     Some(X::Name(n)) if n == "this" => String::new(),
                     // c# hands over where a struct is by itself
                     Some(X::Un("&", x)) if m.of.is_none() && self.is_place(x) && self.kind(x).is_some_and(|k| k == format!("T_{}", m.owner) || self.basic(m.owner) == Some(&k)) => self.x(x, TOP, names) + ".",
+                    // il2cpp hands over where an int is
+                    Some(X::Cast(k, a)) if m.of.is_none() && *k == format!("T_{}*", m.owner) && matches!(&**a, X::Un("&", x) if self.is_place(x) && self.kind(x).is_some() && self.kind(x).as_deref() == self.basic(m.owner)) => match &**a {
+                        X::Un(_, x) => self.x(x, TOP, names) + ".",
+                        _ => String::new(),
+                    },
                     // everything its parents can do, it can do too
                     Some(X::Cast(k, x)) if id(k.trim_end_matches('*'), "T_") == Some(m.owner) && self.kind(x).and_then(|k| id(k.strip_suffix('*')?, "T_")).is_some_and(|k| self.n.comes_from(k, m.owner)) => match name(x) {
                         // it would run its own one otherwise
@@ -2725,6 +2781,11 @@ fn simpler(x: &mut X) {
                 _ => return,
             }
         }
+        // these two do the same as c#'s when it's not a number
+        X::Call(f, args) if args.len() == 2 && matches!(name(f), Some("NEON_fmin" | "NEON_fmax")) => {
+            let of = if name(f) == Some("NEON_fmin") { "Math.Min" } else { "Math.Max" };
+            X::Call(Box::new(X::Name(of.into())), args.iter().map(float).collect())
+        }
         X::Call(f, args) if args.len() == 1 => match name(f) {
             Some("SQRT") => X::Call(Box::new(X::Name("Mathf.Sqrt".into())), args.clone()),
             Some("ABS") => X::Call(Box::new(X::Name("Mathf.Abs".into())), args.clone()),
@@ -2774,6 +2835,45 @@ fn float(x: &X) -> X {
             _ => x.clone(),
         },
         _ => x.clone(),
+    }
+}
+
+/// `n = lowest; if (f != INFINITY) n = (int)f;` is `n = (int)f`. chips don't agree on what a number that big ends up as, so il2cpp says it
+fn rounded(b: &mut Vec<S>) {
+    let mut i = 1;
+    while i < b.len() {
+        let hit = match (&b[i - 1], &b[i]) {
+            (S::Do(X::Bin("=", n, low)), S::If(X::Bin("!=", f, inf), yes, no)) if no.is_empty() && name(inf) == Some("INFINITY") => match &yes[..] {
+                [S::Do(X::Bin("=", m, to))] if m == n && name(n).is_some() => {
+                    let (mut to, mut kinds) = (&**to, vec![]);
+                    while let X::Cast(k, x) = to {
+                        if to == &**f {
+                            break;
+                        }
+                        kinds.push(&k[..]);
+                        to = x;
+                    }
+                    let low = match &**low {
+                        X::Num(n) => n.trim_start_matches('-'),
+                        X::Un("-", n) => if let X::Num(n) = &**n { n } else { "" },
+                        _ => "",
+                    };
+                    to == &**f && match kinds.last() {
+                        Some(&"int") => low == "0x80000000" || low == "0" && kinds.iter().any(|k| ["short", "ushort", "byte", "sbyte", "char"].contains(k)),
+                        Some(&"long") => low == "0x8000000000000000",
+                        _ => false,
+                    }
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if hit {
+            if let S::If(_, yes, _) = b.remove(i) {
+                b.splice(i - 1..i, yes);
+            }
+        }
+        i += 1;
     }
 }
 
