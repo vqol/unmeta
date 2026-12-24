@@ -202,7 +202,7 @@ fn unity_assets() {
     fs::create_dir_all(&d).unwrap();
     // one for every time a row changed
     for version in ["2017.1", "2017.3", "2018.1", "2018.2", "2018.3", "2019.1", "2019.4", "2020.1", "2020.2", "2022.1", "2022.2", "2023.2", "6000.0", "6000.2", "6000.6"] {
-        for how in ["loose", "split", "far", "plain", "lz4", "lzma"] {
+        for how in ["loose", "split", "far", "plain", "lz4", "lzma", "apart"] {
             let p = |n: &str| d.join(format!("{version}-{how}{n}")).display().to_string();
             run(&["make", &p(".apk"), version, how]);
             let save = |b: &[u8], n: &str| {

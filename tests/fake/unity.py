@@ -2,6 +2,7 @@
 # a made-up unity game with a picture, a model, a sound and a text in it.  unity.py make out.apk version how  /  unity.py check folder
 # how: loose (the way most games ship), split, plain / lz4 / lzma (a bundle), far (picture data in the file next to it)
 # the rows are spelled out here and in src/assets.rs on purpose, so a typo in one gets caught
+# apart: a bundle, but the sound and the picture data are next to it in the apk
 import struct, sys, zipfile, zlib, lzma
 from struct import pack
 
@@ -125,14 +126,16 @@ def bundle(v, files, how):
     return h + b''.join(b for _, b in blocks)
 
 def make(out, version, how):
-    v = tuple(map(int, version.split('.'))); bundled = how in ('plain', 'lz4', 'lzma'); far = how == 'far' or bundled
+    v = tuple(map(int, version.split('.'))); bundled = how in ('plain', 'lz4', 'lzma', 'apart'); far = how == 'far' or bundled
     t, ress = texture(v, far)
     a = serialized(v, [(28, t), (43, mesh(v)), (83, sound()), (49, s(b'story') + s(TEXT)), (4, b'something else'),
         (1, thing([5, 7, 8])), (33, has_mesh(6, to(2))), (23, draws(v, 6, [to(9)])), (21, stuff(v, b'brick', [(b'_BumpMap', to(0), NO), (b'_MainTex', to(1), (2, 1, .5, 0))], [(b'_Color', (1, .5, .25, 1))]))], bundled)
     files = [('game.assets', a), ('game.resource', b'12345' + SOUND)] + ([('game.assets.resS', ress)] if far else [])
     with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:
         z.writestr('classes.dex', b'dex\n035\0' + bytes(100)); z.writestr('res/icon.png', b'\x89PNG\r\n\x1a\nnormal'); z.writestr('assets/readme.md', 'not an asset')
-        if bundled: z.writestr('assets/aa/stuff_%s.bundle' % how, bundle(v, files, how))
+        if how == 'apart':
+            z.writestr('assets/bin/Data/' + files[1][0], files[1][1]); z.writestr('assets/bin/Data/data.unity3d', bundle(v, files[:1], 'lz4')); z.writestr('assets/bin/Data/' + files[2][0], ress)
+        elif bundled: z.writestr('assets/aa/stuff_%s.bundle' % how, bundle(v, files, how))
         elif how == 'split':
             for k in range(0, len(a), 700): z.writestr('assets/bin/Data/game.assets.split%d' % (k // 700), a[k:k + 700])
             for n, b in files[1:]: z.writestr('assets/bin/Data/' + n, b)

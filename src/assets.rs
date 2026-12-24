@@ -223,8 +223,9 @@ impl Bundle {
 }
 
 /// a file, loose or in a bundle
+#[derive(Clone)]
 enum Src {
-    Whole(Vec<u8>),
+    Whole(Rc<Vec<u8>>),
     In(Rc<Bundle>, u64, u64),
 }
 
@@ -1131,11 +1132,14 @@ impl Out {
         Ok(())
     }
 
-    fn bundle(&mut self, b: Vec<u8>, to: &mut Folder) -> Result<(), String> {
+    /// near = what's next to it in the apk
+    fn bundle(&mut self, b: Vec<u8>, near: &Files, to: &mut Folder) -> Result<(), String> {
         match Bundle::read(b) {
             Ok(b) => {
                 let b = Rc::new(b);
-                let files = b.files.iter().map(|(n, at, len)| (n.rsplit('/').next().unwrap().to_string(), Src::In(b.clone(), *at, *len))).collect();
+                // only the kinds with nothing but data in them, the rest gets its own turn. its own ones win
+                let mut files: Files = near.iter().filter(|(n, _)| matches!(apk::ext(n), "resource" | "resS")).map(|(n, f)| (n.clone(), f.clone())).collect();
+                files.extend(b.files.iter().map(|(n, at, len)| (n.rsplit('/').next().unwrap().to_string(), Src::In(b.clone(), *at, *len))));
                 self.unity(&files, &b.version, to)
             }
             Err(why) => {
@@ -1181,12 +1185,18 @@ pub fn save(apks: &[impl Deref<Target = [u8]>], to: &mut Folder, step: usize) ->
         false
     }, &mut |_, _| Ok(()))?;
     let (mut nth, mut copied) = (0, 0);
+    // the game's main one. its sounds are often next to it, so it has to wait til those are here
+    let mut packed = vec![];
     let (mut files, mut parts) = (Files::new(), BTreeMap::<String, BTreeMap<usize, Vec<u8>>>::new());
     let r = apk::each(apks, &mut |n, size, head| pick(n, size, head), &mut |n, b| {
         crate::at(step, nth as f32 / total as f32, format_args!("assets, file {} of {total}", nth + 1));
         nth += 1;
         if is_bundle(&b) {
-            return out.bundle(b, to);
+            if data(n) {
+                packed.push(b);
+                return Ok(());
+            }
+            return out.bundle(b, &Files::new(), to);
         }
         if !data(n) || is_asset(n) {
             copied += 1;
@@ -1198,7 +1208,7 @@ pub fn save(apks: &[impl Deref<Target = [u8]>], to: &mut Folder, step: usize) ->
                 parts.entry(whole.into()).or_default().insert(k, b);
             }
             None => {
-                files.insert(short.into(), Src::Whole(b));
+                files.insert(short.into(), Src::Whole(b.into()));
             }
         }
         Ok(())
@@ -1212,8 +1222,11 @@ pub fn save(apks: &[impl Deref<Target = [u8]>], to: &mut Folder, step: usize) ->
         // one missing in the middle = everything after it would be in the wrong place
         if p.keys().copied().eq(0..p.len()) {
             let whole: Vec<u8> = p.into_values().flatten().collect();
-            if is_bundle(&whole) { out.bundle(whole, to)? } else { files.insert(name, Src::Whole(whole)); }
+            if is_bundle(&whole) { packed.push(whole) } else { files.insert(name, Src::Whole(whole.into())); }
         }
+    }
+    for b in packed {
+        out.bundle(b, &files, to)?;
     }
     out.unity(&files, "", to)?;
     out.flush(to)?;
