@@ -165,8 +165,8 @@ pub fn csharp(so: &[u8], l: &Linked, to: &mut Folder, step: usize) -> Result<Str
     write("feed.txt", l.feed(&own).as_bytes())?;
     write("unmeta_ghidra.java", include_bytes!("../assets/unmeta_ghidra.java"))?;
     crate::at(step, 0.0, "ghidra is reading the game's code");
-    // big games have a lot of it. half an hour, or what -t says when that's more
-    let time = crate::max_time().max(1800);
+    // big games have a lot of it, 20000 methods is normal. two hours, or what -t says when that's more
+    let time = crate::max_time().max(7200);
     let mut c = command(&g).arg(p("project")).arg("game").arg("-import").arg(p("libil2cpp.so")).args(["-noanalysis", "-scriptPath"]).arg(&d.0)
         .args(["-postScript", "unmeta_ghidra.java"]).arg(p("feed.txt")).arg(p("out.txt")).arg(time.to_string()).spawn().map_err(|e| format!("{}: {e}", g.display()))?;
     let mut wrong = String::new();
@@ -182,13 +182,20 @@ pub fn csharp(so: &[u8], l: &Linked, to: &mut Folder, step: usize) -> Result<Str
     let text = String::from_utf8_lossy(&text);
     let mut parts: Vec<&str> = text.split('\u{1}').skip(1).collect();
     let end = parts.pop().and_then(|e| e.strip_prefix("end ")?.trim().split_once(' ')).and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)));
-    let Some((did, all)) = end else { return Err(format!("ghidra stopped in the middle ({ok}). {wrong}")) };
+    // no end = it broke. the last one could be half a method and got thrown out up there, the ones before it are whole
+    if end.is_none() && parts.is_empty() {
+        return Err(format!("ghidra stopped in the middle ({ok}). {wrong}"));
+    }
     let c: HashMap<u32, String> = parts.iter().filter_map(|p| p.split_once('\n')).filter_map(|(n, c)| Some((n.strip_prefix("m_")?.parse().ok()?, c.into()))).collect();
     let (files, [good, some, none]) = l.sources(&own, &c);
     for (n, b) in &files {
         let b = format!("// put back together from the machine code. it does the same, but comments and the names of variables were gone\n{b}");
         to.add(&format!("source/csharp/{n}"), b.as_bytes()).map_err(|e| format!("{n}: {e}"))?;
     }
-    let late = if did < all { format!(". ran out of time with {} left, -t gives it more", all - did) } else { String::new() };
+    let late = match end {
+        Some((did, all)) if did < all => format!(". ran out of time with {} left, -t gives it more", all - did),
+        Some(_) => String::new(),
+        None => format!(". ghidra stopped in the middle ({ok}), so {none} methods are missing. {wrong}"),
+    };
     Ok(format!("{} c# files. {good} methods are all c#, {some} still have bits of machine code in them, {none} didn't work{late}", files.len()))
 }

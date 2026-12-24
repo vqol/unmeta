@@ -716,23 +716,26 @@ impl Linked<'_> {
         for (at, what) in self.slots() {
             let _ = writeln!(out, "L\t{at}\t{what}");
         }
-        let mut want = vec![false; defs.len()];
+        // 2 = what the game's people wrote themselves, unity always calls that one the same. it goes first, for when there's not enough time
+        let mut want = vec![0u8; defs.len()];
         for [name, first, n] in s.rows("images", ["name", "types", "typeCount"]) {
-            if wanted(&s.string(name)) {
-                want.iter_mut().skip(first as usize).take(n as usize).for_each(|w| *w = true);
+            let name = s.string(name);
+            if wanted(&name) {
+                let how = 1 + (name == "Assembly-CSharp.dll") as u8;
+                want.iter_mut().skip(first as usize).take(n as usize).for_each(|w| *w = how);
             }
         }
         let mut same: HashMap<u64, u32> = HashMap::new();
         self.methods.iter().flatten().for_each(|m| *same.entry(*m).or_default() += 1);
         for (m, ([owner, back, p0, pn, flags], at)) in s.rows("methods", ["owner", "return", "params", "paramCount", "flags"]).zip(&self.methods).enumerate() {
             let Some(at) = at else { continue };
-            let mine = want.get(owner as usize) == Some(&true);
+            let mine = want.get(owner as usize).copied().unwrap_or(0);
             if same[at] > 1 {
                 // the linker made one out of a few that do the same. can't tell which one a call means
                 let _ = writeln!(out, "M\t{at}\tsame_{at:x}\t0\t?");
                 continue;
             }
-            let _ = write!(out, "M\t{at}\tm_{m}\t{}\t{}", mine as u8, self.letter(back));
+            let _ = write!(out, "M\t{at}\tm_{m}\t{}\t{}", mine, self.letter(back));
             if flags & 0x10 == 0 {
                 let value = defs.get(owner as usize).is_some_and(|d| d[0] & 1 != 0);
                 // structs: 27 has some that get it with the header and some without
@@ -750,7 +753,7 @@ impl Linked<'_> {
         let mut starts: Vec<u64> = self.e.funcs.iter().map(|f| f.0).chain(self.methods.iter().flatten().copied()).chain(stubs.iter().map(|s| s.0)).chain(stops.iter().copied()).collect();
         starts.sort_unstable();
         starts.dedup();
-        for at in s.rows("methods", ["owner"]).zip(&self.methods).filter(|(r, _)| want.get(r[0] as usize) == Some(&true)).filter_map(|(_, at)| *at) {
+        for at in s.rows("methods", ["owner"]).zip(&self.methods).filter(|(r, _)| want.get(r[0] as usize).is_some_and(|w| *w > 0)).filter_map(|(_, at)| *at) {
             let end = starts.get(starts.partition_point(|s| *s <= at)).copied().unwrap_or(0).min(self.b.len() as u64);
             for a in (at..end).step_by(4) {
                 if matches!(step(u32at(self.b, a as usize), a), Step::Jump(t) if t != at && starts.binary_search(&t).is_ok()) {

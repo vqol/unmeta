@@ -730,9 +730,13 @@ fn code_through_ghidra() {
         p(name)
     };
     good("one", save(&pretend("good", "echo '@ghidra 50 80'; cat $from > $1"), "one"));
-    // half an answer is no answer
-    let said = save(&pretend("half", "head -c 5000 $from > $1; echo 'ERROR it broke'; exit 1"), "two");
-    assert!(said.contains("ghidra stopped in the middle") && said.contains("it broke") && !d.join("two/source").exists(), "{said}");
+    // it broke in the middle of a method: that one is gone, the ones before it are still good
+    let cut = fs::read_to_string(format!("{SRC}/fake/ghidra.txt")).unwrap()[..9730].matches('\u{1}').count() - 1;
+    let said = save(&pretend("half", "head -c 9730 $from > $1; echo 'ERROR it broke'; exit 1"), "two");
+    assert!(said.contains(&format!("ghidra stopped in the middle (exit status: 1), so {} methods are missing. ERROR it broke", 80 - cut)), "{said}");
+    assert!(said.contains(&format!(" {} didn't work", 80 - cut)) && read("two", "Player.cs") == fs::read_to_string(format!("{SRC}/fake/csharp/Player.cs")).unwrap(), "{said}");
+    let said = save(&pretend("nothing", "printf '\\001m_120\\nint m_120(' > $1; echo 'ERROR it broke'; exit 1"), "none");
+    assert!(said.contains("ghidra stopped in the middle") && said.contains("it broke") && !d.join("none/source").exists(), "{said}");
     let said = save(&pretend("late", "sed 's/end 80 80/end 60 80/' $from > $1"), "three");
     assert!(said.contains("ran out of time with 20 left"), "{said}");
     assert!(save("/not/there", "four").contains("isn't installed"));

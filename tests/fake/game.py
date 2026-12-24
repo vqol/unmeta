@@ -61,7 +61,7 @@ int Both(Coin c) { return c.Worth + get_Lucky(3); }
 int get_Lucky(int n) { return full * n; }   // not a property, somebody just called it that
 '''
 VOID, INT, STR, BOOL, FLOAT, INTS, LONG, SINT, ENEMIES, COINS = 60, 61, 62, 71, 72, 73, 74, 75, 76, 77
-OBJECT, PLAYER, ENEMY, BAG, STATS, SHOP, COIN, PURSE = 2, 30, 31, 33, 34, 35, 36, 37   # every 5th type is a struct
+OBJECT, PLAYER, ENEMY, BAG, STATS, SHOP, COIN, PURSE, BOTH = 2, 30, 31, 33, 34, 35, 36, 37, 39   # every 5th type is a struct. BOTH has fields that share a spot
 P, E, B, S, C, U = 120, 124, 132, 140, 144, 148      # their first methods. each has 4, with one thing they take
 names = {'Type30': 'Player', 'Type31': 'Enemy', 'Type33': 'Bag', 'Type34': 'Stats', 'Type35': 'Shop', 'Type36': 'Coin', 'Type37': 'Purse', 'Type2': 'Object', 'Method8': '.ctor', 'Assembly0.dll': 'mscorlib.dll', 'Assembly1.dll': 'Assembly-CSharp.dll', 'Assembly2.dll': 'UnityEngine.CoreModule.dll'}
 returns, params, fields, flags, takes = {8: VOID}, {}, {}, {}, {8: 0}
@@ -83,6 +83,7 @@ for t in 33, 35:
     for k, f in enumerate([('coins', INTS), ('enemies', ENEMIES), ('owner', PLAYER), ('left', INT), ('open', BOOL)]): field(t * 5 + k, *f)
 for k, f in enumerate([('health', INT), ('speed', FLOAT), ('name', STR), ('target', ENEMY), ('scores', INTS)]): field(150 + k, *f)
 for k, f in enumerate([('armor', INT), ('hits', INT), ('owner', PLAYER), ('stats', STATS), ('x', FLOAT)]): field(155 + k, *f)
+for k, f in enumerate([('low', INT), ('high', INT), ('whole', PLAYER), ('after', INT), ('small', FLOAT)]): field(195 + k, *f)
 for k, f in enumerate([('str', INT), ('dex', INT), ('wis', INT), ('luck', INT), ('sum', INT)]): field(170 + k, *f)
 field(160, 'count', SINT)
 names['Type32'] = 'Counter'
@@ -163,6 +164,6 @@ if __name__ == '__main__':
     out, ver = sys.argv[1:3]
     if float(ver) >= 107: del slots['some_type'], script['some_type']   # those don't have that kind
     here = os.path.dirname(os.path.abspath(__file__)); how = out + '/game.json'
-    json.dump(dict(names=names, returns=returns, params=params, fields=fields, flags={**flags, 'cc': '-Os -fno-strict-aliasing'}, takes=takes, props={COIN: 2, 0: 29}, getters={29: 1, 30: 3}, setters={29: 2}, parents={COIN: 68, PURSE: COIN}, kinds={OBJECT: 0x1c}, bits={STATS: 1}, text={3: 'the "big" boss', 4: 'boss'}, before=inside_class(ver) + before + filled(ver), code=code, slots=[(n, s[2]) for n, s in slots.items()], script=script, usages=[k << 29 | i for k, i, _ in slots.values()],
-        offsets={PLAYER: [16, 20, 24, 32, 40], ENEMY: [16, 20, 24, 32, 52], STATS: [16, 20, 24, 28, 32], 32: [0, 16, 24, 32, 40], BAG: [16, 24, 32, 40, 44], SHOP: [16, 24, 32, 40, 44], COIN: [16, 24, 32, 40, 48], PURSE: [56, 64, 72, 80, 84]}, sizes={STATS: 36, PLAYER: 48, ENEMY: 56, BAG: 48, SHOP: 48, COIN: 56, PURSE: 88}), open(how, 'w'))
+    json.dump(dict(names=names, returns=returns, params=params, fields=fields, flags={**flags, 'cc': '-Os -fno-strict-aliasing'}, takes=takes, props={COIN: 2, 0: 29}, getters={29: 1, 30: 3}, setters={29: 2}, parents={COIN: 68, PURSE: COIN}, kinds={OBJECT: 0x1c}, bits={STATS: 1, BOTH: 1}, text={3: 'the "big" boss', 4: 'boss'}, before=inside_class(ver) + before + filled(ver), code=code, slots=[(n, s[2]) for n, s in slots.items()], script=script, usages=[k << 29 | i for k, i, _ in slots.values()],
+        offsets={PLAYER: [16, 20, 24, 32, 40], ENEMY: [16, 20, 24, 32, 52], STATS: [16, 20, 24, 28, 32], 32: [0, 16, 24, 32, 40], BAG: [16, 24, 32, 40, 44], SHOP: [16, 24, 32, 40, 44], COIN: [16, 24, 32, 40, 48], PURSE: [56, 64, 72, 80, 84], BOTH: [16, 20, 16, 24, 16]}, sizes={STATS: 36, BOTH: 32, PLAYER: 48, ENEMY: 56, BAG: 48, SHOP: 48, COIN: 56, PURSE: 88}), open(how, 'w'))
     subprocess.check_call([sys.executable, here + '/clean.py', out + '/game.dat', ver, how]); subprocess.check_call([sys.executable, here + '/link.py', out, ver, how])

@@ -27,7 +27,10 @@ public class unmeta_ghidra extends GhidraScript {
 
     void put(Structure s, int at, DataType t, String name) {
         // a broken game could say anything
-        if (at >= 0 && at + (long) t.getLength() <= s.getLength()) s.replaceAtOffset(at, t, t.getLength(), name, null);
+        if (at < 0 || at + (long) t.getLength() > s.getLength()) return;
+        // two fields can share a spot in c#. the first one gets it
+        for (DataTypeComponent c : s.getDefinedComponents()) if (c.getOffset() < at + t.getLength() && at < c.getOffset() + c.getLength()) return;
+        s.replaceAtOffset(at, t, t.getLength(), name, null);
     }
 
     void head(Structure s) {
@@ -85,6 +88,22 @@ public class unmeta_ghidra extends GhidraScript {
         }
     }
 
+    interface Line { void read(String[] l) throws Exception; }
+
+    /** every line that starts with one of those. a line ghidra doesn't like only costs that line, not the whole game */
+    void each(List<String[]> feed, String kinds, Line to) {
+        for (String[] l : feed) {
+            if (!kinds.contains(l[0])) continue;
+            try {
+                to.read(l);
+            } catch (Exception e) {
+                if (odd++ < 5) println("@odd " + String.join(" ", l) + ": " + e);
+            }
+        }
+    }
+
+    int odd;
+
     @Override
     public void run() throws Exception {
         String[] args = getScriptArgs();
@@ -95,28 +114,27 @@ public class unmeta_ghidra extends GhidraScript {
         Address base = currentProgram.getImageBase();
         FunctionManager funcs = currentProgram.getFunctionManager();
 
-        for (String[] l : feed) if (l[0].equals("T")) struct("T_" + l[1], Integer.parseInt(l[2]));
-        for (String[] l : feed) if (l[0].equals("H")) head(made.get("T_" + l[1]));
+        each(feed, "T", l -> struct("T_" + l[1], Integer.parseInt(l[2])));
+        each(feed, "H", l -> head(made.get("T_" + l[1])));
         // F class where type name, G = the same for static ones
         Map<String, Integer> statics = new HashMap<>();
-        for (String[] l : feed) if (l[0].equals("G")) {
+        each(feed, "G", l -> {
             DataType t = type(l[3]);
             if (t != null) statics.merge(l[1], Integer.parseInt(l[2]) + t.getLength(), Math::max);
-        }
-        for (String[] l : feed) {
-            if (!l[0].equals("F") && !l[0].equals("G")) continue;
+        });
+        each(feed, "FG", l -> {
             DataType t = type(l[3]);
             Structure s = l[0].equals("F") ? made.get("T_" + l[1]) : t == null ? null : struct("S_" + l[1], statics.get(l[1]));
             if (t != null && s != null) put(s, Integer.parseInt(l[2]), t, "f_" + l[4]);
-        }
-        int where = 0xb8, started = 0xe0;
-        for (String[] l : feed) {
-            // K where in a class it says where its statics are, and if it's set up
-            if (l[0].equals("K")) {
-                where = Integer.parseInt(l[1]);
-                started = Integer.parseInt(l[2]);
-            }
-            if (!l[0].equals("L")) continue;
+        });
+        // K where in a class it says where its statics are, and if it's set up
+        int[] k0 = {0xb8, 0xe0};
+        each(feed, "K", l -> {
+            k0[0] = Integer.parseInt(l[1]);
+            k0[1] = Integer.parseInt(l[2]);
+        });
+        int where = k0[0], started = k0[1];
+        each(feed, "L", l -> {
             Address at = base.add(Long.parseLong(l[1]));
             DataType t = pointer(VoidDataType.dataType);
             if (l[2].startsWith("str_")) t = type("t");
@@ -133,11 +151,11 @@ public class unmeta_ghidra extends GhidraScript {
             clearListing(at, at.add(7));
             createData(at, t);
             createLabel(at, l[2], true, SourceType.USER_DEFINED);
-        }
+        });
         // M where name wanted this back (type name)...  a ? for back = don't know what it takes
-        List<Function> want = new ArrayList<>();
-        for (String[] l : feed) {
-            if (!l[0].equals("M")) continue;
+        // wanted: 2 = first, 1 = after those
+        List<Function> want = new ArrayList<>(), after = new ArrayList<>();
+        each(feed, "M", l -> {
             Address at = base.add(Long.parseLong(l[1]));
             Function f = funcs.getFunctionAt(at);
             if (f == null) {
@@ -147,8 +165,9 @@ public class unmeta_ghidra extends GhidraScript {
             } else {
                 f.setName(l[2], SourceType.USER_DEFINED);
             }
-            if (l[3].equals("1")) want.add(f);
-            if (l[4].equals("?")) continue;
+            if (l[3].equals("2")) want.add(f);
+            if (l[3].equals("1")) after.add(f);
+            if (l[4].equals("?")) return;
             DataType back = type(l[4]);
             List<Variable> takes = new ArrayList<>();
             for (int i = 5; i + 1 < l.length && back != null; i += 2) {
@@ -157,40 +176,37 @@ public class unmeta_ghidra extends GhidraScript {
                 else takes.add(new ParameterImpl(l[i + 1], t, currentProgram));
             }
             if (back != null) f.updateFunction(null, new ReturnParameterImpl(back, currentProgram), takes, Function.FunctionUpdateType.DYNAMIC_STORAGE_FORMAL_PARAMS, true, SourceType.USER_DEFINED);
-        }
+        });
 
+        want.addAll(after);
         // N = never comes back
-        for (String[] l : feed) {
-            if (!l[0].equals("N")) continue;
+        each(feed, "N", l -> {
             Address at = base.add(Long.parseLong(l[1]));
             Function f = funcs.getFunctionAt(at);
             if (f == null && funcs.getFunctionContaining(at) == null) f = funcs.createFunction("stop_" + l[1], at, new AddressSet(at, at), SourceType.USER_DEFINED);
-            if (f == null) continue;
+            if (f == null) return;
             f.setNoReturn(true);
             if (!f.getName().startsWith("m_") && !f.getName().startsWith("same_")) f.setName("stop_" + l[1], SourceType.USER_DEFINED);
-        }
+        });
 
         // J = only jumps to that one, so it can have its name and everything
-        for (String[] l : feed) {
-            if (!l[0].equals("J")) continue;
+        each(feed, "J", l -> {
             Address at = base.add(Long.parseLong(l[1]));
             Function to = funcs.getFunctionAt(base.add(Long.parseLong(l[2]))), f = funcs.getFunctionAt(at);
-            if (to == null || to.isThunk()) continue;
-            if (to == f) continue;
+            if (to == null || to.isThunk() || to == f) return;
             // no name of its own = it's called what the other one is called
             if (f != null) f.setName(null, SourceType.DEFAULT);
             else f = funcs.createFunction(null, at, new AddressSet(at, at), SourceType.DEFAULT);
             if (f != null) f.setThunkedFunction(to);
-        }
+        });
 
         // B = this jump is a call and a return
-        for (String[] l : feed) {
-            if (!l[0].equals("B")) continue;
+        each(feed, "B", l -> {
             Address at = base.add(Long.parseLong(l[1]));
             new DisassembleCommand(at, new AddressSet(at, at.add(3)), false).applyTo(currentProgram, monitor);
             Instruction i = getInstructionAt(at);
             if (i != null) i.setFlowOverride(FlowOverride.CALL_RETURN);
-        }
+        });
 
         int n = Math.max(1, Math.min(Runtime.getRuntime().availableProcessors(), 16));
         AtomicInteger next = new AtomicInteger(), done = new AtomicInteger();
@@ -207,10 +223,14 @@ public class unmeta_ghidra extends GhidraScript {
                     if (!d.openProgram(currentProgram)) throw new IOException(d.getLastMessage());
                     for (int i; (i = next.getAndIncrement()) < want.size() && System.nanoTime() < stop;) {
                         Function f = want.get(i);
-                        DecompileResults r = d.decompileFunction(f, 20, monitor);
-                        if (r.decompileCompleted() && r.getDecompiledFunction() != null) {
-                            synchronized (out) { out.write("\u0001" + f.getName() + "\n" + r.getDecompiledFunction().getC()); }
+                        String c = null;
+                        try {
+                            DecompileResults r = d.decompileFunction(f, 20, monitor);
+                            if (r.decompileCompleted() && r.getDecompiledFunction() != null) c = r.getDecompiledFunction().getC();
+                        } catch (RuntimeException e) {
+                            // this one stays out and gets counted, the others still come
                         }
+                        if (c != null) synchronized (out) { out.write("\u0001" + f.getName() + "\n" + c); }
                         int now = done.incrementAndGet();
                         if (now % 10 == 0) synchronized (System.out) { System.out.println("@ghidra " + now + " " + want.size()); }
                     }
