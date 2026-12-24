@@ -71,6 +71,9 @@ static int Sum(int n) { return Pick<int>(n) + 1; }
 static string Name(int n) { Type0<int, string> p = new Type0<int, string>(); p.Put(n); return p.Get(3); }
 static Coin Checked(Coin c) { if (c == null) throw new NullReferenceException(); return Same(c); } }
 
+class Broken : Exception { string why; Broken(string why) { this.why = why; }  static void Fail(string why) { throw new Broken(why); }
+static int Need(Coin c) { if (c == null) throw new Broken("boss"); return c.Worth; } }
+
 class Counter { static int count; Coin thing; object any; int size; int more;
 static object Same(object a) { return a; }
 void Put(object a) { any = a; thing = (Coin)Same(thing); }          // through a pointer to the field, and it asks for the class twice. every c# event looks like that
@@ -79,8 +82,8 @@ void Swap(int n) { int t = more; more = size + n; size = t; } }
 '''
 VOID, INT, STR, BOOL, FLOAT, INTS, LONG, SINT, ENEMIES, COINS = 60, 61, 62, 71, 72, 73, 74, 75, 76, 77
 OBJECT, PLAYER, ENEMY, BAG, STATS, SHOP, COIN, PURSE, MAKER, BOTH = 2, 30, 31, 33, 34, 35, 36, 37, 38, 39   # every 5th type is a struct. BOTH has fields that share a spot
-P, E, B, S, C, U, M, X, W = 120, 124, 132, 140, 144, 148, 152, 128, 112      # their first methods. each has 4, with one thing they take
-names = {'Type30': 'Player', 'Type31': 'Enemy', 'Type33': 'Bag', 'Type34': 'Stats', 'Type35': 'Shop', 'Type36': 'Coin', 'Type37': 'Purse', 'Type38': 'Maker', 'Type28': 'Mixer', 'Type25': 'Tools', 'Type2': 'Object', 'Method8': '.ctor', 'Assembly0.dll': 'mscorlib.dll', 'Assembly1.dll': 'Assembly-CSharp.dll', 'Assembly2.dll': 'UnityEngine.CoreModule.dll'}
+P, E, B, S, C, U, M, X, W, T = 120, 124, 132, 140, 144, 148, 152, 128, 112, 108      # their first methods. each has 4, with one thing they take
+names = {'Type30': 'Player', 'Type31': 'Enemy', 'Type33': 'Bag', 'Type34': 'Stats', 'Type35': 'Shop', 'Type36': 'Coin', 'Type37': 'Purse', 'Type38': 'Maker', 'Type26': 'Exception', 'Type27': 'Broken', 'Type28': 'Mixer', 'Type25': 'Tools', 'Type2': 'Object', 'Method8': '.ctor', 'Assembly0.dll': 'mscorlib.dll', 'Assembly1.dll': 'Assembly-CSharp.dll', 'Assembly2.dll': 'UnityEngine.CoreModule.dll'}
 returns, params, fields, flags, takes = {8: VOID}, {}, {}, {}, {8: 0}
 def method(i, name, back, arg=None, kind=0, static=False):
     names[f'Method{i}'] = name; returns[i] = back
@@ -97,6 +100,7 @@ method(U, '.ctor', VOID, 'size', INT); method(U + 1, 'Add', VOID, 'worth', INT);
 method(M, 'Make', MAKER, 'who', STR, True); method(M + 1, 'Pay', VOID, 'n', INT); method(M + 2, 'Count', VOID, 'n', INT, True); method(M + 3, '.ctor', VOID)
 method(X, 'Same', OBJECT, 'a', OBJECT, True); method(X + 1, 'Put', VOID, 'a', OBJECT); method(X + 2, 'Grow', INT, 'n', INT); method(X + 3, 'Swap', VOID, 'n', INT)
 method(W, 'Mix', COIN, 'c', COIN, True); method(W + 1, 'Sum', INT, 'n', INT, True); method(W + 2, 'Name', STR, 'n', INT, True); method(W + 3, 'Checked', COIN, 'c', COIN, True)
+method(T, '.ctor', VOID, 'why', STR); method(T + 1, 'Fail', VOID, 'why', STR, True); method(T + 2, 'Need', INT, 'c', COIN, True)
 # T is a different type for a class than for a method
 method(0, '.ctor', VOID); method(1, 'Put', VOID, 'a', 65); method(2, 'Get', 78, 'n', INT); method(100, 'Pick', 70, 'a', 70, True)
 # which one, what its class got, what it got, its code
@@ -115,6 +119,7 @@ for k, f in enumerate([('low', INT), ('high', INT), ('whole', PLAYER), ('after',
 for k, f in enumerate([('thing', COIN), ('any', OBJECT), ('size', INT), ('more', INT)]): field(161 + k, *f)
 for k, f in enumerate([('str', INT), ('dex', INT), ('wis', INT), ('luck', INT), ('sum', INT)]): field(170 + k, *f)
 field(160, 'count', SINT)
+for k, f in enumerate([('why', STR), ('a', INT), ('b', INT), ('c', INT), ('d', INT)]): field(135 + k, *f)
 names['Type32'] = 'Counter'
 before = '''
 #undef E
@@ -127,7 +132,7 @@ typedef struct Enemy Enemy; typedef struct { int str, dex, wis, luck, sum; } Sta
 typedef struct { HEAD int health; float speed; String *name; Enemy *target; Ints *scores; } Player;
 struct Enemy { HEAD int armor, hits; Player *owner; Stats stats; float x; };
 typedef struct { HEAD void *bounds; u64 max; Enemy *items[1]; } Enemies; typedef struct { HEAD Ints *coins; Enemies *enemies; Player *owner; int left; char open; } Bag;
-extern void *volatile text3, *volatile text4; extern Class *volatile counter_class, *volatile coin_class, *volatile coins_class, *volatile maker_class;
+extern void *volatile text3, *volatile text4; extern Class *volatile counter_class, *volatile coin_class, *volatile coins_class, *volatile maker_class, *volatile broken_class;
 __attribute__((noinline)) void set_up(void *slot) { __asm__ volatile("" :: "r"(slot) : "memory"); }
 // for the one who cleans up memory
 __attribute__((noinline)) void barrier(void *at, void *what) { __asm__ volatile("" :: "r"(at), "r"(what) : "memory"); }
@@ -138,6 +143,8 @@ __attribute__((noinline)) void throw0(void) { __asm__ volatile("brk 2"); }
 #define DEEPER(n, m) __attribute__((noinline)) void throw##n(void) { throw##m(); __asm__ volatile("nop"); }
 DEEPER(1, 0) DEEPER(2, 1) DEEPER(3, 2) DEEPER(4, 3) DEEPER(5, 4) DEEPER(6, 5) DEEPER(7, 6) DEEPER(8, 7) DEEPER(9, 8)
 __attribute__((noinline, noreturn)) void range_error(void) { throw9(); __builtin_unreachable(); }
+__attribute__((noinline, noreturn)) void cast_error(void) { throw9(); __asm__ volatile("nop"); __builtin_unreachable(); }
+__attribute__((noinline, noreturn)) void throw_it(void *what, void *method) { __asm__ volatile("" :: "r"(what), "r"(method)); throw9(); __builtin_unreachable(); }
 static inline void check(void *p) { if (!p) null_error(); }
 static inline void inside(int i, u64 max) { if ((unsigned)i >= (unsigned)max) range_error(); }
 typedef struct Coin { HEAD int worth; struct Coin *next; char rare; Ints *marks; float weight; } Coin;
@@ -147,28 +154,31 @@ __attribute__((noinline)) void *make_list(Class *k, unsigned n) { void *o; __asm
 // a real game does these thousands of times, that's how they get recognized
 #define ONE(n) E void more##n(Purse *p) { Coin *c = make_object(coin_class); m8(c, 0); p->best = c; barrier(&p->best, c); __asm__ volatile("nop"); }
 E void m8(void *this, void *method); ONE(0) ONE(1) ONE(2) ONE(3) ONE(4) ONE(5)
+#define TWO(n) E int at##n(Ints *a, int i) { set_up(a); inside(i, a->max); return a->items[i] + n; }
+TWO(0) TWO(1) TWO(2) TWO(3) TWO(4) TWO(5)
 E __attribute__((noinline)) void *pick_any(void *a, void *method) { __asm__ volatile("" : "+r"(a) : "r"(method)); return a; }
 E __attribute__((noinline)) int pick_int(int a, void *method) { __asm__ volatile("nop" : "+r"(a) : "r"(method)); return a; }
 E __attribute__((noinline)) void pair_new(void *this, void *method) { __asm__ volatile("nop" : : "r"(this), "r"(method)); }
 E __attribute__((noinline)) void pair_put(void *this, int a, void *method) { __asm__ volatile("nop" : : "r"(this), "r"(a), "r"(method)); }
 E __attribute__((noinline)) String *pair_get(void *this, int n, void *method) { __asm__ volatile("nop" : "+r"(this) : "r"(n), "r"(method)); return this; }
+typedef struct { HEAD String *why; int a, b, c, d; } Broken; E void m108(Broken *this, String *why, void *method);
 #define SETUP(...) static char ready; if (!ready) { __VA_ARGS__; ready = 1; }
 E void m8(void *this, void *method); E void m144(Coin *this, int worth, void *method); E int m145(Coin *this, void *method); E void m146(Coin *this, int value, void *method); E int m151(Purse *this, int n, void *method);
 #define START(k) if (HAS_START(k) && !k->started) start_class(k);
 E int m124(Enemy *this, int damage, void *method); E int m120(Player *this, int amount, void *method);
 '''
 # the globals the code gets its strings and classes from: what kind, its number, and what the feed has to call it
-slots = {'text3': (5, 3, 'str_3'), 'text4': (5, 4, 'str_4'), 'counter_class': (1, 32, 'cls_32'), 'coin_class': (1, 36, 'cls_36'), 'coins_class': (1, 77, 'arr_ac36'), 'maker_class': (1, 38, 'cls_38'),
+slots = {'text3': (5, 3, 'str_3'), 'text4': (5, 4, 'str_4'), 'counter_class': (1, 32, 'cls_32'), 'coin_class': (1, 36, 'cls_36'), 'coins_class': (1, 77, 'arr_ac36'), 'maker_class': (1, 38, 'cls_38'), 'broken_class': (1, 27, 'cls_27'), 'fail_method': (3, 109, 'mth_109'), 'need_method': (3, 110, 'mth_110'),
     'pair_class': (1, 64, 'typ_64'), 'pick_coin': (6, 0, 'gen_0'), 'pick_n': (6, 1, 'gen_1'), 'pair_ctor': (6, 2, 'gen_2'), 'put_n': (6, 3, 'gen_3'), 'get_n': (6, 4, 'gen_4'),
     # these only end up in script.json
     'some_type': (2, 63, None), 'some_method': (3, 120, 'mth_120'), 'some_field': (4, 3, None)}
-script = {'pair_class': ('ScriptMetadata', dict(Name='Fake.Space.Type0<int, string>_TypeInfo', Signature='Fake_Space_Type0_int__string__c*')), 'maker_class': ('ScriptMetadata', dict(Name='Fake.Space.Maker_TypeInfo', Signature='Fake_Space_Maker_c*')), 'text3': ('ScriptString', dict(Value='the "big" boss')), 'text4': ('ScriptString', dict(Value='boss')), 'counter_class': ('ScriptMetadata', dict(Name='Fake.Space.Counter_TypeInfo', Signature='Fake_Space_Counter_c*')),
+script = {'broken_class': ('ScriptMetadata', dict(Name='Fake.Space.Broken_TypeInfo', Signature='Fake_Space_Broken_c*')), **{f'{n}_method': ('ScriptMetadataMethod', dict(Name=f'Method$Fake.Space.Broken.{n.title()}()', MethodAddress=f'm{T + k}')) for k, n in ((1, 'fail'), (2, 'need'))}, 'pair_class': ('ScriptMetadata', dict(Name='Fake.Space.Type0<int, string>_TypeInfo', Signature='Fake_Space_Type0_int__string__c*')), 'maker_class': ('ScriptMetadata', dict(Name='Fake.Space.Maker_TypeInfo', Signature='Fake_Space_Maker_c*')), 'text3': ('ScriptString', dict(Value='the "big" boss')), 'text4': ('ScriptString', dict(Value='boss')), 'counter_class': ('ScriptMetadata', dict(Name='Fake.Space.Counter_TypeInfo', Signature='Fake_Space_Counter_c*')),
     'coin_class': ('ScriptMetadata', dict(Name='Fake.Space.Coin_TypeInfo', Signature='Fake_Space_Coin_c*')), 'coins_class': ('ScriptMetadata', dict(Name='Fake.Space.Coin[]_TypeInfo', Signature='Il2CppClass*')),
     'some_type': ('ScriptMetadata', dict(Name='Fake.Space.Type3[]_var', Signature='Il2CppType*')), 'some_method': ('ScriptMetadataMethod', dict(Name='Method$Fake.Space.Player.TakeDamage()', MethodAddress='m120')),
     'some_field': ('ScriptMetadata', dict(Name='Field$Fake.Space.Type3.field15', Signature=None))}
 def inside_class(ver):
     # il2cpp's class got two pointers more in 24.1, and one more in 24.2
-    a, b = {'24.0': (0xa0, 0xbc), '24.1': (0xb8, 0xd8)}.get(ver, (0xb8, 0xe0))
+    a, b = {'24.0': (0xa0, 0xbc), '24.1': (0xb8, 0xd8)}.get(ver, (0xb8, 0xe0 if float(ver) < 39 else 0xe4))   # newer ones ask the one behind it
     return f'\n#define STATICS {a}\n#define STARTED {b}\n'
 def filled(ver):
     # til 26 they start empty and a list in the metadata says what goes in, after that the lib has it
@@ -208,12 +218,15 @@ code = {
  M + 1: 'E void m153(Maker *this, int n, void *method) { Player *o = this->owner; if (o) { m120(o, n, 0); Coin *c = this->next; if (c) { m146(c, n, 0); return; } } null_error(); }',
  M + 2: 'E void m154(int n, void *method) { SETUP(set_up(&counter_class)) Class *k = counter_class; START(k) int *c = k->statics; *c = *c + n; k = counter_class; START(k) c = k->statics; *c = *c + 1; k = counter_class; START(k) c = k->statics; *c = *c * n; }',
  M + 3: 'E void m155(Maker *this, void *method) { m8(this, 0); }',
+ T: 'E void m108(Broken *this, String *why, void *method) { m8(this, 0); this->why = why; barrier(&this->why, why); }',
+ T + 1: 'E void m109(String *why, void *method) { SETUP(set_up(&broken_class)) Broken *b = make_object(broken_class); m108(b, why, 0); set_up(&fail_method); throw_it(b, fail_method); }',
+ T + 2: 'E int m110(Coin *c, void *method) { SETUP(set_up(&coin_class)) if (!c) { set_up(&broken_class); Broken *b = make_object(broken_class); set_up(&text4); m108(b, text4, 0); set_up(&need_method); throw_it(b, need_method); } return m145(c, 0); }',
  W: 'E Coin *m112(Coin *c, void *method) { SETUP(set_up(&pick_coin)) return pick_any(c, pick_coin); }',
  W + 1: 'E int m113(int n, void *method) { SETUP(set_up(&pick_n)) return pick_int(n, pick_n) + 1; }',
  W + 2: 'E String *m114(int n, void *method) { SETUP(set_up(&pair_class); set_up(&pair_ctor); set_up(&put_n); set_up(&get_n)) void *p = make_object(pair_class); pair_new(p, pair_ctor); check(p); pair_put(p, n, put_n); return pair_get(p, 3, get_n); }',
  W + 3: 'E Coin *m128(Coin *a, void *method); E Coin *m115(Coin *c, void *method) { check(c); return m128(c, 0); }',
  X: 'E Coin *m128(Coin *a, void *method) { __asm__ volatile("" : "+r"(a)); return a; }',
- X + 1: 'E Coin *m128(Coin *a, void *method); E void m129(Counter *this, Coin *a, void *method) { SETUP(set_up(&coin_class)) this->any = a; barrier(&this->any, a); Coin **at = &this->thing, *c = m128(*at, 0); if (!c) *at = 0; else { Class *k = coin_class; if (((void **)c)[0] != k) range_error(); *at = c; if (((void **)c)[0] != k) range_error(); } barrier(at, c); }',
+ X + 1: 'E Coin *m128(Coin *a, void *method); E void m129(Counter *this, Coin *a, void *method) { SETUP(set_up(&coin_class)) this->any = a; barrier(&this->any, a); Coin **at = &this->thing, *c = m128(*at, 0); if (!c) *at = 0; else { Class *k = coin_class; if (((void **)c)[0] != k) cast_error(); *at = c; if (((void **)c)[0] != k) cast_error(); } barrier(at, c); }',
  X + 2: 'E int m130(Counter *this, int n, void *method) { return this->size += n; }',
  X + 3: 'E void m131(Counter *this, int n, void *method) { int *a = &this->more, *b = &this->size, t = *a; *a = *b + n; *b = t; }',
 }
@@ -221,6 +234,6 @@ if __name__ == '__main__':
     out, ver = sys.argv[1:3]
     if float(ver) >= 107: del slots['some_type'], script['some_type']   # those don't have that kind
     here = os.path.dirname(os.path.abspath(__file__)); how = out + '/game.json'
-    json.dump(dict(generic=generic, missing=[0, 1, 2, 100], names=names, returns=returns, params=params, fields=fields, flags={**flags, 'cc': '-Os -fno-strict-aliasing'}, takes=takes, props={COIN: 2, 0: 29}, getters={29: 1, 30: 3}, setters={29: 2}, parents={COIN: 68, PURSE: COIN, MAKER: 68, 32: 68, 28: 68}, kinds={OBJECT: 0x1c}, bits={STATS: 1, BOTH: 1}, text={3: 'the "big" boss', 4: 'boss'}, before=inside_class(ver) + before + filled(ver), code=code, slots=[(n, s[2]) for n, s in slots.items()], script=script, usages=[k << 29 | i for k, i, _ in slots.values()],
-        offsets={PLAYER: [16, 20, 24, 32, 40], ENEMY: [16, 20, 24, 32, 52], STATS: [16, 20, 24, 28, 32], 32: [0, 16, 24, 32, 40], BAG: [16, 24, 32, 40, 44], SHOP: [16, 24, 32, 40, 44], COIN: [16, 24, 32, 40, 48], PURSE: [56, 64, 72, 80, 84], MAKER: [16, 24, 32, 40, 48], BOTH: [16, 20, 16, 24, 16]}, sizes={32: 48, STATS: 36, MAKER: 56, BOTH: 32, PLAYER: 48, ENEMY: 56, BAG: 48, SHOP: 48, COIN: 56, PURSE: 88}), open(how, 'w'))
+    json.dump(dict(generic=generic, missing=[0, 1, 2, 100], names=names, returns=returns, params=params, fields=fields, flags={**flags, 'cc': '-Os -fno-strict-aliasing'}, takes=takes, props={COIN: 2, 0: 29}, getters={29: 1, 30: 3}, setters={29: 2}, parents={COIN: 68, PURSE: COIN, MAKER: 68, 32: 68, 28: 68, 26: 68, 27: 26}, kinds={OBJECT: 0x1c}, bits={STATS: 1, BOTH: 1}, text={3: 'the "big" boss', 4: 'boss'}, before=inside_class(ver) + before + filled(ver), code=code, slots=[(n, s[2]) for n, s in slots.items()], script=script, usages=[k << 29 | i for k, i, _ in slots.values()],
+        offsets={27: [16, 24, 28, 32, 36], PLAYER: [16, 20, 24, 32, 40], ENEMY: [16, 20, 24, 32, 52], STATS: [16, 20, 24, 28, 32], 32: [0, 16, 24, 32, 40], BAG: [16, 24, 32, 40, 44], SHOP: [16, 24, 32, 40, 44], COIN: [16, 24, 32, 40, 48], PURSE: [56, 64, 72, 80, 84], MAKER: [16, 24, 32, 40, 48], BOTH: [16, 20, 16, 24, 16]}, sizes={26: 16, 27: 40, 32: 48, STATS: 36, MAKER: 56, BOTH: 32, PLAYER: 48, ENEMY: 56, BAG: 48, SHOP: 48, COIN: 56, PURSE: 88}), open(how, 'w'))
     subprocess.check_call([sys.executable, here + '/clean.py', out + '/game.dat', ver, how]); subprocess.check_call([sys.executable, here + '/link.py', out, ver, how])

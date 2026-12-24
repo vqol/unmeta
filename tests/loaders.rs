@@ -752,8 +752,8 @@ fn code_through_ghidra() {
     };
     good("one", save(&pretend("good", "echo '@ghidra 50 80'; cat $from > $1"), "one"));
     // it broke in the middle of a method: that one is gone, the ones before it are still good
-    let cut = fs::read_to_string(format!("{SRC}/fake/ghidra.txt")).unwrap()[..9991].matches('\u{1}').count() - 1;
-    let said = save(&pretend("half", "head -c 9991 $from > $1; echo 'ERROR it broke'; exit 1"), "two");
+    let cut = fs::read_to_string(format!("{SRC}/fake/ghidra.txt")).unwrap()[..10463].matches('\u{1}').count() - 1;
+    let said = save(&pretend("half", "head -c 10463 $from > $1; echo 'ERROR it broke'; exit 1"), "two");
     assert!(said.contains(&format!("ghidra stopped in the middle (exit status: 1), so {} methods are missing. ERROR it broke", 79 - cut)), "{said}");
     assert!(said.contains(&format!(" {} didn't work", 79 - cut)) && read("two", "Player.cs") == fs::read_to_string(format!("{SRC}/fake/csharp/Player.cs")).unwrap(), "{said}");
     let said = save(&pretend("nothing", "printf '\\001m_120\\nint m_120(' > $1; echo 'ERROR it broke'; exit 1"), "none");
@@ -802,9 +802,16 @@ fn slots_of_every_version() {
                 // every one of these throws by calling the one before it
                 let feed = fs::read_to_string(d.join("feed.txt")).unwrap();
                 let names = Command::new("nm").arg(d.join("game.so")).output().map(|o| String::from_utf8(o.stdout).unwrap());
-                for l in names.unwrap().lines().filter(|l| l.contains(" throw") || l.ends_with(" range_error")) {
+                for l in names.unwrap().lines().filter(|l| l.contains(" throw") || l.ends_with("_error") || l.ends_with(" start_class")) {
                     let (at, name) = l.split_once(' ').unwrap();
-                    assert!(feed.contains(&format!("\nN\t{}\n", u64::from_str_radix(at, 16).unwrap())), "{version}: {name} never comes back");
+                    let at = u64::from_str_radix(at, 16).unwrap();
+                    let want = match &name[2..] {
+                        "null_error" => format!("\nN\t{at}\tnull\n"),
+                        "range_error" => format!("\nN\t{at}\trange\n"),
+                        "start_class" => format!("\nW\t{at}\tstart\n"),
+                        _ => format!("\nN\t{at}\n"),
+                    };
+                    assert!(version == "106" && name.ends_with("start_class") || feed.contains(&want), "{version}: {name}\n{feed}");
                 }
             }
             for f in fs::read_dir(format!("{SRC}/fake/csharp")).unwrap() {

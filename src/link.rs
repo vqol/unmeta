@@ -296,6 +296,18 @@ impl csharp::Names for Linked<'_> {
         let mine = self.s.rows("methods", ["owner", "name", "paramCount", "flags"]).filter(|m| m[0] == class);
         Some(mine.into_iter().any(|m| m[2] == 0 && m[3] & 0x10 == 0 && self.s.string(m[1]) == ".ctor"))
     }
+    fn is_error(&self, mut i: u32) -> bool {
+        for _ in 0..32 {
+            let Some([name, parent]) = self.s.row("typeDefinitions", i, ["name", "parent"]) else { return false };
+            let up = self.types.as_ref().and_then(|t| self.def_of(t, self.type_place(parent)?));
+            if self.s.string(name) == "Exception" && self.type_place(parent).is_some_and(|p| u32at(self.b, p as usize + 8) >> 16 & 0xff == 0x1c) {
+                return true;
+            }
+            let Some(up) = up else { return false };
+            i = up;
+        }
+        false
+    }
     fn is_object(&self, i: u32) -> bool {
         self.s.row("typeDefinitions", i, ["byval"]).is_some_and(|r| self.bits(r[0]) >> 16 & 0xff == 0x1c)
     }
@@ -906,13 +918,68 @@ impl Linked<'_> {
         for (at, what) in self.helpers(started as u64, &stubs.iter().copied().collect()).into_iter().filter(|h| stops.binary_search(&h.0).is_err()) {
             let _ = writeln!(out, "W\t{at}\t{what}");
         }
+        let (null, range) = self.checks(&stops, &stubs.iter().copied().collect());
         for at in stops {
-            let _ = writeln!(out, "N\t{at}");
+            let what = if null == Some(at) { "\tnull" } else if range == Some(at) { "\trange" } else { "" };
+            let _ = writeln!(out, "N\t{at}{what}");
         }
         for (at, to) in stubs {
             let _ = writeln!(out, "J\t{at}\t{to}");
         }
         out
+    }
+
+    /// which one of those is for `x is null`, and which for `list[i]` when the list is shorter. c# checks both all the time,
+    /// so nearly everybody who calls it gets there right after an "is it 0" or "is it more than that"
+    fn checks(&self, stops: &[u64], stubs: &HashMap<u64, u64>) -> (Option<u64>, Option<u64>) {
+        let word = |a: u64| self.b.get(a as usize..a as usize + 4).map_or(0, |b| u32at(b, 0));
+        // 1 = it's 0, 2 = it's too much. the other way around it jumps over the call
+        let (mut there, mut calls): (HashMap<u64, u8>, Vec<(u64, u64)>) = Default::default();
+        for x in &self.e.exec {
+            for at in (x.0.next_multiple_of(4)..x.1.min(self.b.len() as u64)).step_by(4) {
+                let w = word(at);
+                match step(w, at) {
+                    Step::Maybe(to) => {
+                        let (goes, stays) = match w >> 24 {
+                            0xb4 => (1, 0),
+                            0xb5 => (0, 1),
+                            // list[0] when there's nothing in it
+                            0x34 => (2, 0),
+                            0x35 => (0, 2),
+                            // hs, ls, lo, hi, and it already knows it can't be more: eq, ne
+                            0x54 => match w & 31 {
+                                2 | 9 => (2, 0),
+                                3 | 8 => (0, 2),
+                                0 | 1 => (2, 2),
+                                _ => continue,
+                            },
+                            _ => continue,
+                        };
+                        *there.entry(to).or_default() |= goes;
+                        *there.entry(at + 4).or_default() |= stays;
+                    }
+                    Step::Call(to) | Step::Jump(to) => {
+                        let to = stubs.get(&to).copied().unwrap_or(to);
+                        if stops.binary_search(&to).is_ok() {
+                            calls.push((at, to));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut votes: HashMap<u64, [u32; 3]> = HashMap::new();
+        for (at, to) in calls {
+            let (v, how) = (votes.entry(to).or_default(), there.get(&at).copied().unwrap_or(0));
+            v[0] += 1;
+            v[1] += (how & 1 != 0) as u32;
+            v[2] += (how & 2 != 0) as u32;
+        }
+        let best = |k: usize| {
+            let (at, v) = votes.iter().max_by_key(|(at, v)| (v[k], std::cmp::Reverse(**at)))?;
+            (v[k] >= 4 && v[k] * 10 >= v[0] * 8).then_some(*at)
+        };
+        (best(1), best(2))
     }
 
     /// (funcs that never come back, like the one that throws, and little ones that only jump to another one: from, to)
@@ -1065,7 +1132,7 @@ impl Linked<'_> {
                     // ldr w, [class, started]; cbnz w, over it; bl
                     let asked = (1..=2).any(|k| word(at.wrapping_sub(k * 4)) >> 24 == 0x35) && (2..=6).any(|k| {
                         let w = word(at.wrapping_sub(k * 4));
-                        w & 0xffc0_0000 == 0xb940_0000 && (w >> 10 & 0xfff) as u64 * 4 == started
+                        w & 0xffc0_0000 == 0xb940_0000 && (w >> 10 & 0xfff) as u64 * 4 & !4 == started & !4
                     });
                     v[0] += asked as u32;
                     v[2] += wrote.is_some_and(|(place, what, reg, when)| at - when <= 24 && r[0] == Some(place) && (r[1] == what && what.is_some() || reg == 1 && r[1].is_none())) as u32;

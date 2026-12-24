@@ -29,9 +29,8 @@ public class Mixer
 
     public static Coin Checked(Coin c)
     {
-        // not all c# yet: it stops with an error, no idea which one
         if (c == null) {
-            throw new Exception();
+            throw new NullReferenceException();
         }
         return Counter.Same(c);
     }

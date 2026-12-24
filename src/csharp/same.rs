@@ -66,6 +66,9 @@ impl Names for Fake {
     fn comes_from(&self, _: u32, _: u32) -> bool {
         false
     }
+    fn is_error(&self, _: u32) -> bool {
+        false
+    }
     fn is_object(&self, _: u32) -> bool {
         false
     }

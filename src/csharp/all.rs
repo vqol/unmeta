@@ -445,6 +445,12 @@ impl Run<'_> {
     fn call(&mut self, f: &X, args: &[X]) -> Result<V, No> {
         let n = name(f).unwrap_or("").to_string();
         if n.starts_with("stop_") {
+            // what it throws, if that's something of its own
+            if let (false, Some(x)) = (n.starts_with("stop_null_") || n.starts_with("stop_range_"), args.first().filter(|x| !junk(x))) {
+                if let Ok(x) = self.x(x) {
+                    self.said.push(format!("throw {}", self.say(&x)));
+                }
+            }
             return Err(No::Throw);
         }
         if n.starts_with("ready_") {

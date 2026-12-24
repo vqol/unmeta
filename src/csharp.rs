@@ -31,6 +31,8 @@ pub trait Names {
     fn empty_new(&self, class: u32) -> Option<bool>;
     /// the one that everything comes from
     fn is_object(&self, i: u32) -> bool;
+    /// can you throw it?
+    fn is_error(&self, i: u32) -> bool;
 }
 
 pub struct Method {
@@ -1113,6 +1115,42 @@ impl Work<'_> {
                 b.remove(i);
             }
         });
+        // `x = new Thing(); throw x`, and the method it's in is only there for il2cpp
+        let mut used: HashMap<String, usize> = HashMap::new();
+        each(b, &mut |x| if let X::Name(n) = x { *used.entry(n.clone()).or_default() += 1 });
+        lists(b, &mut |b| {
+            let mut i = 0;
+            while i < b.len() {
+                let gone = match &b[i] {
+                    S::Do(X::Call(_, args)) if stops(&b[i]) && args.len() == 2 => match (&args[1], i.checked_sub(1).map(|k| &b[k])) {
+                        (X::Name(m), _) if m.starts_with("mth_") => Some(false),
+                        (z, _) if zero(z) => Some(false),
+                        (X::Name(v), Some(S::Do(X::Bin("=", to, m)))) if name(to) == Some(v) && name(bare_all(m)).is_some_and(|m| m.starts_with("mth_")) => Some(true),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let (Some(_), S::Do(X::Call(_, args))) = (gone, &mut b[i]) {
+                    args.truncate(1);
+                }
+                if gone == Some(true) {
+                    i -= 1;
+                    b.remove(i);
+                }
+                if let (true, Some(S::Do(X::Bin("=", v, new)))) = (stops(&b[i]), i.checked_sub(1).map(|k| &b[k])) {
+                    let made = matches!(&**new, X::Call(f, _) if name(f).is_some_and(|f| f.starts_with("new_")));
+                    let (v, new) = ((**v).clone(), (**new).clone());
+                    if let (true, Some(2), S::Do(X::Call(_, args))) = (made, name(&v).and_then(|v| used.get(v)).copied(), &mut b[i]) {
+                        if args.first().is_some_and(|a| *bare_all(a) == v) {
+                            args[0] = new;
+                            i -= 1;
+                            b.remove(i);
+                        }
+                    }
+                }
+                i += 1;
+            }
+        });
         if filled_in {
             // now it's clear what those are
             self.better_kinds(b);
@@ -1453,7 +1491,18 @@ impl Work<'_> {
         let pad = "    ".repeat(deep);
         let mut inside = |me: &mut Self, b: &[S], out: &mut String| me.block(b, deep + 1, names, known, out);
         match s {
-            S::Do(_) if stops(s) => {
+            S::Do(X::Call(f, args)) if stops(s) => {
+                let which = name(f).unwrap_or_default();
+                let known = if which.starts_with("stop_null_") { Some("NullReferenceException") } else { which.starts_with("stop_range_").then_some("IndexOutOfRangeException") };
+                if let Some(k) = known {
+                    let _ = writeln!(out, "{pad}throw new {k}();");
+                    return;
+                }
+                if let Some(x) = args.first().filter(|x| self.kind(x).and_then(|k| id(k.strip_suffix('*')?, "T_")).is_some_and(|k| self.n.is_error(k))) {
+                    let x = self.x(x, 0, names);
+                    let _ = writeln!(out, "{pad}throw {x};");
+                    return;
+                }
                 self.odd("it stops with an error, no idea which one");
                 let _ = writeln!(out, "{pad}throw new Exception();");
             }
@@ -1733,12 +1782,20 @@ fn turned(b: &mut Vec<S>, any: bool) {
     }
 }
 
+/// is this the error c# would stop with? `if (x == null) throw new Thing()` is one somebody wrote
+fn by_itself(c: &X, s: &S) -> bool {
+    let S::Do(X::Call(f, args)) = s else { return false };
+    let Some(f) = name(f).and_then(|f| f.strip_prefix("stop_")) else { return false };
+    let null = matches!(c, X::Bin("==", _, z) if zero(z)) && !matches!(c, X::Bin(_, n, _) if matches!(bare(n), X::Dot(_, l) if l == "Length"));
+    if null { f.starts_with("null_") || !f.starts_with("range_") && args.is_empty() } else { f.starts_with("range_") || !f.starts_with("null_") && args.is_empty() }
+}
+
 /// c# checks these by itself, but only drop the check when what's behind it really uses the thing
 fn unasked(n: &dyn Names, b: &mut Vec<S>) {
     let mut i = 0;
     while i < b.len() {
         let gone = match &b[i] {
-            S::If(c, yes, no) if yes.len() == 1 && no.is_empty() && stops(&yes[0]) => implied(n, c, &b[i + 1..]),
+            S::If(c, yes, no) if yes.len() == 1 && no.is_empty() && by_itself(c, &yes[0]) => implied(n, c, &b[i + 1..]),
             _ => false,
         };
         if gone { drop(b.remove(i)) } else { i += 1 }

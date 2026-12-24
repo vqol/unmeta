@@ -209,10 +209,14 @@ public class unmeta_ghidra extends GhidraScript {
         each(feed, "N", l -> {
             Address at = base.add(Long.parseLong(l[1]));
             Function f = funcs.getFunctionAt(at);
-            if (f == null && funcs.getFunctionContaining(at) == null) f = funcs.createFunction("stop_" + l[1], at, new AddressSet(at, at), SourceType.USER_DEFINED);
+            // it says which one it is when that's clear
+            String name = "stop_" + (l.length > 2 ? l[2] + "_" : "") + l[1];
+            if (f == null && funcs.getFunctionContaining(at) == null) f = funcs.createFunction(name, at, new AddressSet(at, at), SourceType.USER_DEFINED);
             if (f == null) return;
             f.setNoReturn(true);
-            if (!ours(f)) f.setName("stop_" + l[1], SourceType.USER_DEFINED);
+            if (ours(f)) return;
+            f.setName(name, SourceType.USER_DEFINED);
+            if (l.length > 2) f.updateFunction(null, new ReturnParameterImpl(VoidDataType.dataType, currentProgram), new ArrayList<Parameter>(), Function.FunctionUpdateType.DYNAMIC_STORAGE_FORMAL_PARAMS, true, SourceType.USER_DEFINED);
         });
 
         // J = only jumps to that one, so it can have its name and everything
