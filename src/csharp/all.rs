@@ -1093,5 +1093,5 @@ fn every_method_of_the_fake_one() {
         n += translate(c, 33, &same::Fake).is_some() as usize;
     }
     let all = ALL.lock().unwrap();
-    assert!(n >= 75 && all.1.is_empty(), "{n} {:#?}\n{}", all.0, all.1.join("\n"));
+    assert!(n >= 71 && all.1.is_empty(), "{n} {:#?}\n{}", all.0, all.1.join("\n"));
 }

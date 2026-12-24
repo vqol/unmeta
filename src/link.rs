@@ -491,6 +491,23 @@ impl Linked<'_> {
         Some(move |name: &str| (first..end).find(|i| self.s.row("fields", *i, ["name"]).is_some_and(|r| self.s.string(r[0]) == name)))
     }
 
+    /// `delegate void Pressed(int n);` is all somebody wrote, the four methods in there are il2cpp's. gives back the one with the arguments
+    fn delegate_call(&self, i: u32) -> Option<u32> {
+        if !csharp::Names::is_delegate(self, &i.to_string()) {
+            return None;
+        }
+        let [first, many] = self.s.row("typeDefinitions", i, ["methods", "methodCount"])?;
+        let mut call = None;
+        for m in first..first.checked_add(many)? {
+            match &self.s.string(self.s.row("methods", m, ["name"])?[0])[..] {
+                "Invoke" if call.is_none() => call = Some(m),
+                ".ctor" | "BeginInvoke" | "EndInvoke" => {}
+                _ => return None,
+            }
+        }
+        call
+    }
+
     /// `int Lives { get; set; }` keeps it in a field nobody can write the name of
     fn own_name(&self, n: &str) -> String {
         n.strip_prefix('<').and_then(|n| n.strip_suffix(">k__BackingField")).filter(|n| !n.contains('.')).unwrap_or(n).into()
@@ -800,6 +817,11 @@ impl Linked<'_> {
         let s = self.s;
         let mut out = String::new();
         let [flags, bits, parent, f0, m0, fn_, mn] = s.row("typeDefinitions", i, ["flags", "bits", "parent", "fields", "methods", "fieldCount", "methodCount"])?;
+        if let Some(m) = self.delegate_call(i).filter(|_| near) {
+            let [back, p0, pn] = s.row("methods", m, ["return", "params", "paramCount"])?;
+            let args: Vec<String> = (0..pn).map_while(|k| s.row("parameters", p0.checked_add(k)?, ["name", "type"])).map(|p| format!("{} {}", say(self.type_at(p[1])), s.string(p[0]))).collect();
+            return Some(format!("{}delegate {} {}({});\n", access(flags & 7, true), say(self.type_at(back)), say(self.type_name(i)), args.join(", ")));
+        }
         let what = if flags & 0x20 != 0 { "interface" } else if bits & 2 != 0 { "enum" } else if bits & 1 != 0 { "struct" } else { "class" };
         let from = if what == "class" && parent != NONE { say(self.type_at(parent)) } else { "object".into() };
         let _ = writeln!(out, "{}{}{what} {}{}\n{{", access(flags & 7, true), if what == "class" && flags & 0x180 == 0x180 { "static " } else if what == "class" && flags & 0x80 != 0 { "abstract " } else { "" },
@@ -908,6 +930,7 @@ impl Linked<'_> {
             for i in (0..count).map_while(|k| first.checked_add(k)) {
                 let Some([m0, mn]) = self.s.row("typeDefinitions", i, ["methods", "methodCount"]) else { break };
                 let mut code = HashMap::new();
+                let mn = if self.delegate_call(i).is_some() { 0 } else { mn };
                 for m in (0..mn).map_while(|k| m0.checked_add(k)) {
                     if self.methods.get(m as usize).copied().flatten().is_none() {
                         continue;
@@ -1018,6 +1041,12 @@ impl Linked<'_> {
             if wanted(&name) {
                 let how = 1 + (name == "Assembly-CSharp.dll") as u8;
                 want.iter_mut().skip(first as usize).take(n as usize).for_each(|w| *w = how);
+            }
+        }
+        // nobody wrote what's in those
+        for (i, w) in want.iter_mut().enumerate().filter(|w| *w.1 > 0) {
+            if self.delegate_call(i as u32).is_some() {
+                *w = 0;
             }
         }
         let mut same: HashMap<u64, u32> = HashMap::new();
