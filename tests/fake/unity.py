@@ -190,7 +190,7 @@ def check_dressed(d):
         'far': (['far'], kd('far', 1, 1, 1) + ['map_Kd ../pictures/hero_side.png']), 'bundled': (['b'], kd('b', 1, 1, 1) + ['map_Kd ../pictures/hero_face.png']),
         'two parts': (['red', 'blue'], kd('red', 1, 0, 0) + kd('blue', 0, 0, 1)), 'one without': (['nothing', 'blue'], kd('blue', 0, 0, 1)), 'most': (['blue'], kd('blue', 0, 0, 1)),
         'only the second part': (['nothing', 'red'], kd('red', 1, 0, 0)), 'two pictures': None, 'not there': None, 'skin': (['red'], kd('red', 1, 0, 0)),
-        'line': (['a_map_Kd b'], kd('a_map_Kd b', 1, 1, 1)), 'no picture': (['gone'], kd('gone', 1, 1, 1) + ["# there's a picture on this, but it couldn't be saved"]),
+        'line': (['a_map_Kd b'], kd('a_map_Kd b', 1, 1, 1)), 'no picture': (['gone'], kd('gone', 1, 1, 1) + ["# there's a picture on this, but it isn't saved"]),
     }
     for n, w in want.items(): assert get(n) == w, (n, get(n), w)
     (one, two), m = get('names'); assert {one, two} == {'red', 'red (2)'} and m == kd(one, 0, 1, 0) + kd(two, 1, 0, 0), m
@@ -208,6 +208,20 @@ def many(out):
             z.writestr('assets/aa/%d.bundle' % k, bundle(v, [('x', serialized(v, [(28, bytes(pic)), (49, story), (28, t)], True))], 'plain'))
         z.writestr('assets/last.png', b'\x89PNG damaged')
     b = open(out, 'rb').read(); open(out, 'wb').write(b.replace(b'PNG damaged', b'PNG DAMAGED'))
+
+# what every game has because unity (or android) put it there, and things next to it that only look like it
+def common(out):
+    v = (6000, 2); t, _ = texture(v, False); use = i(0, 0, 0) + i(6, 1); size = i(W, H, len(PIC) * 4); rgba = i(4, 1) + pack('????', True, False, False, True)
+    assert t.count(use) == t.count(size) == t.count(rgba) == 1
+    def pic(name, tag=0, w=W, h=H): return 28, s(name) + t[len(s(b'hero/face')):].replace(use, i(0, 0, 0) + i(tag, 1)).replace(size, i(w, h, w * h * 4)).replace(s(b''.join(b''.join(PIC[y * W:y * W + W]) for y in reversed(range(H)))), s(bytes(range(256)) * (w * h // 64) + bytes(w * h * 4 % 256)))
+    own = [(28, t), pic(b'Lightmap-0_comp_light', 2), pic(b'Lightmap-0_comp_dir'), pic(b'cave_final', 8), pic(b'cave_dir'), pic(b'cave_shadowmask'), pic(b'wrong_way_dir'), pic(b'cave_dir', 0, 16, 16), pic(b'bumps', 4), pic(b'button', 6),
+        pic(b'UISprite', 6, 32, 32), pic(b'Background', 6), pic(b'EmojiOne'), (49, s(b'LineBreaking Leading Characters') + s(b'x')), (49, s(b'story') + s(TEXT)), (43, mesh(v, b'Cube'))]
+    with zipfile.ZipFile(out, 'w') as z:
+        z.writestr('classes.dex', b'dex\n035\0' + bytes(100))
+        for n in ('drawable-hdpi/abc_btn_radio.png', 'drawable-hdpi/icon.png', 'raw/abc_song.ogg'): z.writestr('res/' + n, b'OggS normal' if 'ogg' in n else b'\x89PNG\r\n\x1a\nnormal')
+        z.writestr('assets/bin/Data/unity default resources', serialized(v, [pic(b'button'), (43, mesh(v, b'Sphere')), (28, t[:-3])], False))
+        z.writestr('assets/bin/Data/Resources/unity_builtin_extra', serialized(v, [pic(b'Knob')], False))
+        z.writestr('assets/bin/Data/level0', serialized(v, own, False, [b'unity default resources']))
 
 def pixels(b):
     assert b[:8] == b'\x89PNG\r\n\x1a\n'; at = 8; d = b''
@@ -236,4 +250,4 @@ def check(d):
     assert r(u + 'sounds/boom.fsb') == SOUND and r(u + 'texts/story.txt') == TEXT
     assert r('res/icon.png') == b'\x89PNG\r\n\x1a\nnormal'
 
-if __name__ == '__main__': {'make': make, 'many': many, 'dressed': dressed, 'check': check, 'check_dressed': check_dressed}[sys.argv[1]](*sys.argv[2:])
+if __name__ == '__main__': {'make': make, 'many': many, 'dressed': dressed, 'common': common, 'check': check, 'check_dressed': check_dressed}[sys.argv[1]](*sys.argv[2:])

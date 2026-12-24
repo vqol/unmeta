@@ -90,7 +90,7 @@ unmeta app.apk folder
 # same, plus code you can really read: .java files, and .cs for unity
 unmeta app.apk folder --source
 
-# same, plus its pictures, 3d models, sounds and texts
+# same, plus its pictures, 3d models, sounds and texts. the ones in every game (unity's buttons and logos, light maps) stay out
 unmeta app.apk folder --assets
 
 # everything in it as text you can change: code as smali, layouts, texts, the manifest. then back to an app, signed with your own key

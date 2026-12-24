@@ -235,6 +235,28 @@ fn unity_models_with_pictures() {
     run("check_dressed", d.join("out"));
 }
 
+/// buttons, watermarks and light maps are in every unity game, nobody's looking for those
+#[test]
+fn only_the_games_own_assets() {
+    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("common");
+    let _ = fs::remove_dir_all(&d);
+    fs::create_dir_all(&d).unwrap();
+    let o = Command::new("python3").arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake/unity.py")).arg("common").arg(d.join("app.apk")).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).arg(d.join("app.apk")).arg(d.join("out")).args(["--assets", "-v"]).output().unwrap();
+    let said = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+    let got = files(&d.join("out"));
+    let mut got: Vec<&str> = got.keys().map(|n| n.trim_start_matches("unity assets/")).collect();
+    got.sort();
+    // the same name isn't enough: another size, or no light map that goes with it
+    assert_eq!(got, ["classes.dex", "models/Cube.obj", "pictures/Background.png", "pictures/bumps.png", "pictures/button.png", "pictures/cave_dir.png", "pictures/hero_face.png", "pictures/wrong_way_dir.png",
+        "res/drawable-hdpi/icon.png", "res/raw/abc_song.ogg", "texts/story.txt"], "{said}");
+    assert!(said.contains("left out: 5 light maps, 8 that come with unity or android") && !said.contains("not saved"), "{said}");
+    for n in ["UISprite", "cave_shadowmask", "Knob", "Sphere", "abc_btn_radio.png"] {
+        assert!(said.contains(n), "{n}: {said}");
+    }
+}
+
 /// lots of pictures get made at the same time. names, order and what's left out have to be like it was one by one
 #[test]
 fn same_assets_with_more_cores() {

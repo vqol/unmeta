@@ -40,6 +40,8 @@ use std::{fs, process::exit, sync::Mutex, time::Instant};
 static MAX_TIME: AtomicU64 = AtomicU64::new(180);
 /// an app is showing this to somebody, so also print lines it can read. they start with @
 static UI: AtomicBool = AtomicBool::new(false);
+/// -v
+static VERBOSE: AtomicBool = AtomicBool::new(false);
 /// --readable: also write a readable listing next to every .dex
 static READABLE: AtomicBool = AtomicBool::new(false);
 /// --smali: every .dex as text that can be changed and packed again
@@ -347,6 +349,7 @@ pub fn run(mut args: Vec<String>) {
         return build::run(&args[1..]).unwrap_or_else(|e| die(e));
     }
     let verbose = args.iter().any(|a| a == "-v");
+    VERBOSE.store(verbose, Relaxed);
     let mut only = None;
     if let Some(i) = args.iter().position(|a| a == "-m") {
         only = args.get(i + 1).and_then(|v| v.parse().ok()).filter(|v| schema::supported(*v));

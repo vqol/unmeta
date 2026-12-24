@@ -352,6 +352,20 @@ fn stream(r: &mut Reader, v: Version) -> Option<(u64, u64, String)> {
 
 // ---- pictures
 
+/// what comes before a picture's data, and where that is
+struct Row<'a> {
+    name: String,
+    w: usize,
+    h: usize,
+    size: usize,
+    format: u32,
+    mips: u32,
+    /// unity's word for what it's for
+    tag: u32,
+    data: &'a [u8],
+    far: (u64, u64, String),
+}
+
 struct Texture<'a> {
     w: usize,
     h: usize,
@@ -360,42 +374,45 @@ struct Texture<'a> {
     data: Cow<'a, [u8]>,
 }
 
-fn texture<'a>(b: &'a [u8], v: Version, big: bool, files: &'a Files) -> Result<(String, Texture<'a>), Why> {
+fn row(b: &[u8], v: Version, big: bool) -> Option<Row<'_>> {
     let mut r = Reader::new(b, big);
-    let mut read = || {
-        let name = r.string()?;
-        if v >= (2017, 3) {
-            if v < (2023, 2) {
-                r.u32()?;
-            }
-            // one or two yes/no
-            if v < (2023, 2) || v >= (2020, 2) {
-                r.take(4)?;
-            }
-        }
-        let (w, h, size) = (r.u32()? as usize, r.u32()? as usize, r.u32()? as usize);
-        if v >= (2020, 1) {
-            r.u32()?; // how many small versions of it got left out
-        }
-        let (format, mips) = (r.u32()?, r.u32()?);
-        r.take(4)?; // up to 4 yes/no
-        if v >= (2022, 2) {
-            r.string()?;
-            r.take(4)?;
-        }
-        if v >= (2018, 2) {
+    let name = r.string()?;
+    if v >= (2017, 3) {
+        if v < (2023, 2) {
             r.u32()?;
         }
-        let (count, shape) = (r.u32()?, r.u32()?);
-        r.take(24 + 8)?; // how to blur it, what colors mean
-        if v >= (2020, 2) {
-            r.bytes()?;
+        // one or two yes/no
+        if v < (2023, 2) || v >= (2020, 2) {
+            r.take(4)?;
         }
-        let data = r.bytes()?;
-        let s = stream(&mut r, v)?;
-        (r.done() && count == 1 && shape == 2).then_some((name, w, h, size, format, mips, data, s))
-    };
-    let (name, w, h, size, format, mips, data, (at, len, path)) = read().ok_or(BROKEN)?;
+    }
+    let (w, h, size) = (r.u32()? as usize, r.u32()? as usize, r.u32()? as usize);
+    if v >= (2020, 1) {
+        r.u32()?; // how many small versions of it got left out
+    }
+    let (format, mips) = (r.u32()?, r.u32()?);
+    r.take(4)?; // up to 4 yes/no
+    if v >= (2022, 2) {
+        r.string()?;
+        r.take(4)?;
+    }
+    if v >= (2018, 2) {
+        r.u32()?;
+    }
+    let (count, shape) = (r.u32()?, r.u32()?);
+    r.take(24)?; // how to blur it
+    let tag = r.u32()?;
+    r.take(4)?; // what colors mean
+    if v >= (2020, 2) {
+        r.bytes()?;
+    }
+    let data = r.bytes()?;
+    let far = stream(&mut r, v)?;
+    (r.done() && count == 1 && shape == 2).then_some(Row { name, w, h, size, format, mips, tag, data, far })
+}
+
+fn texture<'a>(r: Row<'a>, files: &'a Files) -> Result<(String, Texture<'a>), Why> {
+    let Row { name, w, h, size, format, mips, data, far: (at, len, path), .. } = r;
     let data = if path.is_empty() { Cow::Borrowed(data) } else { far(files, &path, at, len)? };
     if data.is_empty() || w == 0 || h == 0 {
         return Err("were empty");
@@ -948,6 +965,51 @@ fn text(b: &[u8], big: bool) -> Result<(String, &[u8]), Why> {
     if b.is_empty() { Err("were empty") } else { Ok((name, b)) }
 }
 
+// ---- what's in every game
+
+/// unity's own two files. nothing in there is from the people who made the game
+fn is_unitys(file: &str) -> bool {
+    matches!(file, "unity default resources" | "unity_builtin_extra")
+}
+
+/// the light and shadows of a level, baked into a picture by unity. it says so in there
+fn is_light(r: &Row) -> bool {
+    matches!(r.tag, 1 | 2 | 8 | 9)
+}
+
+/// the directions and shadows that go with a light map don't say what they are. but they're called the same, and just as big
+fn light_of(r: &Row) -> Option<(String, usize, usize)> {
+    Some((r.name.rsplit_once('_')?.0.into(), r.w, r.h))
+}
+
+/// copies unity puts into a game that uses them. not packed, that's how unity ships them. a game can have its own "Background", so the size has to fit too
+const COPIES: [(&str, usize); 9] = [("UISprite", 32), ("Background", 32), ("InputFieldBackground", 32), ("UIMask", 32), ("Knob", 64), ("Checkmark", 64), ("DropdownArrow", 64), ("Default-Particle", 64), ("Default-ParticleSystem", 64)];
+
+/// what comes with unity's own text add-on and its examples, the logo at the start, and what its test tool leaves in there. nobody else calls anything that
+const COMMON: [&str; 21] = ["Splash Screen Unity Logo", "LiberationSans SDF Atlas", "EmojiOne", "LineBreaking Following Characters", "LineBreaking Leading Characters", "PerformanceTestRunInfo", "PerformanceTestRunSettings",
+    "Default Sprites", "DropCap Numbers", "Fruit Jelly (B&W)", "Gradient Diagonal (Color)", "Gradient Horizontal (Color)", "Gradient Vertical (Color)", "Sunny Days - Seamless", "Wipe Pattern - Circle", "Wipe Pattern - Diagonal",
+    "Floor Cement", "Floor Tiles 1 - diffuse", "Brushed Metal 3", "Crate - Surface Bump", "Small Crate_diffuse"];
+
+/// android's own buttons and so on, they're in half of all apps
+fn is_androids(name: &str) -> bool {
+    let last = name.rsplit('/').next().unwrap_or(name);
+    name.contains("res/drawable") && (["abc_", "notification_bg", "notify_panel_"].iter().any(|s| last.starts_with(s)))
+}
+
+/// is it something every game has? 0 = a light map, 1 = comes with unity
+fn common(kind: usize, b: &[u8], v: Version, big: bool, unitys: bool, lights: &HashSet<(String, usize, usize)>) -> Option<(usize, String)> {
+    let name = Reader::new(b, big).string().unwrap_or_default();
+    if unitys || COMMON.contains(&&name[..]) {
+        return Some((1, name));
+    }
+    let r = row(b, v, big).filter(|_| kind == 0)?;
+    if is_light(&r) || ["_dir", "_shadowmask", "_mask"].iter().any(|e| name.ends_with(e)) && light_of(&r).is_some_and(|l| lights.contains(&l)) {
+        return Some((0, name));
+    }
+    // 4 = not packed at all
+    (r.format == 4 && COPIES.contains(&(&name, r.w)) && r.w == r.h).then_some((1, name))
+}
+
 // ---- all of it
 
 const KINDS: [&str; 4] = ["pictures", "models", "sounds", "texts"];
@@ -966,11 +1028,15 @@ struct Out {
     round: usize,
     /// what, and why not
     missed: BTreeMap<(&'static str, Why), usize>,
+    /// left out, because it's in every game: light maps, and what comes with unity or android
+    left: [Vec<String>; 2],
 }
 
 type Made = Result<(String, &'static str, Vec<u8>), Why>;
 
 enum Todo {
+    /// nothing. which of the two reasons, and its name
+    Left(usize, String),
     Done(usize, Made),
     Picture(String, Texture<'static>, (usize, Id)),
     /// with something on it
@@ -983,6 +1049,7 @@ const MAX_COST: usize = if cfg!(target_os = "android") { 128 << 20 } else { 512 
 impl Out {
     fn later(&mut self, x: Todo, to: &mut Folder) -> Result<(), String> {
         let cost = match &x {
+            Todo::Left(..) => 0,
             Todo::Done(_, r) => r.as_ref().map_or(0, |r| r.2.len()),
             Todo::Picture(_, t, _) => t.cost(),
             Todo::Model(_, o, ..) => o.len(),
@@ -1009,6 +1076,7 @@ impl Out {
         self.pictures = nth.into_inner();
         for x in todo {
             let (kind, r, id) = match x {
+                Todo::Left(..) => continue,
                 Todo::Done(kind, r) => (kind, r, None),
                 Todo::Picture(name, _, id) => (0, made.next().unwrap().map(|b| (name, ".png", b)), Some(id)),
                 Todo::Model(name, o, stuff, round) => {
@@ -1061,7 +1129,7 @@ impl Out {
                     m += &way(&free, n);
                     m.push('\n');
                 }
-                Some((None, _)) => m += "# there's a picture on this, but it couldn't be saved\n",
+                Some((None, _)) => m += "# there's a picture on this, but it isn't saved\n",
                 None => {}
             }
         }
@@ -1085,6 +1153,8 @@ impl Out {
         let round = self.round;
         for (nth, (f, s)) in all.iter().enumerate() {
             let (v, big) = (s.version, s.big);
+            // the ones that belong to a light map can come before it
+            let lights: HashSet<_> = s.objects.iter().filter(|o| o.kind == 28 && v >= (2017, 1)).filter_map(|o| light_of(&row(&f.get(o.at, o.len)?, v, big).filter(is_light)?)).collect();
             for (i, o) in s.objects.iter().enumerate() {
                 let kind = match o.kind {
                     28 => 0,
@@ -1098,9 +1168,12 @@ impl Out {
                         return Err("are from a unity that's too old");
                     }
                     let b = f.get(o.at, o.len).ok_or(BROKEN)?;
+                    if let Some((what, name)) = common(kind, &b, v, big, is_unitys(names[nth]), &lights) {
+                        return Ok(Todo::Left(what, name));
+                    }
                     let (name, ext, b) = match kind {
                         0 => {
-                            let (name, t) = texture(&b, v, big, files)?;
+                            let (name, t) = texture(row(&b, v, big).ok_or(BROKEN)?, files)?;
                             return Ok(Todo::Picture(name, Texture { data: Cow::Owned(t.data.into_owned()), ..t }, (round, (nth, i))));
                         }
                         1 => {
@@ -1121,6 +1194,7 @@ impl Out {
                     Ok(Todo::Done(kind, Ok((name, ext, b))))
                 };
                 match read().unwrap_or_else(|why| Todo::Done(kind, Err(why))) {
+                    Todo::Left(what, name) => self.left[what].push(name),
                     x @ Todo::Model(..) => last.push(x),
                     x => self.later(x, to)?,
                 }
@@ -1203,8 +1277,13 @@ pub fn save(apks: &[impl Deref<Target = [u8]>], to: &mut Folder, step: usize) ->
             return out.bundle(b, &Files::new(), to);
         }
         if !data(n) || is_asset(n) {
+            let nice = before.get(n).map_or(n, |n| n);
+            if is_androids(nice) {
+                out.left[1].push(nice.rsplit('/').next().unwrap_or(nice).into());
+                return Ok(());
+            }
             copied += 1;
-            return to.add(before.get(n).map_or(n, |n| n), &b).map_err(|e| format!("{n:?}: {e}"));
+            return to.add(nice, &b).map_err(|e| format!("{n:?}: {e}"));
         }
         let short = n.rsplit('/').next().unwrap();
         match split(short) {
@@ -1239,6 +1318,14 @@ pub fn save(apks: &[impl Deref<Target = [u8]>], to: &mut Folder, step: usize) ->
         said.push(format!("{copied} normal file{}", if copied == 1 { "" } else { "s" }));
     }
     println!("assets: {}", if said.is_empty() { "none found".into() } else { said.join(", ") });
+    let [light, own] = &out.left;
+    let left: Vec<_> = [(light, if light.len() == 1 { "light map" } else { "light maps" }), (own, "that come with unity or android")].iter().filter(|x| !x.0.is_empty()).map(|(x, what)| format!("{} {what}", x.len())).collect();
+    if !left.is_empty() {
+        println!("  left out: {}", left.join(", "));
+        if crate::VERBOSE.load(Relaxed) {
+            println!("  that's {}", light.iter().chain(own).map(|s| &s[..]).collect::<Vec<_>>().join(", "));
+        }
+    }
     for ((what, why), n) in &out.missed {
         println!("  not saved: {n} {what} that {why}");
     }
