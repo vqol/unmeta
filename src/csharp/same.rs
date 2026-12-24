@@ -723,4 +723,11 @@ fn stored_code() {
         let (s, clean) = say(&call.replacen(from, to, 1));
         assert!(!clean, "{s}");
     }
+    // a `long *` that's only ever one kind of thing
+    let (s, clean) = say("l = (long *)o; if (l == (long *)0x0) { return 1; } return m_7((T_30 *)l,2,0);");
+    assert!(clean && s.contains("type30.Method7(2)") && !s.contains("long"), "{clean} {s}");
+    for c in ["l = (long *)o; return *l;", "l = (long *)o; l = (long *)d; return m_7((T_30 *)l,2,0);", "l = (long *)o; return m_7((T_30 *)(l + 1),2,0);"] {
+        let (s, clean) = say(c);
+        assert!(!clean, "{s}");
+    }
 }

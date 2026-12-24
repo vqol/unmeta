@@ -1020,6 +1020,7 @@ impl Work<'_> {
         // the loops want to see how it was before this
         lists(b, &mut |b| turned(b, true));
         lists(b, &mut |b| unasked(self.n, b));
+        self.longs(b);
         self.better_kinds(b);
         self.bools(b);
         change(b, &mut |x| {
@@ -1647,6 +1648,54 @@ impl Work<'_> {
             X::Bin("==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||", ..) | X::Un("!", _) => "bool".into(),
             _ => return None,
         })
+    }
+
+    /// ghidra makes something a `long *` as soon as somebody looks at its class. when nobody does that anymore it's just what went in there
+    fn longs(&mut self, b: &mut [S]) {
+        let mut sets: HashMap<String, Vec<Option<String>>> = HashMap::new();
+        let mut raw = HashSet::new();
+        let (mut all, mut fine): (HashMap<String, usize>, HashMap<String, usize>) = Default::default();
+        each(b, &mut |x| match x {
+            X::Name(v) => *all.entry(v.clone()).or_default() += 1,
+            X::Bin("=", a, to) if name(a).is_some() => {
+                let v = name(a).unwrap().to_string();
+                *fine.entry(v.clone()).or_default() += 1;
+                let to = if let X::Cast(k, x) = &**to { if k == "long*" { x } else { to } } else { to };
+                if !zero(to) {
+                    sets.entry(v).or_default().push(self.kind(to));
+                }
+            }
+            // is it null, or a different one? that's the same for every kind
+            X::Bin("==" | "!=", a, z) => {
+                for (a, z) in [(a, z), (z, a)] {
+                    if zero(z) {
+                        fine.extend(name(a).map(|v| (v.to_string(), fine.get(v).copied().unwrap_or(0) + 1)));
+                    }
+                }
+            }
+            X::Cast(k, a) if k.ends_with('*') && !["long*", "void*"].contains(&&k[..]) && !k.ends_with("**") && ["T_", "Y_", "G_", "A_", "STR*"].iter().any(|p| k.starts_with(p)) => {
+                fine.extend(name(a).map(|v| (v.to_string(), fine.get(v).copied().unwrap_or(0) + 1)));
+            }
+            X::Un("&", a) => raw.extend(name(a).map(String::from)),
+            _ => {}
+        });
+        let mut now = HashMap::new();
+        for (v, k) in sets {
+            let Some(Some(first)) = k.first() else { continue };
+            let known = ["T_", "Y_", "G_", "A_", "STR*"].iter().any(|p| first.starts_with(p)) && first.ends_with('*') && !first.ends_with("**");
+            if known && k.iter().all(|k| k.as_ref() == Some(first)) && self.kinds.get(&v).is_some_and(|k| k == "long*") && !self.given.contains(&v) && !raw.contains(&v) && all.get(&v) == fine.get(&v) {
+                now.insert(v, first.clone());
+            }
+        }
+        change(b, &mut |x| if let X::Bin("=", a, to) = x {
+            if let (true, X::Cast(k, x)) = (name(a).is_some_and(|v| now.contains_key(v)), &mut **to) {
+                if k == "long*" {
+                    let x = std::mem::replace(&mut **x, X::Num("0".into()));
+                    **to = x;
+                }
+            }
+        });
+        self.kinds.extend(now);
     }
 
     /// ghidra calls things uint or undefined8 when it can't tell. what goes in there says more
