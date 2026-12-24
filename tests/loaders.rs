@@ -899,10 +899,11 @@ fn same_with_more_cores(name: &str, want: &[u8]) -> Vec<String> {
         let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).env("UNMETA_THREADS", cores).args([p("game.so"), p("meta.dat"), p("out.dat"), "-v".into(), "--ui".into()]).output().unwrap();
         let said = String::from_utf8_lossy(&o.stdout).into_owned();
         assert!(o.status.success() && fs::read(p("out.dat")).unwrap() == want, "{o:?}");
-        // the second round starts over
-        let first = said.split("none of those worked").next().unwrap();
-        let parts: Vec<u32> = first.lines().filter_map(|l| l.strip_prefix("@at 2 ")?.split(' ').next()?.parse().ok()).collect();
-        assert!(parts.len() > 3 && parts.windows(2).all(|w| w[0] <= w[1]), "{said}");
+        // the second round starts over, and says so when there's been nothing to say for a while
+        for (i, round) in said.split("@at 2 0 reading its ").flat_map(|r| r.split("none of those worked")).filter(|r| r.contains("@at 2 ")).enumerate() {
+            let parts: Vec<u32> = round.lines().filter_map(|l| l.strip_prefix("@at 2 ")?.split(' ').next()?.parse().ok()).collect();
+            assert!((i > 0 || parts.len() > 3) && parts.windows(2).all(|w| w[0] <= w[1]), "{said}");
+        }
         said.lines().filter(|l| !l.starts_with("@at ")).map(|l| l.split(" passed in ").next().unwrap().to_string()).collect::<Vec<_>>()
     };
     let one = go("1");
