@@ -662,9 +662,19 @@ impl Run<'_> {
             };
             return Ok(V::A(format!("box({} {})", say(&k), self.say(&v)), 0));
         }
-        if let (true, [X::Un("&", at), new, old]) = (n.starts_with("swap_"), args) {
+        if let (true, [at, new, old]) = (n.starts_with("swap_"), args) {
+            let p = match at {
+                X::Un("&", at) => self.place(at)?,
+                // the first static one is where they start, so ghidra doesn't say which field
+                at => match self.x(at)? {
+                    V::A(s, 0) if s.ends_with(".statics") => match id(s.trim_end_matches(".statics"), "cls_").and_then(|k| self.n.first_static(k)) {
+                        Some(f) => P::In(s, format!("f_{f}")),
+                        None => return Err(No::Skip("a swap somewhere else")),
+                    },
+                    _ => return Err(No::Skip("a swap somewhere else")),
+                },
+            };
             let (new, old) = (self.x(new)?, self.x(old)?);
-            let p = self.place(at)?;
             let now = self.load(&p)?;
             if self.same(&now, &old) {
                 self.store(p, new)?;

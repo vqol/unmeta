@@ -59,25 +59,25 @@ impl Names for Fake {
         // Type.GetTypeFromHandle(..), RuntimeHelpers.InitializeArray(.., ..)
         if let 71 | 72 = i {
             let (name, kinds, back) = if i == 71 { ("GetTypeFromHandle", vec!["s71"], "c72") } else { ("InitializeArray", vec!["o", "s74"], "v") };
-            return Some(Method { name: name.into(), owner: i + 1, fixed: true, takes: kinds.len(), ways: vec![None; kinds.len()], kinds: kinds.iter().map(|k| k.to_string()).collect(), back: back.into(), open: false, prop: None, of: None });
+            return Some(Method { name: name.into(), owner: i + 1, fixed: true, takes: kinds.len(), ways: vec![None; kinds.len()], kinds: kinds.iter().map(|k| k.to_string()).collect(), back: back.into(), open: false, prop: None, event: None, of: None });
         }
         // a delegate that takes (int, float, struct 40)
         if i == 99 {
             let kinds = ["5", "f", "s40"].map(String::from).to_vec();
-            return Some(Method { name: "Invoke".into(), owner: 47, fixed: false, takes: 3, kinds, ways: vec![None; 3], back: "5".into(), open: false, prop: None, of: None });
+            return Some(Method { name: "Invoke".into(), owner: 47, fixed: false, takes: 3, kinds, ways: vec![None; 3], back: "5".into(), open: false, prop: None, event: None, of: None });
         }
         // constructors: 91 = object's own, 92 = Type42(int), 93 = Type33's, 94 = List<T>'s
         if (91..=94).contains(&i) {
             let (owner, takes) = [(41, 0), (42, 1), (33, 0), (43, 0)][i as usize - 91];
-            return Some(Method { name: ".ctor".into(), owner, fixed: false, takes, kinds: vec!["5".into(); takes], ways: vec![None; takes], back: "v".into(), open: false, prop: None, of: None });
+            return Some(Method { name: ".ctor".into(), owner, fixed: false, takes, kinds: vec!["5".into(); takes], ways: vec![None; takes], back: "v".into(), open: false, prop: None, event: None, of: None });
         }
         // Method81(ref int), Method82(out struct 40), Method83(struct 40), Method84() of struct 40, Method85(ref some enum)
         if (81..=85).contains(&i) {
             let (kinds, ways) = [("p5", Some("ref")), ("ps40", Some("out")), ("s40", None), ("", None), ("p5", Some("?"))][i as usize - 81];
             let takes = (i != 84) as usize;
-            return Some(Method { name: format!("Method{i}"), owner: 40, fixed: i != 84, takes, kinds: vec![kinds.into(); takes], ways: vec![ways; takes], back: "5".into(), open: false, prop: None, of: None });
+            return Some(Method { name: format!("Method{i}"), owner: 40, fixed: i != 84, takes, kinds: vec![kinds.into(); takes], ways: vec![ways; takes], back: "5".into(), open: false, prop: None, event: None, of: None });
         }
-        Some(Method { name: format!("Method{i}"), owner: 30, fixed: false, takes: 1, kinds: vec![], ways: vec![], back: "5".into(), open: false, prop: None, of: None })
+        Some(Method { name: format!("Method{i}"), owner: 30, fixed: false, takes: 1, kinds: vec![], ways: vec![], back: "5".into(), open: false, prop: None, event: None, of: None })
     }
     fn generic(&self, i: u32) -> Option<(Method, u64)> {
         (i == 94).then(|| Some((self.method(94)?, 94)))?

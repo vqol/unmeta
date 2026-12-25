@@ -26,6 +26,7 @@ pub struct Linked<'a> {
     field_owner: Vec<u32>,
     /// method -> its property, and if it's the one that sets it
     props: HashMap<u32, (String, bool)>,
+    events: HashMap<u32, (String, bool)>,
     first_slot: OnceLock<Option<u64>>,
     own: OnceLock<HashMap<u32, Option<u32>>>,
     starters: OnceLock<HashMap<u32, csharp::Starter>>,
@@ -124,26 +125,31 @@ pub fn link<'a>(e: &'a Elf, b: &'a [u8], s: &'a Solved) -> Result<Linked<'a>, St
     for (i, [first, n]) in s.rows("typeDefinitions", ["fields", "fieldCount"]).enumerate() {
         field_owner.iter_mut().skip(first as usize).take(n as usize).for_each(|o| *o = i as u32);
     }
-    let mut props = HashMap::new();
-    let all: Vec<[u32; 3]> = s.rows("properties", ["name", "get", "set"]).collect();
-    for [first, n, m0, mn] in s.rows("typeDefinitions", ["properties", "propertyCount", "methods", "methodCount"]).filter(|r| r[0] != NONE && r[2] != NONE) {
-        for p in all.iter().skip(first as usize).take(n as usize) {
-            let name = s.string(p[0]);
-            // Thing.Name is for one interface only, nobody can write x.Thing.Name
-            if name.is_empty() || name.contains('.') {
-                continue;
-            }
-            for (m, sets) in [(p[1], false), (p[2], true)] {
-                // counts from the type's first method
-                if let Some(at) = m0.checked_add(m).filter(|at| m < mn && (*at as usize) < methods.len()) {
-                    props.insert(at, (name.clone(), sets));
+    // properties and events are both a name and two methods
+    let pairs = |all: Vec<[u32; 3]>, columns| {
+        let mut pairs = HashMap::new();
+        for [first, n, m0, mn] in s.rows("typeDefinitions", columns).filter(|r| r[0] != NONE && r[2] != NONE) {
+            for p in all.iter().skip(first as usize).take(n as usize) {
+                let name = s.string(p[0]);
+                // Thing.Name is for one interface only, nobody can write x.Thing.Name
+                if name.is_empty() || name.contains('.') {
+                    continue;
+                }
+                for (m, sets) in [(p[1], false), (p[2], true)] {
+                    // counts from the type's first method
+                    if let Some(at) = m0.checked_add(m).filter(|at| m < mn && (*at as usize) < methods.len()) {
+                        pairs.insert(at, (name.clone(), sets));
+                    }
                 }
             }
         }
-    }
+        pairs
+    };
+    let props = pairs(s.rows("properties", ["name", "get", "set"]).collect(), ["properties", "propertyCount", "methods", "methodCount"]);
+    let events = pairs(s.rows("events", ["name", "add", "remove"]).collect(), ["events", "eventCount", "methods", "methodCount"]);
     let types = types_table(b, s);
     let generics = types.as_ref().and_then(|t| generics_table(b, t, methods.len() as u32, &code));
-    let mut me = Linked { e, b, s, methods, types, generics, outer, field_owner, props, first_slot: OnceLock::new(), own: OnceLock::new(), starters: OnceLock::new(), list: OnceLock::new(), delegate: OnceLock::new(), basics: OnceLock::new(), object: OnceLock::new(), first: OnceLock::new(), lays: OnceLock::new() };
+    let mut me = Linked { e, b, s, methods, types, generics, outer, field_owner, props, events, first_slot: OnceLock::new(), own: OnceLock::new(), starters: OnceLock::new(), list: OnceLock::new(), delegate: OnceLock::new(), basics: OnceLock::new(), object: OnceLock::new(), first: OnceLock::new(), lays: OnceLock::new() };
     me.share();
     Ok(me)
 }
@@ -242,7 +248,7 @@ impl csharp::Names for Linked<'_> {
         let params: Vec<u32> = (0..takes).map_while(|k| self.s.row("parameters", p0.checked_add(k)?, ["type"])).map(|r| r[0]).collect();
         let kinds = params.iter().map(|p| self.letter_fine(*p)).collect();
         let ways = params.iter().map(|p| self.way_of(*p)).collect();
-        Some(csharp::Method { name: self.s.string(name), owner, fixed: flags & 0x10 != 0, takes: takes as usize, kinds, ways, back: self.letter_fine(back), open: flags & 0x40 != 0, prop: self.props.get(&i).cloned(), of: None })
+        Some(csharp::Method { name: self.s.string(name), owner, fixed: flags & 0x10 != 0, takes: takes as usize, kinds, ways, back: self.letter_fine(back), open: flags & 0x40 != 0, prop: self.props.get(&i).cloned(), event: self.events.get(&i).cloned(), of: None })
     }
     fn generic(&self, i: u32) -> Option<(csharp::Method, u64)> {
         let g = self.generics.as_ref()?;
@@ -464,22 +470,11 @@ impl csharp::Names for Linked<'_> {
         false
     }
     fn field_at(&self, class: u32, at: u32) -> Option<(u32, u32)> {
-        let [first, n] = self.s.row("typeDefinitions", class, ["fields", "fieldCount"])?;
-        let o = follow(self.b, self.types.as_ref()?.offsets + class as u64 * 8)?;
-        let mut all = (0..n).filter_map(|k| {
-            let f = first.checked_add(k)?;
-            let [of] = self.s.row("fields", f, ["type"])?;
-            (self.bits(of) & 0x50 == 0 && self.b.get((o + k as u64 * 4) as usize..)?.len() >= 4 && u32at(self.b, (o + k as u64 * 4) as usize) == at).then(|| (f, self.letter(of)))
-        });
-        let (f, of) = all.next()?;
-        let size = match of.chars().next()? {
-            'b' | '1' | '2' => 1,
-            'h' | '3' | '4' => 2,
-            '5' | '6' | 'f' => 4,
-            's' | 'v' => return None,
-            _ => 8,
-        };
-        all.next().is_none().then_some((f, size))
+        self.found_at(class, at, 0)
+    }
+    fn first_static(&self, class: u32) -> Option<u32> {
+        // only things and lists, that's what gets swapped
+        self.found_at(class, 0, 0x10).filter(|f| f.1 == 8).map(|f| f.0)
     }
     fn empty_new(&self, class: u32) -> Option<bool> {
         let [up] = self.s.row("typeDefinitions", class, ["parent"])?;
@@ -879,6 +874,24 @@ impl Linked<'_> {
         let auto = |m: u32| code.get(&m).zip(self.props.get(&m)).is_some_and(|(c, (p, sets))| c.body == if *sets { format!("{p} = value;\n") } else { format!("return {p};\n") });
         let hidden: HashSet<&str> = methods.iter().filter(|m| auto(**m)).map(|m| &self.props[m].0[..]).collect();
         let starts: HashMap<u32, &str> = code.values().flat_map(|c| &c.starts).map(|(f, x)| (*f, &x[..])).collect();
+        // and `event Action Died;` is a field with two methods il2cpp's compiler made up
+        let mut simple: HashMap<&str, String> = HashMap::new();
+        for (f, [name, of]) in (0..fn_).map_while(|k| f0.checked_add(k)).filter_map(|f| Some((f, s.row("fields", f, ["name", "type"])?))) {
+            let name = s.string(name);
+            let both: Vec<_> = methods.iter().filter_map(|m| Some((*m, self.events.get(m).filter(|e| e.0 == name)?))).collect();
+            let plain = |(m, e): &(u32, &(String, bool))| {
+                let [p, n, bits] = s.row("methods", *m, ["params", "paramCount", "flags"])?;
+                let [value, kind] = s.row("parameters", p, ["name", "type"]).filter(|_| n == 1 && (bits & 0x10 != 0) == (self.bits(of) & 0x10 != 0))?;
+                let c = code.get(m).filter(|c| c.all && c.base.is_none())?;
+                let class = short(&self.type_name(i));
+                (self.type_at(kind) == self.type_at(of) && just_an_event(&c.body, e.1, &say(self.type_at(of)), &name, &class, &s.string(value))).then_some(())
+            };
+            if let [(_, a), (_, b)] = &both[..] {
+                if a.1 != b.1 && both.iter().all(|x| plain(x).is_some()) {
+                    simple.insert(&a.0, starts.get(&f).map_or(String::new(), |x| format!(" = {x}")));
+                }
+            }
+        }
         for k in 0..fn_ {
             let Some((f, [name, of])) = f0.checked_add(k).and_then(|f| Some((f, s.row("fields", f, ["name", "type"])?))) else { break };
             let at = offsets.map(|o| u32at(self.b, (o + k as u64 * 4) as usize)).filter(|_| what != "enum");
@@ -888,6 +901,9 @@ impl Linked<'_> {
                 _ => "",
             };
             let name = s.string(name);
+            if simple.contains_key(&name[..]) {
+                continue;
+            }
             if near && self.own_name(&name) != name && hidden.contains(&self.own_name(&name)[..]) && !starts.contains_key(&f) {
                 continue;
             }
@@ -903,16 +919,25 @@ impl Linked<'_> {
             let name = s.string(name);
             let mut head = format!("    {}{kind}{} {name}{}({})", access(flags & 7, false), say(self.type_at(back)), self.generics(container), args.join(", "));
             if near {
-                if let Some((p, sets)) = self.props.get(&m) {
-                    if done.contains(&p) {
+                let event = self.events.contains_key(&m);
+                let pairs = if event { &self.events } else { &self.props };
+                if let Some((p, sets)) = pairs.get(&m) {
+                    if !done.insert((event, p)) {
                         continue;
                     }
-                    done.insert(p);
-                    let both: Vec<u32> = methods.iter().copied().filter(|m| self.props.get(m).is_some_and(|x| x.0 == *p)).collect();
+                    let both: Vec<u32> = methods.iter().copied().filter(|m| pairs.get(m).is_some_and(|x| x.0 == *p)).collect();
                     // the setter gets it last, the getter gives it back
-                    let (of, takes) = if *sets { args.split_last().map(|(v, rest)| (v.rsplit_once(' ').map_or("?", |v| v.0).to_string(), rest)).unwrap_or(("?".into(), &[])) } else { (say(self.type_at(back)), &args[..]) };
-                    let head = format!("    {}{kind}{of} {}", access(flags & 7, false), if takes.is_empty() { p.clone() } else { format!("this[{}]", takes.join(", ")) });
-                    let part = |m: u32| if self.props[&m].1 { "set" } else { "get" };
+                    let (of, takes) = if *sets || event { args.split_last().map(|(v, rest)| (v.rsplit_once(' ').map_or("?", |v| v.0).to_string(), rest)).unwrap_or(("?".into(), &[])) } else { (say(self.type_at(back)), &args[..]) };
+                    let head = format!("    {}{kind}{}{of} {}", access(flags & 7, false), if event { "event " } else { "" }, if takes.is_empty() { p.clone() } else { format!("this[{}]", takes.join(", ")) });
+                    let part = |m: u32| match (event, pairs[&m].1) { (false, false) => "get", (false, true) => "set", (true, false) => "add", (true, true) => "remove" };
+                    if let Some(start) = simple.get(&p[..]).filter(|_| event) {
+                        let _ = writeln!(out, "\n{head}{start};");
+                        continue;
+                    }
+                    if event && both.iter().all(|m| self.methods[*m as usize].is_none()) {
+                        let _ = writeln!(out, "{head};");
+                        continue;
+                    }
                     let less = |m: u32| s.row("methods", m, ["flags"]).filter(|f| f[0] & 7 != flags & 7).map_or("", |f| access(f[0] & 7, false));
                     if both.iter().all(|m| auto(*m) || self.methods[*m as usize].is_none()) {
                         let all: Vec<String> = both.iter().map(|m| format!("{}{};", less(*m), part(*m))).collect();
@@ -946,6 +971,26 @@ impl Linked<'_> {
         }
         out.push_str("}\n");
         Some(if near { csharp::line_up(&out) } else { out })
+    }
+
+    /// the one field that starts there and how big it is. kind 0 = in every object, 0x10 = static
+    fn found_at(&self, class: u32, at: u32, kind: u32) -> Option<(u32, u32)> {
+        let [first, n] = self.s.row("typeDefinitions", class, ["fields", "fieldCount"])?;
+        let o = follow(self.b, self.types.as_ref()?.offsets + class as u64 * 8)?;
+        let mut all = (0..n).filter_map(|k| {
+            let f = first.checked_add(k)?;
+            let [of] = self.s.row("fields", f, ["type"])?;
+            (self.bits(of) & 0x50 == kind && self.b.get((o + k as u64 * 4) as usize..)?.len() >= 4 && u32at(self.b, (o + k as u64 * 4) as usize) == at).then(|| (f, self.letter(of)))
+        });
+        let (f, of) = all.next()?;
+        let size = match of.chars().next()? {
+            'b' | '1' | '2' => 1,
+            'h' | '3' | '4' => 2,
+            '5' | '6' | 'f' => 4,
+            's' | 'v' => return None,
+            _ => 8,
+        };
+        all.next().is_none().then_some((f, size))
     }
 
     /// what il2cpp says about a type besides which one it is
@@ -2133,6 +2178,64 @@ impl Linked<'_> {
     }
 }
 
+/// is this what c# makes out of `event Action Died;` by itself? it puts one more in (or takes one out), and does it again when somebody else was faster
+fn just_an_event(body: &str, off: bool, kind: &str, field: &str, class: &str, value: &str) -> bool {
+    let words = |s: &str| {
+        let mut out: Vec<String> = vec![];
+        let mut open = false;
+        for c in s.chars() {
+            let part = c.is_alphanumeric() || c == '_';
+            match out.last_mut().filter(|_| part && open) {
+                Some(w) => w.push(c),
+                None => if !c.is_whitespace() { out.push(c.into()) },
+            }
+            open = part;
+        }
+        out
+    };
+    let swap = |all: Vec<String>, from: &[String], to: &str| {
+        let (mut out, mut i) = (vec![], 0);
+        while i < all.len() {
+            let hit = all[i..].starts_with(from);
+            out.push(if hit { to.to_string() } else { all[i].clone() });
+            i += if hit { from.len() } else { 1 };
+        }
+        out
+    };
+    let mut all = swap(words(body), &words(kind), "$T");
+    // with `this.` or the class in front when something else has the same name
+    let ways = [format!("this.{field}"), format!("{class}.{field}"), field.to_string()].map(|w| words(&w));
+    let Some(way) = ways.iter().find(|w| all.windows(w.len()).any(|x| x == &w[..])) else { return false };
+    all = swap(all, way, "$F");
+    // variables are 1, 2, 3.. and nobody cares where they get their type
+    let (mut names, mut out, mut i): (Vec<String>, String, usize) = (vec![], String::new(), 0);
+    while i < all.len() {
+        let typed = matches!(&all[i][..], "$T" | "Delegate" | "bool") && all.get(i + 1).is_some_and(|w| w.starts_with(|c: char| c.is_alphabetic() || c == '_'));
+        if typed && all.get(i + 2).is_some_and(|w| w == ";") {
+            i += 3;
+            continue;
+        }
+        let w = &all[i + typed as usize];
+        i += 1 + typed as usize;
+        match &w[..] {
+            "do" | "while" | "true" | "if" | "return" | "ref" | "Delegate" | "Combine" | "Remove" | "Interlocked" | "CompareExchange" | "$T" | "$F" => out += w,
+            w if w == value => out += "$v",
+            w if w.starts_with(|c: char| c.is_alphabetic() || c == '_') => {
+                let n = names.iter().position(|n| n == w).unwrap_or_else(|| { names.push(w.into()); names.len() - 1 });
+                let _ = write!(out, "{}", n + 1);
+            }
+            w => out += w,
+        }
+    }
+    let by = if off { "Remove" } else { "Combine" };
+    let one = format!("2=Delegate.{by}((Delegate)1,(Delegate)$v);");
+    [("3=($T)2;4=Interlocked.CompareExchange(ref$F,3,1);", 4, 5), ("3=Interlocked.CompareExchange(ref$F,($T)2,1);", 3, 4)].iter().any(|(put, now, flag)| {
+        [(1, *now), (*now, 1)].iter().any(|(a, b)| {
+            out == format!("1=$F;do{{{one}{put}{flag}={a}!={b};1={now};}}while({flag});") || out == format!("1=$F;while(true){{{one}{put}{flag}={a}=={b};1={now};if({flag}){{return;}}}}")
+        })
+    })
+}
+
 /// what's in a method, and what has to go around it
 struct Code {
     /// it's all c#
@@ -2227,4 +2330,14 @@ fn quote(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+#[test]
+fn events() {
+    let is = |b: &str| just_an_event(b, false, "Action<int, Thing>", "Died", "Player", "value");
+    let good = "Action<int, Thing> a = Died;\nDelegate delegate;\nbool flag;\nAction<int, Thing> action;\ndo {\n    delegate = Delegate.Combine((Delegate)a, (Delegate)value);\n    action = Interlocked.CompareExchange(ref Died, (Action<int, Thing>)delegate, a);\n    flag = action != a;\n    a = action;\n} while (flag);\n";
+    assert!(is(good) && is(&good.replace("Died", "Player.Died")) && is(&good.replace("Died", "this.Died").replace("action", "Died")));
+    for (a, b) in [("ref Died", "ref Hurt"), ("Combine", "Remove"), ("a = action;", "a = Died;"), ("!=", "=="), ("(Delegate)value", "(Delegate)a"), ("while (flag);", "while (flag);\nvalue();")] {
+        assert!(good.contains(a) && !is(&good.replace(a, b)), "{a}");
+    }
 }

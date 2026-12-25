@@ -90,6 +90,10 @@ pub trait Names {
     fn comes_from(&self, a: u32, b: u32) -> bool;
     /// the field that's that far into one of these, and how many bytes it has. None when there's not exactly one
     fn field_at(&self, class: u32, at: u32) -> Option<(u32, u32)>;
+    /// the static field right where a class's statics start
+    fn first_static(&self, _class: u32) -> Option<u32> {
+        None
+    }
     /// what this class's only constructor does, when it's nothing but putting things in its fields
     fn starter(&self, _class: u32) -> Option<&Starter> {
         None
@@ -141,6 +145,8 @@ pub struct Method {
     pub open: bool,
     /// the property it belongs to, and if it's the one that sets it
     pub prop: Option<(String, bool)>,
+    /// same for an event, and if it's the one that takes something off it
+    pub event: Option<(String, bool)>,
     /// List<int>, when its class has <T>s
     pub of: Option<String>,
 }
@@ -346,7 +352,8 @@ fn commas(b: Vec<S>) -> Vec<S> {
         });
     }
     let mut out = vec![];
-    for s in b {
+    let mut b = b.into_iter().peekable();
+    while let Some(s) = b.next() {
         match s {
             S::Do(mut x) => {
                 lead(&mut x, &mut out);
@@ -376,16 +383,20 @@ fn commas(b: Vec<S>) -> Vec<S> {
                     }
                 }
             }
-            S::While(mut c, b) => {
+            S::While(mut c, inside) => {
                 let mut before = vec![];
                 lead(&mut c, &mut before);
                 stay(&mut c);
-                let mut b = commas(b);
+                let mut inside = commas(inside);
                 if before.is_empty() {
-                    out.push(S::While(c, b));
+                    out.push(S::While(c, inside));
                 } else {
-                    before.push(S::If(X::Un("!", Box::new(c)), vec![S::Break], vec![]));
-                    before.append(&mut b);
+                    // `while (x = .., x is fine) { .. } throw` checks x and throws right there. only when nothing else gets to that throw
+                    let mut out_of = false;
+                    lists(&mut inside, &mut |b| out_of |= b.contains(&S::Break));
+                    let end = if out_of { None } else { b.next_if(stops) };
+                    before.push(S::If(X::Un("!", Box::new(c)), vec![end.unwrap_or(S::Break)], vec![]));
+                    before.append(&mut inside);
                     out.push(S::While(X::Name("true".into()), before));
                 }
             }
@@ -1173,6 +1184,13 @@ impl Work<'_> {
             X::Dot(k, s) if s == "statics" => id(name(k)?, "cls_"),
             _ => None,
         };
+        change(b, &mut |x| if let X::Call(f, args) = x {
+            if name(f).is_some_and(|f| f.starts_with("swap_")) {
+                if let Some(f) = args.first().and_then(of).and_then(|k| self.n.first_static(k)) {
+                    args[0] = X::Un("&", Box::new(X::Dot(Box::new(args[0].clone()), format!("f_{f}"))));
+                }
+            }
+        });
         // only when it's never anything else
         let mut all: HashMap<String, Option<u32>> = HashMap::new();
         let mut set: HashMap<String, usize> = HashMap::new();
@@ -2491,6 +2509,11 @@ impl Work<'_> {
                 };
                 if name(f).is_some_and(|f| f.starts_with("inv_")) {
                     return format!("{}({})", to.trim_end_matches('.'), self.list(args, names));
+                }
+                if let (Some((e, off)), [v]) = (&m.event, args) {
+                    let e = if to.is_empty() { self.mine(e.clone()) } else { format!("{to}{e}") };
+                    let s = format!("{e} {} {}", if *off { "-=" } else { "+=" }, self.x(v, 1, names));
+                    return if outer > 0 { format!("({s})") } else { s };
                 }
                 match (&m.prop, args) {
                     (Some((p, false)), []) if to.is_empty() => self.mine(p.clone()),
