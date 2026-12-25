@@ -1774,7 +1774,7 @@ impl Work<'_> {
         });
         for n in 0..16 {
             // the n-th `v = something(); me.a = v;`
-            let mut find = |b: &mut Vec<S>, with: &mut dyn FnMut(&mut [S], &X)| {
+            let find = |b: &mut Vec<S>, with: &mut dyn FnMut(&mut [S], &X)| {
                 let mut at = 0;
                 lists(b, &mut |b| {
                     for i in 1..b.len() {

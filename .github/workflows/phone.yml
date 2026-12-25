@@ -15,6 +15,7 @@ jobs:
     timeout-minutes: 40
     env:
       IMAGE: system-images;android-34;default;x86_64
+      ANDROID_AVD_HOME: /home/runner/avd
     steps:
       - uses: actions/checkout@v7
       - uses: actions/cache@v6
@@ -29,12 +30,17 @@ jobs:
       - run: sudo chmod 666 /dev/kvm
       - run: |
           export PATH="$PATH:$ANDROID_HOME/cmdline-tools/latest/bin"
+          mkdir -p "$ANDROID_AVD_HOME"
           yes | sdkmanager --install emulator platform-tools "$IMAGE" > /dev/null
           echo no | avdmanager create avd -n phone -k "$IMAGE" -d pixel_5
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
       - run: |
-          "$ANDROID_HOME/emulator/emulator" -avd phone -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 4096 > "$RUNNER_TEMP/phone.log" 2>&1 &
-          timeout 300 adb wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 1; done' || { tail -50 "$RUNNER_TEMP/phone.log"; exit 1; }
+          "$ANDROID_HOME/emulator/emulator" -avd phone -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 4096 > "$RUNNER_TEMP/phone.log" 2>&1 & phone=$!
+          for i in $(seq 150); do
+            [ "$(adb shell getprop sys.boot_completed 2> /dev/null)" = 1 ] && break
+            kill -0 $phone && [ $i != 150 ] || { tail -50 "$RUNNER_TEMP/phone.log"; exit 1; }
+            sleep 2
+          done
           python3 tests/phone.py target/release/unmeta "$RUNNER_TEMP/apps"
       - if: always()
         uses: actions/upload-artifact@v7
