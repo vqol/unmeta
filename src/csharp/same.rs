@@ -978,3 +978,11 @@ fn steps_in_a_question() {
     assert_eq!(say("while (k = m_7(this,x,0), k != 0) { m_8(this,k,0); } return x;"), "while (true) { int num = Method7(num2); if (num == 0) { break; } Method8(num); } return num2;");
     assert_eq!(say("if (k = m_7(this,x,0), k != 0) { m_8(this,k,0); } return x;"), "int num = Method7(num2); if (num != 0) { Method8(num); } return num2;");
 }
+
+/// a jump to the last few lines is just those lines
+#[test]
+fn short_way_out() {
+    let say = |body: &str| translate(&format!("int m_5(T_33 *this,int x,void *method)\n{{\n  int k;\n  int n;\n{body}\n}}\n"), 33, &Fake).expect("can't read that").body;
+    let s = say("if (x != 1) { for (k = 0; k < x; k = k + 1) { n = m_7(this,k,0); if (n == 3) { m_8(this,1,0); goto end; } } m_8(this,2,0); m_9(this,k,0); end: m_10(this,3,0); } return x;");
+    assert!(!s.contains("goto") && s.matches("Method10(3)").count() == 2 && s.matches("return num;").count() == 2, "{s}");
+}

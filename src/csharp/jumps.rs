@@ -345,3 +345,57 @@ fn find(b: &mut Vec<S>, l: &str, end: &str) -> Option<Spot> {
     }
     None
 }
+
+/// `goto end; .. end: return x;` is just `return x;`. only when it's a few lines and none of them goes round again
+pub fn short(b: &mut Vec<S>) {
+    // what comes after a line, til the method is over
+    fn look(b: &[S], after: Option<&[S]>, out: &mut HashMap<String, Vec<S>>) {
+        for (i, s) in b.iter().enumerate() {
+            let rest = &b[i + 1..];
+            let next = || -> Option<Vec<S>> {
+                let mut all: Vec<S> = vec![];
+                for s in rest {
+                    match s {
+                        S::Label(_) => continue,
+                        S::Do(_) | S::Return(_) => all.push(s.clone()),
+                        _ => return None,
+                    }
+                    if matches!(s, S::Return(_)) || stops(s) {
+                        return Some(all);
+                    }
+                }
+                all.extend_from_slice(after?);
+                Some(all)
+            };
+            match s {
+                S::Label(l) => if let Some(n) = next().filter(|n| n.len() <= 3) {
+                    out.insert(l.clone(), n);
+                },
+                S::If(_, yes, no) => {
+                    let n = next();
+                    look(yes, n.as_deref(), out);
+                    look(no, n.as_deref(), out);
+                }
+                S::While(_, b) | S::Until(b, _) | S::For(_, _, _, b) | S::Each(_, _, b) | S::Switch(_, b) => look(b, None, out),
+                _ => {}
+            }
+        }
+    }
+    let mut to = HashMap::new();
+    look(b, Some(&[S::Return(None)]), &mut to);
+    if to.is_empty() {
+        return;
+    }
+    lists(b, &mut |b| {
+        let mut i = 0;
+        while i < b.len() {
+            if let Some(new) = if let S::Goto(l) = &b[i] { to.get(l) } else { None } {
+                b.splice(i..=i, new.iter().cloned());
+            }
+            i += 1;
+        }
+    });
+    let mut left = HashSet::new();
+    lists_ref(b, &mut |s| if let S::Goto(l) = s { left.extend([l.clone()]) });
+    lists(b, &mut |b| b.retain(|s| !matches!(s, S::Label(l) if !left.contains(l))));
+}

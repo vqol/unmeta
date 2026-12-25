@@ -1091,6 +1091,7 @@ impl Work<'_> {
         self.fits(b);
         change(b, &mut simpler);
         self.loops(b, false);
+        jumps::short(b);
         lists(b, &mut |b| unasked(self.n, b));
         self.loops(b, true);
         // the loops want to see how it was before this
