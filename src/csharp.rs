@@ -5,6 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 mod alive;
+mod questions;
 mod walks;
 mod calls;
 mod handles;
@@ -1174,6 +1175,7 @@ impl Work<'_> {
         change(b, &mut simpler);
         self.loops(b, false);
         jumps::short(b);
+        self.questions(b);
         lists(b, &mut |b| unasked(self.n, b));
         self.loops(b, true);
         // the loops want to see how it was before this
@@ -1714,12 +1716,72 @@ impl Work<'_> {
         });
     }
 
+    /// `n = something(); m = this.b; v.a = n;`: nobody knows v yet, so what goes in there can go in before the m.
+    /// and that n gets a name of its own when nobody reads it after that
+    fn side_by_side(&mut self, b: &mut Vec<S>, me: &X) {
+        let put = |s: &S| if let S::Do(X::Bin("=", to, x)) = s { matches!(&**to, X::Dot(a, _) if bare_all(a) == me).then(|| (**x).clone()) } else { None };
+        // only from where it gets made
+        let new = |s: &S| matches!(s, S::Do(X::Bin("=", a, x)) if **a == *me && matches!(&**x, X::Call(f, _) if name(f).is_some_and(|f| f.starts_with("new_"))));
+        lists(b, &mut |b| {
+            let Some(from) = b.iter().position(new) else { return };
+            for i in from + 2..b.len() {
+                let mut i = i;
+                while let (Some(x), S::Do(X::Bin("=", w, e))) = (put(&b[i]).filter(|_| i > from + 1), &b[i - 1]) {
+                    let past = self.var(w).is_some() && **w != *me && quiet(e) && uses(&b[i - 1..i], me) == 0 && uses(&[S::Do(x)], w) == 0;
+                    if !past {
+                        break;
+                    }
+                    b.swap(i - 1, i);
+                    i -= 1;
+                }
+            }
+        });
+        for n in 0..16 {
+            // the n-th `v = something(); me.a = v;`
+            let mut find = |b: &mut Vec<S>, with: &mut dyn FnMut(&mut [S], &X)| {
+                let mut at = 0;
+                lists(b, &mut |b| {
+                    for i in 1..b.len() {
+                        let (S::Do(X::Bin("=", v, e)), Some(x)) = (&b[i - 1], put(&b[i])) else { continue };
+                        if **v == x && !quiet(e) && self.var(v).is_some_and(|v| !self.given.contains(v)) && uses(&b[i - 1..i], v) == 1 {
+                            if at == n {
+                                with(&mut b[i - 1..=i], &x);
+                            }
+                            at += 1;
+                        }
+                    }
+                });
+                at > n
+            };
+            let gone = X::Text("nobody".into());
+            let (mut other, mut v) = (b.clone(), None);
+            if !find(&mut other, &mut |two, x| {
+                v = name(x).map(String::from);
+                two[0] = S::Do(X::Bin("=", Box::new(x.clone()), Box::new(gone.clone())));
+                two[1] = S::Do(X::Num("0".into()));
+            }) {
+                break;
+            }
+            let Some(v) = v else { break };
+            alive::forget(&mut other, &v, &|x| *x == gone);
+            if uses(&other, &gone) > 0 || uses(b, &X::Name(v.clone())) == 2 {
+                continue;
+            }
+            let own = (1..).map(|i| format!("{v}_own{i}")).find(|n| !self.kinds.contains_key(n)).unwrap_or_default();
+            find(b, &mut |two, x| change(two, &mut |y| if y == x { *y = X::Name(own.clone()) }));
+            if let Some(k) = self.kinds.get(&v).cloned() {
+                self.kinds.insert(own, k);
+            }
+        }
+    }
+
     /// `v = new Thing(); v.a = 5;` was `v = new Thing(5);` when that's what its constructor does
-    fn started(&self, b: &mut Vec<S>, v: &str, k: u32) -> bool {
+    fn started(&mut self, b: &mut Vec<S>, v: &str, k: u32) -> bool {
         let hows: Vec<&Starter> = self.n.starters(k).unwrap_or_default().iter().filter(|s| s.is_plain(self.n)).collect();
         let me = X::Name(v.into());
         let new = X::Call(Box::new(X::Name(format!("new_{k}"))), vec![]);
         let (mut good, mut all) = (0, 0);
+        self.side_by_side(b, &me);
         let mut used: HashMap<String, usize> = HashMap::new();
         each(b, &mut |x| if let X::Name(n) = x { *used.entry(n.clone()).or_default() += 1 });
         lists(b, &mut |b| {

@@ -801,7 +801,8 @@ fn copied_parents() {
         ("if (p_4 == 0) { p_4 = m_105(0); } m_102(this,p_4,0); this->f_188 = 1; return;", "| base(param4 == 0 ? Type40.Method105() : param4) | field188 = 1;"),
         ("if (p_4 == 0) { n = 1; } else { n = 2; } m_102(this,n,0); return;", "| base(param4 == 0 ? 1 : 2) |"),
         ("n = m_105(0); this->f_188 = n + 1000; m_101(this,0); return;", "188 = Type40.Method105() + 1000; |  |"),
-        // a constructor that calls something
+        // a constructor that calls something, with somebody else's line in there, and an n that gets used again
+        ("m_101(this,0); n = m_105(0); this->f_189 = n; t = (T_45 *)make_1(cls_45); m_91(t,0); t->f_160 = 4; n = m_105(0); k = this->f_188; t->f_161 = n; t->f_163 = k; this->f_188 = t; return;", "= new Type45(4);"),
         ("m_101(this,0); t = (T_45 *)make_1(cls_45); m_91(t,0); t->f_160 = 4; n = m_105(0); t->f_161 = n; this->f_188 = t; return;", "new Type45(4)"),
     ] {
         let (s, clean) = say(c);
@@ -818,6 +819,8 @@ fn copied_parents() {
         "if (p_4 == 0) { p_4 = 1; } m_102(this,p_4,0); this->f_188 = p_4; return;",
         // somebody else's
         "m_101(this,0); t = (T_45 *)make_1(cls_45); m_91(t,0); t->f_160 = 4; n = m_7(p_4,1,0); t->f_161 = n; this->f_188 = t; return;",
+        // somebody still wants that n
+        "m_101(this,0); t = (T_45 *)make_1(cls_45); m_91(t,0); t->f_160 = 4; n = m_105(0); t->f_161 = n; this->f_188 = t; this->f_189 = n; return;",
         // the number comes from after that call
         "m_101(this,0); t = (T_45 *)make_1(cls_45); m_91(t,0); n = m_105(0); t->f_161 = n; t->f_160 = 4; this->f_188 = t; return;",
     ] {
