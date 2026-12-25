@@ -3,11 +3,11 @@ namespace Fake.Space;
 
 public class Door
 {
-    Type1<T, T> field100; // 0x10
-    Type1<T, T> field101; // 0x18
-    Type1<T, T> field102; // 0x20
-    Type1<T, T> field103; // 0x28
-    Type1<T, T> field104; // 0x30
+    Enumerator<T, T> field100; // 0x10
+    Enumerator<T, T> field101; // 0x18
+    Enumerator<T, T> field102; // 0x20
+    Enumerator<T, T> field103; // 0x28
+    Enumerator<T, T> field104; // 0x30
     public abstract int Open(int n); // no code
     public abstract string Sign(); // no code
 

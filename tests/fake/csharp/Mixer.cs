@@ -3,11 +3,11 @@ namespace Fake.Space;
 
 public class Mixer
 {
-    Type1<T, T> field140; // 0x10
-    Type1<T, T> field141; // 0x18
-    Type1<T, T> field142; // 0x20
-    Type1<T, T> field143; // 0x28
-    Type1<T, T> field144; // 0x30
+    Enumerator<T, T> field140; // 0x10
+    Enumerator<T, T> field141; // 0x18
+    Enumerator<T, T> field142; // 0x20
+    Enumerator<T, T> field143; // 0x28
+    Enumerator<T, T> field144; // 0x30
 
     public static Coin Mix(Coin c)
     {
