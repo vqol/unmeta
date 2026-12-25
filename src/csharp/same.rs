@@ -53,7 +53,9 @@ impl Names for Fake {
             157 | 167 | 177 => "c30",
             _ => "5",
         };
-        Some((format!("field{i}"), of.into(), 33, false))
+        // 34 has a parent with fields
+        let owner = match i { 186 | 187 => 42, 188 | 189 => 34, _ => 33 };
+        Some((format!("field{i}"), of.into(), owner, false))
     }
     fn method(&self, i: u32) -> Option<Method> {
         // Type.GetTypeFromHandle(..), RuntimeHelpers.InitializeArray(.., ..)
@@ -70,6 +72,15 @@ impl Names for Fake {
         if (91..=94).contains(&i) {
             let (owner, takes) = [(41, 0), (42, 1), (33, 0), (43, 0)][i as usize - 91];
             return Some(Method { name: ".ctor".into(), owner, fixed: false, takes, kinds: vec!["5".into(); takes], ways: vec![None; takes], back: "v".into(), open: false, prop: None, event: None, of: None });
+        }
+        // what 34 is built on: 101 = Type42(), 102 = Type42(int), 103 = Type43(), 104 = Type43(int, int), 106 = its own
+        if (101..=104).contains(&i) || i == 106 {
+            let (owner, takes) = [(42, 0), (42, 1), (43, 0), (43, 2), (0, 0), (34, 1)][i as usize - 101];
+            return Some(Method { name: ".ctor".into(), owner, fixed: false, takes, kinds: vec!["5".into(); takes], ways: vec![None; takes], back: "v".into(), open: false, prop: None, event: None, of: None });
+        }
+        // static, takes nothing
+        if i == 105 {
+            return Some(Method { name: "Method105".into(), owner: 40, fixed: true, takes: 0, kinds: vec![], ways: vec![], back: "5".into(), open: false, prop: None, event: None, of: None });
         }
         // Method81(ref int), Method82(out struct 40), Method83(struct 40), Method84() of struct 40, Method85(ref some enum)
         if (81..=85).contains(&i) {
@@ -122,11 +133,23 @@ impl Names for Fake {
     fn is_sealed(&self, i: u32) -> bool {
         (48..=50).contains(&i)
     }
-    /// Type44(int a) { field160 = a; field161 = 7; }
-    fn starter(&self, i: u32) -> Option<&Starter> {
-        static ONE: std::sync::OnceLock<Option<Starter>> = std::sync::OnceLock::new();
-        let c = "void m_95(T_33 *this,int p_801,void *method)\n{\n  int n;\n  m_91(this,0);\n  this->f_160 = p_801;\n  n = 7;\n  this->f_161 = n;\n  return;\n}\n";
-        if i == 44 { ONE.get_or_init(|| csharp_starter(c)).as_ref() } else { None }
+    /// 34 comes from 46 (without any constructor), that from 42, and 42 from 43. Type42() { field186 = 5; } and Type42(int a) : base(a, 3) { field187 = a; }
+    fn parent(&self, i: u32) -> Option<u32> {
+        match i { 34 => Some(46), 46 => Some(42), 42 => Some(43), _ => None }
+    }
+    fn starters(&self, i: u32) -> Option<&[Starter]> {
+        static ALL: std::sync::OnceLock<Vec<Starter>> = std::sync::OnceLock::new();
+        // Type44(int a) { field160 = a; field161 = 7; } and Type45(int a) { field160 = a; field161 = something(); }
+        static MORE: std::sync::OnceLock<[Vec<Starter>; 2]> = std::sync::OnceLock::new();
+        let more = || ["n = 7;", "n = m_105(0);"].map(|n| Vec::from_iter(starter(&format!("void m_95(T_33 *this,int p_801,void *method)\n{{\n  int n;\n  m_91(this,0);\n  this->f_160 = p_801;\n  {n}\n  this->f_161 = n;\n  return;\n}}\n"), 33, &Fake)));
+        if let 44 | 45 = i {
+            return Some(&MORE.get_or_init(more)[i as usize - 44]);
+        }
+        let c = [
+            "void m_101(T_42 *this,void *method)\n{\n  this->f_186 = 5;\n  m_103(this,0);\n  return;\n}\n",
+            "void m_102(T_42 *this,int p_802,void *method)\n{\n  m_104(this,p_802,3,0);\n  this->f_187 = p_802;\n  return;\n}\n",
+        ];
+        (i == 42).then(|| &ALL.get_or_init(|| c.iter().filter_map(|c| starter(c, 42, &Fake)).collect())[..])
     }
     fn is_public(&self, f: u32) -> bool {
         f != 52
@@ -155,7 +178,7 @@ impl Names for Fake {
         })
     }
     fn comes_from(&self, a: u32, b: u32) -> bool {
-        a == 33 && (b == 42 || b == 43)
+        a == 33 && (b == 42 || b == 43) || a == 34 && (41..=43).contains(&b)
     }
     fn slot(&self, class: &str, slot: u32) -> Option<String> {
         (class == "T_35" && matches!(slot, 2 | 3)).then(|| format!("v_{}", 84 + slot))
@@ -182,7 +205,7 @@ impl Names for Fake {
         match (k, at) { (49, 16) => Some((180, 4)), (49, 20) => Some((181, 4)), _ => None }
     }
     fn empty_new(&self, i: u32) -> Option<bool> {
-        (i == 44).then_some(false)
+        (i == 44 || i == 45).then_some(false)
     }
     fn text(&self, _: u32) -> Option<String> {
         None
@@ -713,10 +736,6 @@ fn refs() {
     }
 }
 
-fn csharp_starter(c: &str) -> Option<Starter> {
-    starter(c, 33, &Fake)
-}
-
 #[test]
 fn new_things() {
     let say = |body: &str| {
@@ -747,6 +766,57 @@ fn new_things() {
     ] {
         let (s, clean) = say(c);
         assert!(!clean, "{s}");
+    }
+}
+
+/// a constructor of 34, whose parent is 42, whose parent is 43
+#[test]
+fn copied_parents() {
+    let say = |body: &str| {
+        let d = translate(&format!("void m_106(T_34 *this,int p_4,void *method)\n{{\n  int n;\n  int k;\n  T_45 *t;\n  bool b;\n{body}\n}}\n"), 34, &Fake).unwrap();
+        let starts: String = d.starts.iter().map(|(f, x)| format!("{f} = {x}; ")).collect();
+        (format!("{starts}| {} | {}", d.base.unwrap_or_default(), d.body.split_whitespace().collect::<Vec<_>>().join(" ")), d.odd.is_empty())
+    };
+    for (c, want) in [
+        ("m_101(this,0); return;", "|  | "),
+        // Type42() got copied in here
+        ("this->f_186 = 5; m_103(this,0); return;", "|  | "),
+        ("this->f_188 = 1; this->f_186 = 5; this->f_189 = 2; m_103(this,0); this->f_188 = 3; return;", "188 = 1; 189 = 2; |  | field188 = 3;"),
+        // and here Type42(int)
+        ("m_104(this,p_4,3,0); this->f_187 = p_4; this->f_188 = 1; return;", "| base(param4) | field188 = 1;"),
+        ("m_104(this,7,3,0); this->f_187 = 7; return;", "| base(7) |"),
+        // in any order, that's the same
+        ("m_104(this,p_4,3,0); this->f_188 = 1; this->f_187 = p_4; return;", "| base(param4) | field188 = 1;"),
+        ("m_101(this,0); t = (T_45 *)make_1(cls_44); m_91(t,0); t->f_161 = 7; t->f_160 = p_4; this->f_188 = t; return;", "new Type44(param4)"),
+        // the same variable twice
+        ("n = m_105(0); n = n + p_4; m_102(this,n,0); return;", "| base(Type40.Method105() + param4) |"),
+        // base(b ? 1 : 2)
+        ("n = 5; if (p_4 == 0) { n = 6; } m_102(this,n,0); return;", "| base(param4 == 0 ? 6 : 5) |"),
+        ("if (p_4 == 0) { p_4 = m_105(0); } m_102(this,p_4,0); this->f_188 = 1; return;", "| base(param4 == 0 ? Type40.Method105() : param4) | field188 = 1;"),
+        ("if (p_4 == 0) { n = 1; } else { n = 2; } m_102(this,n,0); return;", "| base(param4 == 0 ? 1 : 2) |"),
+        ("n = m_105(0); this->f_188 = n + 1000; m_101(this,0); return;", "188 = Type40.Method105() + 1000; |  |"),
+        // a constructor that calls something
+        ("m_101(this,0); t = (T_45 *)make_1(cls_45); m_91(t,0); t->f_160 = 4; n = m_105(0); t->f_161 = n; this->f_188 = t; return;", "new Type45(4)"),
+    ] {
+        let (s, clean) = say(c);
+        assert!(s.contains(want) && clean, "{clean} {s}\n{want}");
+    }
+    for c in [
+        // Type42() puts a 5 in there
+        "this->f_186 = 6; m_103(this,0); return;",
+        // nobody in the middle calls it like that
+        "m_103(this,0); return;", "m_104(this,p_4,4,0); this->f_187 = p_4; return;", "m_104(this,p_4,3,0); return;", "m_104(this,p_4,3,0); this->f_187 = 1; return;",
+        // 43 does it by itself
+        "m_91(this,0); return;",
+        // it's needed after that too
+        "if (p_4 == 0) { p_4 = 1; } m_102(this,p_4,0); this->f_188 = p_4; return;",
+        // somebody else's
+        "m_101(this,0); t = (T_45 *)make_1(cls_45); m_91(t,0); t->f_160 = 4; n = m_7(p_4,1,0); t->f_161 = n; this->f_188 = t; return;",
+        // the number comes from after that call
+        "m_101(this,0); t = (T_45 *)make_1(cls_45); m_91(t,0); n = m_105(0); t->f_161 = n; t->f_160 = 4; this->f_188 = t; return;",
+    ] {
+        let (s, clean) = say(c);
+        assert!(!clean, "{c}\n{s}");
     }
 }
 

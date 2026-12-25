@@ -29,7 +29,8 @@ pub struct Linked<'a> {
     events: HashMap<u32, (String, bool)>,
     first_slot: OnceLock<Option<u64>>,
     own: OnceLock<HashMap<u32, Option<u32>>>,
-    starters: OnceLock<HashMap<u32, csharp::Starter>>,
+    /// what every simple constructor does
+    starters: OnceLock<HashMap<u32, Vec<csharp::Starter>>>,
     list: OnceLock<Option<[u32; 3]>>,
     delegate: OnceLock<Option<(u32, [Option<u32>; 2], u32)>>,
     /// classes in il2cpp's own globals: where, which one
@@ -379,8 +380,12 @@ impl csharp::Names for Linked<'_> {
             _ => self.def_of(self.types.as_ref()?, self.type_place(n)?),
         }
     }
-    fn starter(&self, class: u32) -> Option<&csharp::Starter> {
-        self.starters.get()?.get(&class)
+    fn starters(&self, class: u32) -> Option<&[csharp::Starter]> {
+        self.starters.get()?.get(&class).map(|s| &s[..])
+    }
+    fn parent(&self, class: u32) -> Option<u32> {
+        let [up] = self.s.row("typeDefinitions", class, ["parent"]).filter(|r| r[0] != NONE)?;
+        self.def_of(self.types.as_ref()?, self.type_place(up)?)
     }
     fn way(&self, p: u32) -> Option<&'static str> {
         self.way_of(self.s.row("parameters", p, ["type"])?[0])
@@ -1063,17 +1068,13 @@ impl Linked<'_> {
 
     /// a file for every class of these dlls, with the c# that ghidra's c turned into. (name, text), and (all c#, only partly, not at all)
     pub fn sources(&self, wanted: &dyn Fn(&str) -> bool, c: &HashMap<u32, String>) -> (Vec<(String, String)>, [usize; 3]) {
-        // constructors that take something, and which class is right under object
-        let mut makes: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
-        for (i, [name, owner, flags, takes]) in self.s.rows("methods", ["name", "owner", "flags", "paramCount"]).enumerate() {
+        let mut makes: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (i, [name, owner, flags]) in self.s.rows("methods", ["name", "owner", "flags"]).enumerate() {
             if flags & 0x10 == 0 && self.s.string(name) == ".ctor" {
-                makes.entry(owner).or_default().push((i as u32, takes));
+                makes.entry(owner).or_default().push(i as u32);
             }
         }
-        let small = makes.into_iter().filter_map(|(k, all)| match &all[..] {
-            [(m, 1..)] if csharp::Names::empty_new(self, k).is_some() => Some((k, csharp::starter(c.get(m)?, k, self)?)),
-            _ => None,
-        });
+        let small = makes.into_iter().map(|(k, all)| (k, all.iter().filter_map(|m| csharp::starter(c.get(m)?, k, self)).collect()));
         let _ = self.starters.set(small.collect());
         let (mut out, n) = (vec![], Cell::new([0; 3]));
         for [image, first, count] in self.s.rows("images", ["name", "types", "typeCount"]) {
@@ -1109,8 +1110,13 @@ impl Linked<'_> {
                         let c = code.get_mut(&m).unwrap();
                         let sets: String = std::mem::take(&mut c.starts).iter().map(|(f, x)| format!("{} = {x};\n", csharp::Names::field(self, *f).map_or("?".into(), |f| f.0))).collect();
                         if !sets.is_empty() {
-                            c.all = false;
-                            c.body = format!("// not all c# yet: these come before the parent's constructor\n{sets}{}", c.body);
+                            // object's own one does nothing, so it doesn't matter who's first
+                            if csharp::Names::parent(self, i).is_some() {
+                                c.all = false;
+                                c.body = format!("// not all c# yet: these come before the parent's constructor\n{sets}{}", c.body);
+                            } else {
+                                c.body.insert_str(c.body.find('\n').filter(|_| c.body.starts_with("//")).map_or(0, |n| n + 1), &sets);
+                            }
                         }
                     }
                 }

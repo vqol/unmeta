@@ -893,14 +893,17 @@ impl Run<'_> {
             me.made.len() - 1
         };
         let called = |me: &Self, i: usize| V::A(me.order.iter().position(|x| *x == i).map_or(format!("made#{i}"), |x| format!("new_#{x}")), 0);
-        if let Some((k, how)) = id(&n, "new_in_").and_then(|k| Some((k, self.n.starter(k)?))) {
+        if let Some((k, how)) = n.strip_prefix("new_in_").and_then(|n| n.split_once('_')).and_then(|(k, m)| {
+            let (k, m) = (k.parse().ok()?, m.parse().ok()?);
+            Some((k, self.n.starters(k)?.iter().find(|s| s.me == m)?))
+        }) {
             let i = fresh(self, k);
             self.built.push(i);
             self.calls += 1;
             self.said.push(format!("new {k}()"));
             let it = format!("new_#{}", self.built.len() - 1);
             for (f, x) in &how.sets {
-                let v = match name(x).and_then(|x| how.takes.iter().position(|t| t == x)) {
+                let v = match name(as_it_is(x)).and_then(|x| how.takes.iter().position(|t| t == x)) {
                     Some(at) => all[at].clone(),
                     None => self.x(x)?,
                 };
@@ -1208,6 +1211,11 @@ fn run(n: &dyn Names, b: &[S], kinds: &HashMap<String, String>, given: &HashSet<
             continue;
         }
         r.said.push(end);
+        // fields of a new thing, one right after the other: nobody can tell which was first. two in the same field stay in order
+        let field = |l: &String| if l.starts_with("new_#") { l.split_once(" = ").map_or("", |x| x.0).to_string() } else { String::new() };
+        for l in r.said.chunk_by_mut(|a, b| !field(a).is_empty() && !field(b).is_empty()) {
+            l.sort_by_key(field);
+        }
         return (Ok(r.said), r.class);
     }
 }
