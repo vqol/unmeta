@@ -39,7 +39,7 @@ enum No {
 pub struct Fake;
 impl Names for Fake {
     fn parts(&self, i: u32) -> Option<Vec<u32>> {
-        (i == 40).then(|| vec![160, 161])
+        match i { 40 => Some(vec![160, 161]), 60 => Some(vec![260, 261, 262]), _ => None }
     }
     fn list(&self) -> Option<[u32; 3]> {
         Some([901, 902, 903])
@@ -51,10 +51,13 @@ impl Names for Fake {
             166 | 176 => "ac31",
             153 => "c31",
             157 | 167 | 177 => "c30",
+            // 60 = three floats, and 61 has one of those
+            260..=262 => "f",
+            263 => "s60",
             _ => "5",
         };
         // 34 has a parent with fields
-        let owner = match i { 186 | 187 => 42, 188 | 189 => 34, _ => 33 };
+        let owner = match i { 186 | 187 => 42, 188 | 189 => 34, 260..=262 => 60, 263 => 61, _ => 33 };
         Some((format!("field{i}"), of.into(), owner, false))
     }
     fn method(&self, i: u32) -> Option<Method> {
@@ -168,8 +171,9 @@ impl Names for Fake {
         (p == 801).then_some("ref")
     }
     fn is_struct(&self, i: u32) -> bool {
-        i == 40
+        i == 40 || i == 60
     }
+
     fn is_propertys(&self, f: u32) -> bool {
         f == 161
     }
@@ -213,7 +217,7 @@ impl Names for Fake {
         i == 41
     }
     fn field_at(&self, k: u32, at: u32) -> Option<(u32, u32)> {
-        match (k, at) { (49, 16) => Some((180, 4)), (49, 20) => Some((181, 4)), _ => None }
+        match (k, at) { (49, 16) => Some((180, 4)), (49, 20) => Some((181, 4)), (60, 16 | 20 | 24) => Some((256 + at / 4, 4)), _ => None }
     }
     fn empty_new(&self, i: u32) -> Option<bool> {
         match i { 44 | 45 => Some(false), 49 => Some(true), _ => None }

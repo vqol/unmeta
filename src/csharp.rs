@@ -6,6 +6,7 @@ use std::fmt::Write;
 
 mod alive;
 mod questions;
+mod pieces;
 mod walks;
 mod calls;
 mod handles;
@@ -1131,6 +1132,7 @@ impl Work<'_> {
     /// il2cpp's own stuff goes, one kind at a time
     fn clean(&mut self, b: &mut Vec<S>) {
         *b = commas(std::mem::take(b));
+        self.pieces(b);
         // several places jump to the one throw at the end
         let mut throws = HashMap::new();
         lists(b, &mut |b| {

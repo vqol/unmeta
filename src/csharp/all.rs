@@ -36,6 +36,8 @@ struct Run<'a> {
     kinds: &'a HashMap<String, String>,
     given: &'a HashSet<String>,
     vars: HashMap<String, V>,
+    /// what's in a lot of bytes: from where, how many, and what
+    bytes: HashMap<String, Vec<(u32, u32, V)>>,
     mem: HashMap<String, V>,
     said: Vec<String>,
     /// how many calls so far, any of them could have changed anything
@@ -348,6 +350,8 @@ impl Run<'_> {
                 let here = match &**a {
                     X::Name(n) => self.kinds.get(n).is_some_and(|k| !k.ends_with('*') && !["long", "ulong", "undefined8"].contains(&&k[..])),
                     X::Dot(_, _) => self.kind_struct(a),
+                    // a list of structs has them right in there, so none of those is ever null
+                    X::At(..) => id(f, "f_").and_then(|f| self.n.field(f)).is_some_and(|f| self.n.is_struct(f.2)),
                     _ => false,
                 };
                 if here {
@@ -443,7 +447,147 @@ impl Run<'_> {
         }
         Ok(v)
     }
+    /// n bytes out of a lot of them
+    fn cut(all: &[(u32, u32, V)], at: u32, n: u32) -> Option<Vec<(u32, u32, V)>> {
+        let mut out = vec![];
+        for (a, len, v) in all.iter().filter(|p| p.0 < at + n && at < p.0 + p.1) {
+            match v {
+                _ if *a >= at && a + len <= at + n => out.push((a - at, *len, v.clone())),
+                // only a number can be cut
+                V::A(s, v) if s.is_empty() && *len <= 8 => {
+                    let from = at.max(*a);
+                    let len = (a + len).min(at + n) - from;
+                    let v = (*v as u64) >> ((from - a) * 8).min(63);
+                    out.push((from - at, len, num(if len >= 8 { v as i64 } else { (v & ((1 << (len * 8)) - 1)) as i64 })));
+                }
+                V::A(s, 0) if s.is_empty() => out.push((at.max(*a) - at, (a + len).min(at + n) - at.max(*a), num(0))),
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+    /// all the bytes of something that's more than one thing. None = it's just one
+    fn wide(&mut self, x: &X) -> Result<Option<Vec<(u32, u32, V)>>, No> {
+        let odd = No::Skip("which bytes are these");
+        Ok(match x {
+            X::Name(v) => self.bytes.get(v).cloned(),
+            X::Dot(v, f) => match (name(v).and_then(|v| self.bytes.get(v)), pieces::range(f)) {
+                (Some(all), Some((a, n))) => Some(Self::cut(all, a, n).ok_or(odd)?),
+                _ => None,
+            },
+            X::Call(f, args) => match (name(f).and_then(|f| f.strip_prefix("ZEXT")), name(f).and_then(|f| f.strip_prefix("CONCAT")), &args[..]) {
+                (Some(n), _, [a]) => {
+                    let (from, to) = pieces::widths(n, true).ok_or(odd)?;
+                    let mut all = match self.wide(a)? { Some(a) => a, None => vec![(0, from, self.x(a)?)] };
+                    all.push((from, to - from, num(0)));
+                    Some(all)
+                }
+                (_, Some(n), [hi, lo]) => {
+                    let (high, low) = pieces::widths(n, false).ok_or(odd)?;
+                    let top = match self.wide(hi)? { Some(a) => a, None => vec![(0, high, self.x(hi)?)] };
+                    let mut all = match self.wide(lo)? { Some(a) => a, None => vec![(0, low, self.x(lo)?)] };
+                    all.extend(top.into_iter().map(|(a, n, v)| (a + low, n, v)));
+                    Some(all)
+                }
+                _ => None,
+            },
+            X::Cast(k, a) if ["ulong", "undefined8", "long"].contains(&&k[..]) => self.wide(a)?,
+            X::Cast(k, a) if ["uint", "undefined4", "int", "float"].contains(&&k[..]) => match self.wide(a)? { Some(a) => Some(Self::cut(&a, 0, 4).ok_or(odd)?), None => None },
+            X::Bin(">>", a, n) if matches!(&**n, X::Num(n) if n == "0x20") => match self.wide(a)? { Some(a) => Some(Self::cut(&a, 4, 4).ok_or(odd)?), None => None },
+            X::Un("*", _) => match self.two(x)? {
+                Some((a, b)) => Some(vec![(0, 4, self.load(&a)?), (4, 4, self.load(&b)?)]),
+                None => None,
+            },
+            _ => None,
+        })
+    }
+    /// `*(undefined8 *)&a.x` is x and the 4 bytes after it, when that's a field too
+    fn two(&mut self, x: &X) -> Result<Option<(P, P)>, No> {
+        let X::Un("*", p) = x else { return Ok(None) };
+        let X::Cast(k, p) = &**p else { return Ok(None) };
+        let (true, X::Un("&", f)) = (k == "undefined8*", bare_all(p)) else { return Ok(None) };
+        let X::Dot(of, g) = &**f else { return Ok(None) };
+        let k = match &**of {
+            X::Name(v) => self.kinds.get(v).cloned(),
+            X::Dot(_, f) => id(f, "f_").and_then(|f| self.n.field(f)).and_then(|f| c_kind(&f.1)),
+            _ => None,
+        };
+        let (Some(k), Some(g)) = (k.and_then(|k| id(k.trim_end_matches('*'), "T_")), id(g, "f_")) else { return Ok(None) };
+        let Some(at) = (16..2064).find(|at| self.n.field_at(k, *at) == Some((g, 4))) else { return Ok(None) };
+        let Some((h, _)) = self.n.field_at(k, at + 4).filter(|f| f.1 == 4) else { return Ok(None) };
+        Ok(Some((self.place(f)?, self.place(&X::Dot(of.clone(), format!("f_{h}")))?)))
+    }
+    /// puts all of them where they go
+    fn spread(&mut self, to: &X, e: &X) -> Result<bool, No> {
+        let odd = No::Skip("which bytes are these");
+        let one = |all: Vec<(u32, u32, V)>| match &all[..] {
+            [(0, 4, v)] => Some(v.clone()),
+            _ => None,
+        };
+        // a float in there is only its bytes when it's a number
+        let real = |v: V| match &v {
+            V::A(s, n) if s.is_empty() && *n != 0 => V::A(format!("{}", f32::from_bits(*n as u32)), 0),
+            _ => v,
+        };
+        if let Some(two) = self.two(to)? {
+            let Some(all) = self.wide(e)? else { return Ok(false) };
+            let (a, b) = (Self::cut(&all, 0, 4).and_then(one), Self::cut(&all, 4, 4).and_then(one));
+            let (Some(a), Some(b)) = (a, b) else { return Err(odd) };
+            self.store(two.0, a)?;
+            self.store(two.1, b)?;
+            return Ok(true);
+        }
+        let (v, at) = match to {
+            X::Dot(v, f) => match pieces::range(f) { Some(r) => (&**v, Some(r)), None => return Ok(false) },
+            v => (v, None),
+        };
+        let Some(v) = name(v) else { return Ok(false) };
+        let Some(k) = self.kinds.get(v).cloned() else { return Ok(false) };
+        if k.starts_with("undefined[") || k == "undefined8" {
+            let all = match (self.wide(e)?, at) {
+                (Some(all), _) => all,
+                (None, Some((_, n))) if self.vars.get(v).is_none() => vec![(0, n, self.x(e)?)],
+                _ => {
+                    self.bytes.remove(v);
+                    return Ok(false);
+                }
+            };
+            self.vars.remove(v);
+            let old = self.bytes.remove(v).unwrap_or_default();
+            let new = match at {
+                None => all,
+                Some((a, n)) => {
+                    let mut new: Vec<_> = old.into_iter().filter(|p| p.0 + p.1 <= a || p.0 >= a + n).collect();
+                    new.extend(all.into_iter().map(|(b, n, v)| (a + b, n, v)));
+                    new
+                }
+            };
+            self.bytes.insert(v.into(), new);
+            return Ok(true);
+        }
+        // three numbers in registers, 32 apart
+        if let (Some(k), Some((a, n))) = (id(&k, "T_"), at.filter(|r| r.1 >= 32)) {
+            let (all, parts) = (self.wide(e)?.ok_or(No::Skip("which bytes are these"))?, self.n.parts(k).unwrap_or_default());
+            for i in 0..n.div_ceil(32) {
+                let v = Self::cut(&all, i * 32, 4).and_then(one).ok_or(No::Skip("which bytes are these"))?;
+                let f = parts.get((a / 32 + i) as usize).ok_or(No::Skip("which bytes are these"))?;
+                self.store(P::Local(format!("{v_}.f_{f}", v_ = name(match to { X::Dot(v, _) => v, v => v }).unwrap_or_default())), real(v))?;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
     fn x_in(&mut self, x: &X) -> Result<V, No> {
+        if !self.bytes.is_empty() && matches!(x, X::Dot(..) | X::Cast(..) | X::Bin(">>", ..)) {
+            if let Some(all) = self.wide(x)? {
+                return match &all[..] {
+                    // nobody has an int that big, so that's a float's bytes
+                    [(0, 4, V::A(s, n))] if s.is_empty() && *n as u32 > 0xff_ffff && f32::from_bits(*n as u32).is_finite() => Ok(V::A(format!("{}", f32::from_bits(*n as u32)), 0)),
+                    [(0, 4 | 8, v)] => Ok(v.clone()),
+                    _ => Err(No::Skip("which bytes are these")),
+                };
+            }
+        }
         self.steps += 1;
         if self.steps > 3000 {
             return Err(No::Skip("too long"));
@@ -521,6 +665,7 @@ impl Run<'_> {
                 self.x(a)?;
                 self.x(b)?
             }
+            X::Bin("=", to, v) if self.spread(to, v)? => num(0),
             X::Bin("=", to, v) => {
                 let v = self.x(v)?;
                 let p = self.place(to)?;
@@ -1251,7 +1396,7 @@ type Said = Result<Vec<String>, &'static str>;
 fn run(n: &dyn Names, b: &[S], kinds: &HashMap<String, String>, given: &HashSet<String>, seed: u64) -> (Said, bool) {
     let mut order = vec![];
     loop {
-        let mut r = Run { n, kinds, given, vars: HashMap::new(), mem: HashMap::new(), said: vec![], calls: 0, made: vec![], built: vec![], order: order.clone(), worth: HashMap::new(), steps: 0, seed, has: None, class: false, boxes: HashMap::new(), walks: vec![], items: HashMap::new() };
+        let mut r = Run { n, kinds, given, vars: HashMap::new(), bytes: HashMap::new(), mem: HashMap::new(), said: vec![], calls: 0, made: vec![], built: vec![], order: order.clone(), worth: HashMap::new(), steps: 0, seed, has: None, class: false, boxes: HashMap::new(), walks: vec![], items: HashMap::new() };
         let end = match r.body(b, 0) {
             Ok(Go::Back(v)) => format!("back {v}"),
             Ok(Go::Jump(_)) => return (Err("a jump into something"), false),
