@@ -133,6 +133,38 @@ impl Cut<'_, '_> {
         Some(X::Dot(a.clone(), format!("f_{g}")))
     }
 
+    /// `v._8_8_ = w._8_8_; v._0_8_ = w._0_8_;` with nothing left out is `v = w`
+    fn wholes(&self, b: &mut Vec<S>) {
+        let half = |s: &S| {
+            let S::Do(X::Bin("=", to, from)) = s else { return None };
+            let (X::Dot(v, f), X::Dot(w, g)) = (&**to, &**from) else { return None };
+            name(v).filter(|_| f == g && v != w && quiet(w))?;
+            let (k, l) = (id(&self.w.kind(v)?, "T_")?, id(&self.w.kind(w)?, "T_")?);
+            Some((k, (**v).clone(), (**w).clone(), f.clone())).filter(|_| k == l)
+        };
+        // which bytes one of its fields takes
+        let place = |k: u32, f: u32| (16..528).find_map(|at| self.w.n.field_at(k, at).filter(|g| g.0 == f).map(|g| (at - 16, g.1)));
+        lists(b, &mut |b| {
+            let mut i = 0;
+            while i < b.len() {
+                i += 1;
+                let Some((k, v, w, f)) = half(&b[i - 1]) else { continue };
+                let mut all = vec![f];
+                while let Some((_, _, _, f)) = b.get(i - 1 + all.len()).and_then(half).filter(|h| h.1 == v && h.2 == w) {
+                    all.push(f);
+                }
+                if !all.iter().any(|f| range(f).is_some()) {
+                    continue;
+                }
+                let got: Option<Vec<(u32, u32)>> = all.iter().map(|f| range(f).or_else(|| place(k, id(f, "f_")?))).collect();
+                let (Some(got), Some(parts)) = (got, self.w.n.parts(k).filter(|p| !p.is_empty())) else { continue };
+                if parts.iter().all(|p| place(k, *p).is_some_and(|(a, n)| (a..a + n).all(|x| got.iter().any(|(a, n)| (*a..a + n).contains(&x))))) {
+                    b.splice(i - 1..i - 1 + all.len(), [S::Do(X::Bin("=", bx(v), bx(w)))]);
+                }
+            }
+        });
+    }
+
     /// what's in those bytes of x
     fn take(&mut self, x: &X, at: u32, len: u32) -> Option<X> {
         let zero = || Some(X::Num("0".into()));
@@ -422,6 +454,15 @@ impl Cut<'_, '_> {
 
 impl Work<'_> {
     pub(super) fn pieces(&mut self, b: &mut Vec<S>) {
+        let none = HashSet::new();
+        Cut { w: self, all: &none, lanes: HashMap::new(), floats: HashSet::new(), bad: HashSet::new() }.wholes(b);
+        // all of it is 0
+        change(b, &mut |x| if let X::Bin("=", v, to) = x {
+            let empty = matches!(&**to, X::Call(f, args) if name(f).is_some_and(|f| f.starts_with("ZEXT")) && zero(&args[0]));
+            if empty && self.kind(v).and_then(|k| id(&k, "T_")).is_some_and(|k| self.n.is_struct(k)) {
+                **to = X::Name("default".into());
+            }
+        });
         // things on the stack can belong to what's next to them
         let mut all: HashSet<String> = self.kinds.iter().filter(|(v, k)| (k.starts_with("undefined[") || *k == "undefined[]" || *k == "undefined8") && !self.given.contains(*v) && !v.contains("Stack_")).map(|k| k.0.clone()).collect();
         let mut never = HashSet::new();
@@ -449,6 +490,59 @@ impl Work<'_> {
             all.retain(|v| !bad.contains(v));
         }
     }
+}
+
+impl Work<'_> {
+    /// `v = something(); x = v._0_8_;`: ghidra didn't know what comes back from there and took two registers. by now it's clear
+    pub(super) fn first_half(&mut self, b: &mut [S]) {
+        let all: Vec<String> = self.kinds.iter().filter(|(v, k)| k.starts_with("undefined[") && !self.given.contains(*v) && !v.contains("Stack_")).map(|k| k.0.clone()).collect();
+        for v in all {
+            let me = X::Name(v.clone());
+            let (mut kinds, mut fine) = (HashSet::new(), 0);
+            lists_ref(b, &mut |s| if let S::Do(X::Bin("=", a, to)) = s {
+                if **a == me && matches!(&**to, X::Call(..)) {
+                    kinds.insert(self.kind(to));
+                    fine += 1;
+                }
+            });
+            let k = match kinds.into_iter().collect::<Vec<_>>().pop() { Some(Some(k)) if fine > 0 => k, _ => continue };
+            let Some(n) = wide(&k).filter(|_| k != "undefined8" && k != "void*") else { continue };
+            let mut one = true;
+            lists_ref(b, &mut |s| if let S::Do(X::Bin("=", a, to)) = s { one &= **a != me || self.kind(to).as_ref() == Some(&k) });
+            let half = |x: &X| matches!(x, X::Dot(a, f) if **a == me && range(f).is_some_and(|r| r.0 == 0 && r.1 >= n && r.1 <= 8));
+            each(b, &mut |x| fine += half(x) as usize);
+            if !one || fine != uses(b, &me) {
+                continue;
+            }
+            let new = X::Name(format!("half_{v}"));
+            change(b, &mut |x| if half(x) || *x == me { *x = new.clone() });
+            // what got changed from the inside out
+            change(b, &mut |x| if matches!(x, X::Dot(a, f) if **a == new && range(f).is_some()) { *x = new.clone() });
+            self.kinds.insert(format!("half_{v}"), k);
+        }
+    }
+}
+
+#[test]
+fn halves_and_wholes() {
+    let say = |back: &str, vars: &str, body: &str| {
+        let d = translate(&format!("{back} m_1(T_61 *this,T_60 p_1,void *method)\n{{\n{vars}\n{body}\n}}\n"), 61, &same::Fake).expect("can't read that");
+        (d.body.split_whitespace().collect::<Vec<_>>().join(" "), d.odd.into_iter().collect::<Vec<_>>())
+    };
+    let (s, odd) = say("T_60", "  T_60 v;", "v._8_4_ = p_1._8_4_; v._0_8_ = p_1._0_8_; m_9(this,3,0); return v;");
+    assert!(odd.is_empty() && s.contains("return param1;"), "{s} {odd:?}");
+    let (s, odd) = say("T_60", "  T_60 v;", "v.f_262 = p_1.f_262; v._0_8_ = p_1._0_8_; m_9(this,3,0); return v;");
+    assert!(odd.is_empty() && s.contains("return param1;"), "{s} {odd:?}");
+    // the last 4 are missing
+    let (s, _) = say("T_60", "  T_60 v;", "v._4_4_ = p_1._4_4_; v._0_4_ = p_1._0_4_; m_9(this,3,0); return v;");
+    assert!(!s.contains("return param1;"), "{s}");
+    let (s, odd) = say("T_60", "  T_60 v;", "v = ZEXT812(0); m_9(this,3,0); return v;");
+    assert!(odd.is_empty() && s.contains("= default;"), "{s} {odd:?}");
+    let (s, odd) = say("int", "  undefined v [16];", "v = m_7(this,3,0); m_9(this,3,0); return v._0_4_;");
+    assert!(odd.is_empty() && s.contains("int num = Method7(3);"), "{s} {odd:?}");
+    // somebody wants the other half
+    let (s, odd) = say("int", "  undefined v [16];", "v = m_7(this,3,0); m_9(this,v._8_4_,0); return v._0_4_;");
+    assert!(!odd.is_empty(), "{s}");
 }
 
 #[test]

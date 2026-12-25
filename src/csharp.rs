@@ -1175,6 +1175,7 @@ impl Work<'_> {
         self.interfaces(b);
         self.virtuals(b);
         self.invokes(b);
+        self.first_half(b);
         lists(b, &mut |b| {
             b.retain(|s| !set_up(s));
             // nothing left in there, and asking doesn't do anything either
@@ -2775,6 +2776,12 @@ impl Work<'_> {
                 if let Some(c) = id(n, "cls_") {
                     self.odd("il2cpp's own calls");
                     return format!("typeof({})", self.short(c));
+                }
+                match &n[..] {
+                    "INFINITY" => return "float.PositiveInfinity".into(),
+                    "NAN" => return "float.NaN".into(),
+                    "default" => return n.clone(),
+                    _ => {}
                 }
                 if !matches!(&n[..], "true" | "false" | "Math.Max" | "Math.Min" | "Mathf.Sqrt" | "Mathf.Abs") {
                     self.odd(if n.starts_with("func_0x") || n.starts_with("FUN_") || n == "method" { "il2cpp's own calls" } else { "leftovers from the machine code" });

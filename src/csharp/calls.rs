@@ -913,6 +913,7 @@ impl Work<'_> {
             let is = |x: &X| me.kind(bare_all(x)).is_some_and(|k| k == "bool").then(|| bare_all(x).clone());
             let one = |x: &X, all: bool| matches!(x, X::Num(n) if count(n) == Some(1) || all && count(n) == Some(0xffffffff));
             Some(match bare_all(x) {
+                X::Bin("&", a, n) if one(n, false) && matches!(**a, X::Num(_)) => X::Name(if one(a, true) { "true" } else { return None }.into()),
                 X::Bin("&", a, n) if one(n, false) => match bare_all(a) {
                     X::Bin("^", a, n) if one(n, true) => not(&is(a)?),
                     X::Un("~", a) => not(&is(a)?),

@@ -1028,9 +1028,9 @@ fn small_leftovers() {
     let s = say("  int n;", "n = -0x80000000; if (t != INFINITY) { n = (int)t; } return n;");
     assert_eq!(s, ("return (int)value;".into(), 0));
     let s = say("  int n;", "n = -0x80000000; if (t != INFINITY) { n = (int)(t + 1.0); } return n;").0;
-    assert!(s.contains("INFINITY"), "{s}");
+    assert!(s.contains("PositiveInfinity"), "{s}");
     let s = say("  int n;", "n = 5; if (t != INFINITY) { n = (int)t; } return n;").0;
-    assert!(s.contains("INFINITY"), "{s}");
+    assert!(s.contains("PositiveInfinity"), "{s}");
     let s = say("  float f;", "f = (float)NEON_ucvtf((uint)a); this->f_160 = (int)f; return a;");
     assert!(s.0.contains("(float)(uint)num") && s.1 == 0, "{s:?}");
     // how the chip says "smaller than" with an if there's no room for it

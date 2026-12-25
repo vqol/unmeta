@@ -103,6 +103,11 @@ fn whole_of(s: &str, f: u32) -> Option<String> {
     Some(n.map_or(s.into(), |n| format!("{s}@{n}")))
 }
 
+/// v in v.x
+fn v_name(x: &X) -> String {
+    name(if let X::Dot(v, _) = x { v } else { x }).unwrap_or_default().into()
+}
+
 impl Run<'_> {
     fn roll(&self, of: &str, n: u64) -> u64 {
         let mut h = self.seed ^ 0xcbf2_9ce4_8422_2325;
@@ -546,7 +551,7 @@ impl Run<'_> {
         if k.starts_with("undefined[") || k == "undefined8" {
             let all = match (self.wide(e)?, at) {
                 (Some(all), _) => all,
-                (None, Some((_, n))) if self.vars.get(v).is_none() => vec![(0, n, self.x(e)?)],
+                (None, Some((_, n))) if !self.vars.contains_key(v) => vec![(0, n, self.x(e)?)],
                 _ => {
                     self.bytes.remove(v);
                     return Ok(false);
@@ -565,13 +570,33 @@ impl Run<'_> {
             self.bytes.insert(v.into(), new);
             return Ok(true);
         }
+        // some bytes of one struct into another one, that's all the fields in there
+        if let (Some(k), Some((a, n)), X::Dot(w, g)) = (id(&k, "T_"), at.filter(|r| r.1 < 32), e) {
+            let from = match &**w {
+                X::Name(w) => self.kinds.get(w).cloned(),
+                X::Dot(_, f) => id(f, "f_").and_then(|f| self.n.field(f)).and_then(|f| c_kind(&f.1)),
+                _ => None,
+            };
+            if from == Some(format!("T_{k}")) && pieces::range(g) == Some((a, n)) {
+                for at in a..a + n {
+                    let Some((f, len)) = self.n.field_at(k, at + 16) else { continue };
+                    if at + len > a + n {
+                        return Err(odd);
+                    }
+                    let v = self.x(&X::Dot(w.clone(), format!("f_{f}")))?;
+                    let to = self.place(&X::Dot(Box::new(X::Name(v_name(to))), format!("f_{f}")))?;
+                    self.store(to, v)?;
+                }
+                return Ok(true);
+            }
+        }
         // three numbers in registers, 32 apart
         if let (Some(k), Some((a, n))) = (id(&k, "T_"), at.filter(|r| r.1 >= 32)) {
             let (all, parts) = (self.wide(e)?.ok_or(No::Skip("which bytes are these"))?, self.n.parts(k).unwrap_or_default());
             for i in 0..n.div_ceil(32) {
                 let v = Self::cut(&all, i * 32, 4).and_then(one).ok_or(No::Skip("which bytes are these"))?;
                 let f = parts.get((a / 32 + i) as usize).ok_or(No::Skip("which bytes are these"))?;
-                self.store(P::Local(format!("{v_}.f_{f}", v_ = name(match to { X::Dot(v, _) => v, v => v }).unwrap_or_default())), real(v))?;
+                self.store(P::Local(format!("{}.f_{f}", v_name(to))), real(v))?;
             }
             return Ok(true);
         }
@@ -594,7 +619,9 @@ impl Run<'_> {
         }
         Ok(match x {
             X::Name(n) if n == "true" => num(1),
-            X::Name(n) if n == "false" => num(0),
+            X::Name(n) if n == "false" || n == "default" => num(0),
+            // the first register of what a call gave back is all of it, when that's one thing
+            X::Dot(v, f) if f.starts_with("_0_") && name(v).is_some_and(|v| self.kinds.get(v).is_some_and(|k| k.starts_with("undefined[")) && matches!(self.vars.get(v), Some(V::A(s, 0)) if s.contains('#') && !s.ends_with('~'))) => self.x(v)?,
             X::Name(n) => self.load(&P::Local(n.clone()))?,
             X::Num(n) => {
                 let t = n.trim_end_matches(['U', 'u', 'L']);
@@ -615,6 +642,8 @@ impl Run<'_> {
                 Ok(v) => V::A(format!("{v}"), 0),
                 _ => V::A(s.clone(), 0),
             },
+            // nothing but zeros
+            X::Call(f, args) if name(f).is_some_and(|f| f.starts_with("ZEXT")) && args.len() == 1 && zero(&args[0]) => num(0),
             // a * b + c
             X::Call(f, args) if matches!((name(f), args.len()), (Some("NEON_fmadd"), 3) | (Some("NEON_fmin" | "NEON_fmax"), 2)) => {
                 // it doesn't always see that this is 0.5

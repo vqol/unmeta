@@ -35,17 +35,49 @@ impl Work<'_> {
                 let S::Do(X::Bin("=", v, h)) = &b[i] else { continue };
                 let (Some(h), true) = (handle(h), name(v).is_some_and(|v| self.kinds.contains_key(v) && !self.given.contains(v))) else { continue };
                 let v = (**v).clone();
-                for s in &mut b[i + 1..] {
-                    if uses(std::slice::from_ref(s), &v) == 0 {
-                        continue;
+                // til somebody puts something else in there. true = that happened
+                fn fill(b: &mut [S], v: &X, h: &X, asks: &dyn Fn(&X, &[X]) -> bool, any: &mut bool) -> bool {
+                    for s in b {
+                        if let S::Do(X::Bin("=", a, _)) = s {
+                            if **a == *v {
+                                return true;
+                            }
+                        }
+                        if let S::If(c, yes, no) = s {
+                            let mut one = [S::Do(c.clone())];
+                            if fill(&mut one, v, h, asks, any) {
+                                return true;
+                            }
+                            if let [S::Do(new)] = one {
+                                *c = new;
+                            }
+                            let (yes, no) = (fill(yes, v, h, asks, any), fill(no, v, h, asks, any));
+                            if yes || no {
+                                return true;
+                            }
+                            continue;
+                        }
+                        // somebody can come from somewhere else
+                        if matches!(s, S::Label(_) | S::Case(_)) {
+                            return true;
+                        }
+                        let one = std::slice::from_mut(s);
+                        let mut asked = 0;
+                        each(one, &mut |x| asked += matches!(x, X::Call(f, args) if args.first() == Some(v) && asks(f, args)) as usize);
+                        if asked != uses(one, v) {
+                            return true;
+                        }
+                        if asked > 0 {
+                            change(one, &mut |x| if *x == *v { *x = h.clone() });
+                            *any = true;
+                        }
                     }
-                    let mut asked = 0;
-                    each(std::slice::from_ref(s), &mut |x| asked += matches!(x, X::Call(f, args) if args.first() == Some(&v) && asks(f, args)) as usize);
-                    if asked != uses(std::slice::from_ref(s), &v) {
-                        break;
-                    }
-                    change(std::slice::from_mut(s), &mut |x| if *x == v { *x = X::Name(h.clone()) });
-                    put.push(v.clone());
+                    false
+                }
+                let mut any = false;
+                fill(&mut b[i + 1..], &v, &X::Name(h), &asks, &mut any);
+                if any {
+                    put.push(v);
                 }
             }
         });
