@@ -25,6 +25,10 @@ impl Work<'_> {
     /// last = the checks c# does by itself are gone already, so what's left is what somebody wrote
     pub(super) fn loops(&mut self, b: &mut Vec<S>, last: bool) {
         tails(b);
+        if !last {
+            let look = Look { w: self, all: HashMap::new(), sets: HashMap::new(), count: vec![] };
+            jumps::undo(b, &|c| look.not(c));
+        }
         // every round changes one thing. a method that needs more than this isn't one somebody wrote
         let mut names = false;
         for _ in 0..400 {

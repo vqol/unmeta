@@ -896,6 +896,46 @@ fn small_leftovers() {
 }
 
 #[test]
+fn jumps_that_were_ifs() {
+    let say = |body: &str| {
+        let d = translate(&format!("void m_1(T_33 *this,int a,int c,void *method)\n{{\n  int n;\n{body}\n}}\n"), 33, &Fake).unwrap();
+        (d.body.split_whitespace().collect::<Vec<_>>().join(" "), d.odd.len())
+    };
+    let (one, two, three) = ("this->f_160 = 1;", "this->f_160 = 2;", "this->f_160 = 3;");
+    let same = |a: &str, b: &str| {
+        let (a, b) = (say(a), say(b));
+        assert_eq!(b.1, 0, "{b:?}");
+        assert_eq!(a, b);
+    };
+    // it gets there anyway
+    same(&format!("if (a == 1) {{ {one} goto end; }} end: {three}"), &format!("if (a == 1) {{ {one} }} {three}"));
+    // skips something
+    same(&format!("if (a == 1) {{ {one} goto end; }} {two} end: {three}"), &format!("if (a == 1) {{ {one} }} else {{ {two} }} {three}"));
+    same(&format!("if (a == 1) goto end; {two} end: {three}"), &format!("if (a != 1) {{ {two} }} {three}"));
+    same(&format!("if (a != 0) {{ if (a == 1) goto end; if (a != 2) return; }} {two} end: {three}"),
+        &format!("if (a != 0) {{ if (a != 1) {{ if (a != 2) return; {two} }} }} else {{ {two} }} {three}"));
+    // into the other half
+    same(&format!("if (a == 1) {{ if (c == 2) goto odd; {one} }} else {{ odd: {two} }} {three}"), &format!("if (a == 1) {{ if (c == 2) {{ {two} }} else {{ {one} }} }} else {{ {two} }} {three}"));
+    same(&format!("if (a == 1) {{ odd: {two} return; }} if (c == 2) goto odd; {three}"), &format!("if (a == 1) {{ {two} return; }} if (c == 2) {{ {two} return; }} {three}"));
+    same(&format!("switch (a) {{ case 1: {one} break; default: goto odd; }} if (c == 1) {{ odd: {two} }}"), &format!("switch (a) {{ case 1: {one} break; default: {two} return; }} if (c == 1) {{ {two} }}"));
+    // out of a loop, and to the next round
+    same(&format!("n = 0; do {{ if (n == a) goto end; m_80(this,n,(void *)0x0); n = n + c; }} while (n != 50); end: {three}"), &format!("n = 0; do {{ if (n == a) break; m_80(this,n,(void *)0x0); n = n + c; }} while (n != 50); {three}"));
+    same(&format!("n = c; do {{ n = n + c; if (n == a) goto next; m_80(this,n,(void *)0x0); next: }} while (n != 50); {three}"), &format!("n = c; do {{ n = n + c; if (n == a) continue; m_80(this,n,(void *)0x0); }} while (n != 50); {three}"));
+    // from one case into another
+    same(&format!("switch (a) {{ case 1: {one} odd: {two} return; case 2: goto odd; default: return; }}"), &format!("switch (a) {{ case 1: {one} {two} return; case 2: {two} return; default: return; }}"));
+    // too long to be there twice, but it's how the method ends
+    let much = "m_80(this,a,(void *)0x0); ".repeat(9);
+    same(&format!("if (a == 1) {{ {one} goto odd; }} if (c == 2) {{ {two} odd: {much} return; }} {three}"), &format!("if (a == 1) {{ {one} }} else {{ if (c == 2) {{ {two} }} else {{ {three} return; }} }} {much}"));
+    // too long for twice, and break means something else over there
+    let long = "m_80(this,a,(void *)0x0); ".repeat(9);
+    for body in [format!("n = 0; do {{ if (a == 1) {{ odd: {long} return; }} if (c == n) goto odd; n = n + c; m_80(this,n,(void *)0x0); }} while (n != 50); {three}"),
+        format!("n = 0; do {{ if (a == 1) {{ odd: {one} break; }} n = n + c; m_80(this,n,(void *)0x0); }} while (n != 50); if (c == 2) goto odd; {three}")] {
+        let s = say(&body);
+        assert!(s.0.contains("goto") && s.1 == 1, "{s:?}");
+    }
+}
+
+#[test]
 fn a_whole_struct() {
     let say = |body: &str| translate(&format!("T_40 m_1(T_33 *this,T_40 p,void *method)\n{{\n  T_40 v;\n  T_40 w;\n{body}\n}}\n"), 33, &Fake).unwrap().body.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(say("w = p; v.f_161 = w.f_161; v.f_160 = w.f_160; return v;"), "return type40;");
