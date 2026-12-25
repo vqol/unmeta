@@ -205,7 +205,8 @@ checksum fits or all of it reads right, everything else stays locked and it tell
 - **`unmeta build`** → the same 9 apps: with nothing changed every file goes back byte for byte. with a text, a color, a style, a layout, a picture, the
   manifest and some code changed or added, google's `aapt2`, `apksigner` and `zipalign` find exactly those changes and nothing wrong. it's signed with
   a key that's only on your computer, so it can't update the app you have, and apps that check who signed them may not start. apps that come in
-  pieces don't work. **none of them was installed on a phone yet**
+  pieces don't work. five apps get changed, installed and started on a virtual phone: the new text is on the screen and the new code runs. a sixth one
+  started, saw that somebody else signed it, and only showed a warning
 - **`--assets` on unity** (2017.1 to 6000.7) → pictures, models, sounds and texts out of made-up files come out exact. two real games went through too: all of their 298
   sounds play from start to end, nobody compared the pictures and models. pictures
   come out as png, models as obj without bones but with

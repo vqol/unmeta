@@ -15,7 +15,6 @@ APPS = {
     "org.fdroid.fdroid_1023050": "7ab688416efd43daef32ab76f9ac6a11d1e6e0cadf31bcc646603904ac943a77",
     "de.danoeh.antennapod_3130095": "61ebc5e7fba80c671e227363dd43b62ee0a1b572a5dcb66593877a9131765b95",
     "org.fossify.gallery_50": "2d330eda61579d2ae499bc2accab6e4d6bb77de96d2877ff90e481fac96e1b76",
-    "org.breezyweather_60203": "ed3bc7369704dded7382a68e69171eb91becc1037e99df512b424bb1680ad128",
     "com.aurora.store_76": "fd9c75d90d0f4a7c132b9b4a5a2cf1992a45e03b8d8ff988b7dcfbc0db2c4d11",
 }
 A = "{http://schemas.android.com/apk/res/android}"
