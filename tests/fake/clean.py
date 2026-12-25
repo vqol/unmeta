@@ -40,9 +40,11 @@ if V >= 35: lit += row((len(litdata), 4))   # one extra to mark the end
 S['lit'] = lit
 S['litdata'] = litdata if V >= 38 else litdata + b'\0' * (-len(litdata) % 4)
 S['strings'] = None
-S['events'] = rows(NE, lambda i: [s(f'Event{i}'), (1, TY), (0, ME), (0, ME), (-1, ME), attr, (0x14000001 + i, 4)])
+ev = O.get('events', {})   # name, type, and which of its class's methods
+S['events'] = rows(NE, lambda i: [s(ev.get(str(i), [f'Event{i}'])[0]), *((x, ME if k else TY) for k, x in enumerate(ev.get(str(i), [0, 1, 0, 0])[1:])), (-1, ME), attr, (0x14000001 + i, 4)])
 S['props'] = rows(NPR, lambda i: [s(f'Prop{i}'), (get('getters', i, 0), ME), (get('setters', i, -1), ME), (0, 4), attr, (0x17000001 + i, 4)])
 own = {k: share(n, NT) for k, n in dict(f=NF, m=NM, e=NE, p=NPR, n=NNT, i=NI, v=NV, o=NIO).items()}
+if ev: own['e'] = [(0, NE - 1) if i == 0 else (NE - 1, int(i == int(O['event_in']))) for i in range(NT)]
 if 'props' in O: own['p'] = [(sum(O['props'].get(str(k), 0) for k in range(i)), O['props'].get(str(i), 0)) for i in range(NT)]
 powner, mowner = share(NP, NM), [i for i, (_, n) in enumerate(own['m']) for _ in range(n)]
 gmethod = {4: 2, 5: 3, 100: 4, 101: 5}   # methods 0-7 are on the two generic types
@@ -74,9 +76,10 @@ S['images'] = rows(NA, lambda i: [s(f'Assembly{i}.dll'), (i, 4), (ts[i][0], TD),
 S['assemblies'] = rows(NA, lambda i: [(i, 4), (0x20000001, 4, V >= 24.1), (1, 4, V >= 38), attr, (rs[i][0], 4), (rs[i][1], 4), s(f'Assembly{i}.dll'),
     (0, 4), (-1, 4, V <= 24.2), (0, 4), (0, 4), (0, 4), (0, 4), (1, 4), (0, 4), (0, 4), (0, 4), (0, 8)])
 if FILE == 24:
-    S['ulists'] = rows(8, lambda i: [(i * 3, 4), (3, 4)])
     use = O.get('usages') or [0x20000001 + i for i in range(24)]   # which global gets what: kind << 29 | number
-    S['upairs'] = rows(24, lambda i: [(i % len(use), 4), (use[i % len(use)], 4)])
+    n = max(8, -(-len(use) // 3))
+    S['ulists'] = rows(n, lambda i: [(i * 3, 4), (3, 4)])
+    S['upairs'] = rows(n * 3, lambda i: [(i % len(use), 4), (use[i % len(use)], 4)])
 S['frefs'] = rows(NFR, lambda i: [(i, TY), (0, FI)])
 S['refs'] = b''.join(row((x, 4)) for x in (0, 1, 0, 2))
 if V < 29:

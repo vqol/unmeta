@@ -16,9 +16,6 @@ public class Door
         return typeof(Coin);
     }
 
-    public Type11 Method83(Type1<T, T> param166, Type1<T, T> param167)
-    {
-        // not all c# yet: memory it reads without saying what's there
-        return (Type11)(ulong)(uint)((int)this * 86);
-    }
+    [DllImport("sounds", EntryPoint = "make_a_beep")]
+    public static extern int Beep(int n);
 }

@@ -43,5 +43,8 @@ public class Hall
     public void Listen(Player p)
     {
         pressed = new Pressed(p.Attack);
+        Pressed<int> thing = new Pressed<int>(p.Attack);
+        any = thing;
+        Exception.Failed -= pressed;
     }
 }

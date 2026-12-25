@@ -752,8 +752,12 @@ fn code_through_ghidra() {
     };
     good("one", save(&pretend("good", "echo '@ghidra 50 80'; cat $from > $1"), "one"));
     // it broke in the middle of a method: that one is gone, the ones before it are still good
-    let cut = fs::read_to_string(format!("{SRC}/fake/ghidra.txt")).unwrap()[..14425].matches('\u{1}').count() - 1;
-    let said = save(&pretend("half", "head -c 14425 $from > $1; echo 'ERROR it broke'; exit 1"), "two");
+    let all = fs::read_to_string(format!("{SRC}/fake/ghidra.txt")).unwrap();
+    // after everything Player.cs has in it
+    let at = (120..124).map(|m| all.find(&format!("\u{1}m_{m}\n")).unwrap()).max().unwrap();
+    let at = all[at + 1..].find('\u{1}').unwrap() + at + 60;
+    let cut = all[..at].matches('\u{1}').count() - 1;
+    let said = save(&pretend("half", &format!("head -c {at} $from > $1; echo 'ERROR it broke'; exit 1")), "two");
     assert!(said.contains(&format!("ghidra stopped in the middle (exit status: 1), so {} methods are missing. ERROR it broke", 71 - cut)), "{said}");
     assert!(said.contains(&format!(" {} didn't work", 71 - cut)) && read("two", "Player.cs") == fs::read_to_string(format!("{SRC}/fake/csharp/Player.cs")).unwrap(), "{said}");
     let said = save(&pretend("nothing", "printf '\\001m_120\\nint m_120(' > $1; echo 'ERROR it broke'; exit 1"), "none");
@@ -833,7 +837,7 @@ fn same_script(got: &str, want: &str) {
 /// a .cs file without where every method is, that depends on the compiler
 fn plain(f: &std::path::Path) -> String {
     let s = fs::read_to_string(f).unwrap();
-    s.lines().map(|l| if l.contains(" // 0x") && !l.contains("; // 0x") { l.split(" // 0x").next().unwrap() } else { l }.to_string() + "\n").collect()
+    s.lines().map(|l| if l.contains(" // 0x") && (!l.contains("; // 0x") || l.contains(" extern ")) { l.split(" // 0x").next().unwrap() } else { l }.to_string() + "\n").collect()
 }
 
 /// the metadata isn't always the only locked thing
