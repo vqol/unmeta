@@ -39,6 +39,10 @@ pub trait Names {
     fn method_of(&self, i: u32, at: u64) -> Option<Method>;
     /// cls_5 or typ_5
     fn is_delegate(&self, class: &str) -> bool;
+    /// is this type that class with its <T>s filled in?
+    fn made_from(&self, _type: u32, _class: u32) -> bool {
+        false
+    }
     /// where a delegate keeps its code, what that wants first (two ways, it changed once), and what it wants last
     fn delegate(&self) -> Option<(u32, [Option<u32>; 2], u32)> {
         None
@@ -828,7 +832,7 @@ fn zero(x: &X) -> bool {
 
 /// il2cpp's own helpers. they never have a name
 fn helper(x: &X) -> bool {
-    matches!(x, X::Call(f, _) if name(f).is_some_and(|n| !["m_", "v_", "inv_", "unbox_", "isa_", "generic_", "same_", "new_", "NEON_", "SUB", "ZEXT", "SEXT", "CONCAT", "Math"].iter().any(|p| n.starts_with(p))))
+    matches!(x, X::Call(f, _) if name(f).is_some_and(|n| !["m_", "v_", "inv_", "unbox_", "isa_", "generic_", "maker_", "same_", "new_", "NEON_", "SUB", "ZEXT", "SEXT", "CONCAT", "Math"].iter().any(|p| n.starts_with(p))))
 }
 
 /// which method this calls. the ones with <T>s share their code, the last thing they get says which one it is. and the code has to be the same
@@ -839,6 +843,9 @@ fn who(n: &dyn Names, f: &X, args: &[X]) -> Option<Method> {
     }
     if f.starts_with("v_") || f.starts_with("inv_") {
         return calls::virt(n, f);
+    }
+    if let Some(i) = id(f, "maker_") {
+        return n.method(i);
     }
     let at = n.generic(id(f, "generic_")?)?.1;
     let (m, code) = n.generic(id(name(bare_all(args.last()?))?, "gen_")?)?;
@@ -1437,7 +1444,7 @@ impl Work<'_> {
         change(b, &mut |x| {
             // a list's class and how many
             let X::Call(f, args) = x else { return };
-            if let ([X::Name(k), n, rest @ ..], true) = (&args[..], name(f).is_some_and(|f| !["m_", "same_", "generic_"].iter().any(|p| f.starts_with(p)))) {
+            if let ([X::Name(k), n, rest @ ..], true) = (&args[..], name(f).is_some_and(|f| !["m_", "same_", "generic_", "maker_"].iter().any(|p| f.starts_with(p)))) {
                 if k.starts_with("arr_") && rest.iter().all(junk) && self.kind(n).is_none_or(|k| k == "int" || k == "uint") {
                     *x = X::Call(Box::new(X::Name(format!("new_{k}"))), vec![bare(n).clone()]);
                 }
@@ -1466,7 +1473,7 @@ impl Work<'_> {
                 let Some(m) = who(self.n, f, args) else { continue };
                 // a small constructor gets copied into whoever calls it, then only object's own one is left of it
                 let copied = if filled.is_none() && m.owner != k && self.n.is_object(m.owner) { self.n.empty_new(k) } else { None };
-                if !m.makes() || (if filled.is_some() { m.of != filled } else { m.of.is_some() || m.owner != k && copied.is_none() }) || args.len() != m.takes + 2 || (if let X::Cast(_, a) = &args[0] { a } else { &args[0] }) != &v || uses(&b[at..=at], &v) - args[1 + m.takes..].iter().filter(|x| **x == v).count() != 1 {
+                if !m.makes() || (if filled.is_some() { m.of != filled && !(m.of.is_none() && self.n.made_from(k, m.owner)) } else { m.of.is_some() || m.owner != k && copied.is_none() }) || args.len() != m.takes + 2 || (if let X::Cast(_, a) = &args[0] { a } else { &args[0] }) != &v || uses(&b[at..=at], &v) - args[1 + m.takes..].iter().filter(|x| **x == v).count() != 1 {
                     continue;
                 }
                 let new = X::Call(Box::new(X::Name(if filled.is_some() { format!("new_typ_{k}") } else { format!("new_{k}") })), args[1..=m.takes].to_vec());

@@ -24,7 +24,7 @@ pub fn wanted(k: &X) -> Option<String> {
 /// `e = make_the_error(); throw e`
 pub fn makes_error(b: &[S]) -> bool {
     let [S::Do(X::Bin("=", e, call)), S::Do(stop @ X::Call(_, args)), ..] = b else { return false };
-    let ours = |f: &str| ["m_", "v_", "inv_", "unbox_", "isa_", "same_", "generic_", "new_", "make_"].iter().any(|p| f.starts_with(p));
+    let ours = |f: &str| ["m_", "v_", "inv_", "unbox_", "isa_", "same_", "generic_", "maker_", "new_", "make_"].iter().any(|p| f.starts_with(p));
     stops(&S::Do(stop.clone())) && args.first().map(bare_all) == Some(&**e) && matches!(bare_all(call), X::Call(f, a) if name(f).is_some_and(|f| !ours(f)) && a.iter().all(junk))
 }
 
@@ -307,7 +307,7 @@ impl Work<'_> {
                 let S::Do(X::Bin("=", r, to)) = &b[i - 1] else { continue };
                 let (Some(rn), X::Call(f, args)) = (name(r), bare_all(to)) else { continue };
                 let [obj, k, X::Num(slot)] = &args[..] else { continue };
-                let (true, Some(kind), Some(slot)) = (name(f).is_some_and(|f| !["m_", "v_", "inv_", "unbox_", "isa_", "same_", "generic_", "new_", "is_", "swap_", "box_", "ready_", "start_", "make_", "barrier_", "check_", "stop_"].iter().any(|p| f.starts_with(p))), wanted(k), count(slot)) else { continue };
+                let (true, Some(kind), Some(slot)) = (name(f).is_some_and(|f| !["m_", "v_", "inv_", "unbox_", "isa_", "same_", "generic_", "maker_", "new_", "is_", "swap_", "box_", "ready_", "start_", "make_", "barrier_", "check_", "stop_"].iter().any(|p| f.starts_with(p))), wanted(k), count(slot)) else { continue };
                 let (r, of, k) = ((**r).clone(), bare_all(obj).clone(), bare_all(k).clone());
                 let mut from = i - 1;
                 let mut to = i;

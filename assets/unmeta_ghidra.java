@@ -148,7 +148,7 @@ public class unmeta_ghidra extends GhidraScript {
 
     boolean ours(Function f) {
         String n = f.getName();
-        return n.startsWith("m_") || n.startsWith("same_") || n.startsWith("generic_");
+        return n.startsWith("m_") || n.startsWith("same_") || n.startsWith("generic_") || n.startsWith("maker_");
     }
 
     @Override

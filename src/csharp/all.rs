@@ -672,7 +672,7 @@ impl Run<'_> {
             return Ok(now);
         }
         // the helper that finds an interface's slots
-        if let (false, [x, k, X::Num(slot)]) = (n.is_empty() || ["m_", "v_", "inv_", "unbox_", "isa_", "generic_", "same_", "new_", "make_"].iter().any(|p| n.starts_with(p)), args) {
+        if let (false, [x, k, X::Num(slot)]) = (n.is_empty() || ["m_", "v_", "inv_", "unbox_", "isa_", "generic_", "maker_", "same_", "new_", "make_"].iter().any(|p| n.starts_with(p)), args) {
             if let (V::A(x, 0), V::A(k, 0)) = (self.x(x)?, self.x(k)?) {
                 if k.starts_with("cls_") || k.starts_with("typ_") {
                     return Ok(V::A(format!("found {x} {k} {slot}"), 0));
@@ -812,7 +812,7 @@ impl Run<'_> {
                 let which = (0..self.made.len()).find(|i| !self.built.contains(i) && all.first() == Some(&called(self, *i)));
                 if let Some(i) = which {
                     let k = self.made[i];
-                    if if k & FILLED != 0 { m.of.is_some() && m.of == self.n.type_name(k ^ FILLED) } else { m.owner == k || self.n.is_object(m.owner) } {
+                    if if k & FILLED != 0 { m.of.is_some() && m.of == self.n.type_name(k ^ FILLED) || n.starts_with("maker_") && self.n.made_from(k ^ FILLED, m.owner) } else { m.owner == k || self.n.is_object(m.owner) } {
                         self.built.push(i);
                         self.calls += 1;
                         self.said.push(format!("new {k}({})", list(self, &all[1..])));

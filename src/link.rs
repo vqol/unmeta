@@ -389,6 +389,9 @@ impl csharp::Names for Linked<'_> {
         let up = d.and_then(|d| self.class_of(self.s.row("typeDefinitions", d, ["parent"])?[0]));
         up.and_then(|u| self.s.row("typeDefinitions", u, ["name"])).is_some_and(|r| self.s.string(r[0]) == "MulticastDelegate")
     }
+    fn made_from(&self, i: u32, class: u32) -> bool {
+        self.type_place(i).filter(|p| u32at(self.b, *p as usize + 8) >> 16 & 0xff == 0x15).and_then(|p| self.def_of(self.types.as_ref()?, p)) == Some(class)
+    }
     fn numbers(&self, i: u32) -> Option<Vec<u8>> {
         let t = self.types.as_ref()?;
         let [of, k] = self.s.row("fieldRefs", i, ["type", "field"])?;
@@ -1206,6 +1209,18 @@ impl Linked<'_> {
                     *old = None;
                 }
             }
+        }
+        // new Action<int>(Method): nobody says which one that is, but everything with that code is the same constructor
+        let mut makers: std::collections::BTreeMap<u64, Option<u32>> = Default::default();
+        for (n, at) in self.generics.iter().flat_map(|g| &g.code).filter(|g| !same.contains_key(g.1) && !filled.contains_key(g.1)) {
+            let m = self.spec(*n).map(|s| s[0]);
+            makers.entry(*at).and_modify(|old| *old = old.filter(|o| Some(*o) == m)).or_insert(m);
+        }
+        for (at, m) in makers.into_iter().filter_map(|(at, m)| Some((at, m?))) {
+            let Some(what) = csharp::Names::method(self, m).filter(|w| w.name == ".ctor" && csharp::Names::is_delegate(self, &w.owner.to_string())) else { continue };
+            let _ = write!(out, "M\t{at}\tmaker_{m}\t0\t{}\to\ta0", what.back);
+            what.kinds.iter().enumerate().for_each(|(i, l)| { let _ = write!(out, "\t{l}\ta{}", i + 1); });
+            out.push_str("\to\tmethod\n");
         }
         for (at, (n, all)) in filled {
             let Some(all) = all else {
