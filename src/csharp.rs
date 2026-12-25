@@ -93,6 +93,10 @@ pub trait Names {
     fn is_public(&self, _field: u32) -> bool {
         true
     }
+    /// everything in one of those, for structs
+    fn parts(&self, _class: u32) -> Option<Vec<u32>> {
+        None
+    }
     fn is_struct(&self, _class: u32) -> bool {
         false
     }
@@ -422,6 +426,8 @@ impl Read {
         let from = self.at;
         let mut out = match self.peek() {
             Some(T::Word(w)) if BASE.contains(&&w[..]) || ["T_", "A_", "G_", "K_", "S_"].iter().any(|p| w.starts_with(p)) => w.clone(),
+            // the same struct, just how it comes back
+            Some(T::Word(w)) if id(w, "R_").is_some() => w.replacen('R', "T", 1),
             _ => return None,
         };
         self.at += 1;
@@ -1078,12 +1084,39 @@ impl Work<'_> {
         self.lists(b);
         lists(b, &mut bigger);
         self.news(b);
+        self.whole(b);
         self.once(b);
         self.unread(b);
         lists(b, &mut |b| b.iter_mut().for_each(shorter));
         if b.last() == Some(&S::Return(None)) {
             b.pop();
         }
+    }
+
+    /// `a.x = b.x; a.y = b.y; a.z = b.z;` is `a = b`
+    fn whole(&self, b: &mut Vec<S>) {
+        let one = |s: &S| match s {
+            S::Do(X::Bin("=", to, from)) => match (&**to, &**from) {
+                (X::Dot(a, f), X::Dot(b, g)) if f == g && name(a).is_some() => Some(((**a).clone(), (**b).clone(), id(f, "f_")?)),
+                _ => None,
+            },
+            _ => None,
+        };
+        lists(b, &mut |b| {
+            let mut i = 0;
+            while i < b.len() {
+                i += 1;
+                let Some((to, from, f)) = one(&b[i - 1]) else { continue };
+                let kind = self.kind(&to).filter(|k| Some(k) == self.kind(&from).as_ref() && quiet(&from));
+                let Some(mut all) = kind.and_then(|k| self.n.parts(id(&k, "T_")?)).filter(|a| a.len() > 1 && a.contains(&f) && uses(&[S::Do(from.clone())], &to) == 0) else { continue };
+                let n = all.len();
+                let rest = b[i - 1..].iter().take(n).map_while(one).filter(|(a, b, _)| *a == to && *b == from);
+                rest.for_each(|(_, _, f)| all.retain(|x| *x != f));
+                if all.is_empty() {
+                    b.splice(i - 1..i - 1 + n, [S::Do(X::Bin("=", Box::new(to), Box::new(from)))]);
+                }
+            }
+        });
     }
 
     /// a variable nobody ever looks at. only when working out what goes in there can't do anything
@@ -1705,7 +1738,7 @@ impl Work<'_> {
                 let fits = name(v).is_some_and(|v| self.kinds.contains_key(v) && !self.given.contains(v) && n[v] == 2) && match &b[i + 1] {
                     S::Return(Some(x)) => x == &**v,
                     // the left side can't have anything in it that could change the value
-                    S::Do(X::Bin("=", to, x)) => x == v && matches!(&**to, X::Dot(a, _) if name(a).is_some()),
+                    S::Do(X::Bin("=", to, x)) => x == v && (matches!(&**to, X::Dot(a, _) if name(a).is_some()) || name(to).is_some()),
                     _ => false,
                 };
                 if !fits {

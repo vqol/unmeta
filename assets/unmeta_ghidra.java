@@ -6,6 +6,7 @@ import ghidra.app.script.GhidraScript;
 import ghidra.program.model.address.*;
 import ghidra.program.model.data.*;
 import ghidra.program.model.listing.*;
+import ghidra.program.model.pcode.Varnode;
 import ghidra.program.model.symbol.SourceType;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -106,6 +107,45 @@ public class unmeta_ghidra extends GhidraScript {
 
     int odd;
 
+    /** x, y and z come back in three registers, ghidra looks for them somewhere else. it can't say "these three" to whoever calls that,
+     * so they get one big thing with room in between. the method itself needs the three, or it fills that room with junk */
+    void floats(Function f, String kind) throws Exception {
+        Structure s = made.get("T_" + kind);
+        DataTypeComponent[] all = s == null ? new DataTypeComponent[0] : s.getDefinedComponents();
+        if (all.length < 2 || all.length > 4) return;
+        int size = all[0].getLength();
+        for (DataTypeComponent c : all) if (!(c.getDataType() instanceof AbstractFloatDataType) || c.getLength() != size) return;
+        if (s.getLength() != size * all.length) return;
+        Address first = currentProgram.getRegister("q0").getAddress();
+        int step = (int) currentProgram.getRegister("q1").getAddress().subtract(first);
+        int whole = step * (all.length - 1) + size;
+        Structure r = struct("R_" + kind, whole);
+        Varnode[] parts = new Varnode[all.length];
+        for (int i = 0; i < all.length; i++) {
+            put(r, step * i, all[i].getDataType(), all[i].getFieldName());
+            // the last one goes first
+            parts[all.length - 1 - i] = new Varnode(first.add((long) step * i), size);
+        }
+        Back callers = new Back(r, new VariableStorage(currentProgram, first, whole)), own = new Back(s, new VariableStorage(currentProgram, parts));
+        f.setCustomVariableStorage(true);
+        callers.of(f);
+        gives.put(f, new Back[]{callers, own});
+    }
+
+    final Map<Function, Back[]> gives = new HashMap<>();
+
+    static class Back {
+        final DataType what;
+        final VariableStorage where;
+
+        Back(DataType what, VariableStorage where) {
+            this.what = what;
+            this.where = where;
+        }
+
+        void of(Function f) throws Exception { f.setReturn(what, where, SourceType.USER_DEFINED); }
+    }
+
     boolean ours(Function f) {
         String n = f.getName();
         return n.startsWith("m_") || n.startsWith("same_") || n.startsWith("generic_");
@@ -199,9 +239,9 @@ public class unmeta_ghidra extends GhidraScript {
                 else takes.add(new ParameterImpl(l[i + 1], t, currentProgram));
             }
             if (back != null) f.updateFunction(null, new ReturnParameterImpl(back, currentProgram), takes, Function.FunctionUpdateType.DYNAMIC_STORAGE_FORMAL_PARAMS, true, SourceType.USER_DEFINED);
+            if (back != null && l[4].charAt(0) == 's') floats(f, l[4].substring(1));
         });
 
-        want.addAll(after);
         // W = one of il2cpp's own, and what it's for. ghidra can't see what they take by itself
         each(feed, "W", l -> {
             Address at = base.add(Long.parseLong(l[1]));
@@ -250,39 +290,52 @@ public class unmeta_ghidra extends GhidraScript {
         });
 
         int n = Math.max(1, Math.min(Runtime.getRuntime().availableProcessors(), 16));
-        AtomicInteger next = new AtomicInteger(), done = new AtomicInteger();
+        AtomicInteger done = new AtomicInteger();
+        int whole = want.size() + after.size();
         ExecutorService all = Executors.newFixedThreadPool(n);
         try (Writer out = Files.newBufferedWriter(Paths.get(args[1]), StandardCharsets.UTF_8)) {
-            List<Future<?>> jobs = new ArrayList<>();
-            for (int k = 0; k < n; k++) jobs.add(all.submit(() -> {
-                DecompInterface d = new DecompInterface();
-                DecompileOptions o = new DecompileOptions();
-                o.setMaxWidth(1000);
-                d.setOptions(o);
-                d.toggleSyntaxTree(false);
-                try {
-                    if (!d.openProgram(currentProgram)) throw new IOException(d.getLastMessage());
-                    for (int i; (i = next.getAndIncrement()) < want.size() && System.nanoTime() < stop;) {
-                        Function f = want.get(i);
-                        String c = null;
-                        try {
-                            DecompileResults r = d.decompileFunction(f, 20, monitor);
-                            if (r.decompileCompleted() && r.getDecompiledFunction() != null) c = r.getDecompiledFunction().getC();
-                        } catch (RuntimeException e) {
-                            // this one stays out and gets counted, the others still come
+            for (List<Function> some : Arrays.asList(want, after)) for (boolean own : new boolean[]{false, true}) {
+                List<Function> list = new ArrayList<>();
+                for (Function f : some) if (gives.containsKey(f) == own) list.add(f);
+                AtomicInteger next = new AtomicInteger();
+                List<Future<?>> jobs = new ArrayList<>();
+                // the ones that need their own way of giving back would confuse whoever calls them, so nothing else runs next to those
+                for (int k = 0; k < (own ? 1 : n); k++) jobs.add(all.submit(() -> {
+                    DecompInterface d = new DecompInterface();
+                    DecompileOptions o = new DecompileOptions();
+                    o.setMaxWidth(1000);
+                    d.setOptions(o);
+                    d.toggleSyntaxTree(false);
+                    try {
+                        if (!d.openProgram(currentProgram)) throw new IOException(d.getLastMessage());
+                        for (int i; (i = next.getAndIncrement()) < list.size() && System.nanoTime() < stop;) {
+                            Function f = list.get(i);
+                            String c = null;
+                            try {
+                                if (own) {
+                                    gives.get(f)[1].of(f);
+                                    d.flushCache();
+                                }
+                                DecompileResults r = d.decompileFunction(f, 20, monitor);
+                                if (r.decompileCompleted() && r.getDecompiledFunction() != null) c = r.getDecompiledFunction().getC();
+                            } catch (Exception e) {
+                                // this one stays out and gets counted, the others still come
+                            }
+                            // when this goes wrong everything behind it would be too
+                            if (own) gives.get(f)[0].of(f);
+                            if (c != null) synchronized (out) { out.write("\u0001" + f.getName() + "\n" + c); }
+                            int now = done.incrementAndGet();
+                            if (now % 10 == 0) synchronized (System.out) { System.out.println("@ghidra " + now + " " + whole); }
                         }
-                        if (c != null) synchronized (out) { out.write("\u0001" + f.getName() + "\n" + c); }
-                        int now = done.incrementAndGet();
-                        if (now % 10 == 0) synchronized (System.out) { System.out.println("@ghidra " + now + " " + want.size()); }
+                    } finally {
+                        d.dispose();
                     }
-                } finally {
-                    d.dispose();
-                }
-                return null;
-            }));
-            for (Future<?> j : jobs) j.get();
+                    return null;
+                }));
+                for (Future<?> j : jobs) j.get();
+            }
             // only a whole run ends with this
-            out.write("\u0001end " + done.get() + " " + want.size() + "\n");
+            out.write("\u0001end " + done.get() + " " + whole + "\n");
         } finally {
             all.shutdownNow();
         }

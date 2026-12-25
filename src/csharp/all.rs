@@ -83,6 +83,20 @@ fn say(v: &V) -> String {
     }
 }
 
+/// a part of something that got read at some point: `this.spot@3` and x is `this.spot.x@3`
+fn part_of(s: &str, f: &str) -> String {
+    match s.rsplit_once('@').filter(|(_, n)| n.parse::<u32>().is_ok()) {
+        Some((s, n)) => format!("{s}.{f}@{n}"),
+        None => format!("{s}.{f}"),
+    }
+}
+/// and back
+fn whole_of(s: &str, f: u32) -> Option<String> {
+    let (s, n) = s.rsplit_once('@').filter(|(_, n)| n.parse::<u32>().is_ok()).map_or((s, None), |(s, n)| (s, Some(n)));
+    let s = s.strip_suffix(&format!(".f_{f}"))?;
+    Some(n.map_or(s.into(), |n| format!("{s}@{n}")))
+}
+
 impl Run<'_> {
     fn roll(&self, of: &str, n: u64) -> u64 {
         let mut h = self.seed ^ 0xcbf2_9ce4_8422_2325;
@@ -179,7 +193,16 @@ impl Run<'_> {
                 if self.given.contains(n) || !self.kinds.contains_key(n) {
                     return Ok(V::A(n.clone(), 0));
                 }
-                return Err(No::Skip("a variable nobody put anything in"));
+                // one that got filled piece by piece is what's in the pieces
+                let all = self.struct_parts(n).filter(|a| a.iter().any(|f| self.vars.contains_key(&format!("{n}.f_{f}")))).ok_or(No::Skip("a variable nobody put anything in"))?;
+                let all: Vec<(u32, Option<V>)> = all.into_iter().map(|f| (f, self.vars.get(&format!("{n}.f_{f}")).cloned())).collect();
+                // all of them out of the same one = it's that one
+                let from = |(f, v): &(u32, Option<V>)| whole_of(&say(v.as_ref()?), *f);
+                if let Some(w) = from(&all[0]).filter(|w| all.iter().all(|p| from(p).as_ref() == Some(w))) {
+                    return Ok(V::A(w, 0));
+                }
+                let all: Vec<String> = all.iter().map(|(f, v)| v.as_ref().map_or(format!("{n}.f_{f}"), |v| self.say(v))).collect();
+                self.calc(format!("{{{}}}", all.join(", ")), 1000.0)
             }
             P::In(a, f) if f == "Length" => num(self.roll(&format!("{a}.Length"), 4) as i64),
             // what something is never changes
@@ -197,6 +220,9 @@ impl Run<'_> {
                 self.mem.get(&k).cloned().unwrap_or(V::A(format!("{k}@{}", self.calls), 0))
             }
         })
+    }
+    fn struct_parts(&self, v: &str) -> Option<Vec<u32>> {
+        self.n.parts(id(self.kinds.get(v)?, "T_")?).filter(|a| !a.is_empty())
     }
     /// `(&v[1].klass)` is 16 bytes into a new thing, when ghidra only knows that it's an object: (which one, its class, how far)
     fn far(&mut self, x: &X) -> Option<(String, u32, u32)> {
@@ -295,7 +321,7 @@ impl Run<'_> {
                             let whole = format!("{n}.{f}");
                             if !self.vars.contains_key(&whole) {
                                 if let Some(v) = self.vars.get(&n).cloned() {
-                                    self.vars.insert(whole.clone(), V::A(format!("{}.{f}", say(&v)), 0));
+                                    self.vars.insert(whole.clone(), V::A(part_of(&say(&v), f), 0));
                                 } else if self.given.contains(&n) {
                                     self.vars.insert(whole.clone(), V::A(whole.clone(), 0));
                                 }
@@ -352,7 +378,12 @@ impl Run<'_> {
                 self.vars.retain(|k, _| !k.starts_with(&part));
                 if let Some((whole, _)) = n.split_once('.') {
                     // from now on it's only its parts
-                    if let Some(V::A(s, _)) = self.vars.remove(whole) {
+                    if let (Some(all), Some(V::A(s, 0)), 1) = (self.struct_parts(whole), self.vars.get(whole).cloned(), n.matches('.').count()) {
+                        self.vars.remove(whole);
+                        for f in all {
+                            self.vars.entry(format!("{whole}.f_{f}")).or_insert(V::A(part_of(&s, &format!("f_{f}")), 0));
+                        }
+                    } else if let Some(V::A(s, _)) = self.vars.remove(whole) {
                         self.vars.insert(whole.into(), V::A(format!("{s}~"), 0));
                     }
                 }

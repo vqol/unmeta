@@ -199,7 +199,7 @@ checksum fits or all of it reads right, everything else stays locked and it tell
 - **`--readable` on unity** (`script.json`, `dump.cs`) → every address right, on a made-up game. no real one yet
 - **`--source`** → java: a real app of ours, through jadx. c#: a made-up game where we know what the code was, 7 of its 8 methods come back as clean c#
   that does the same, the 8th says it's not done. loops, `new`, properties and constructors come back too, and from lists `Add`, `Clear` and `Count`. metadata
-  v24 to v108, besides v106: that one gets less. two real games went through too: 75% and 65% of their methods are all c#, the rest says what's
+  v24 to v108, besides v106: that one gets less. two real games went through too: 76% and 67% of their methods are all c#, the rest says what's
   missing. every clean one the test could run, before and after with the same numbers, did the same
 - **`--smali` and back** → 17 `.dex` files of 9 real open source apps. google's `dexdump` says the code is the same before and after
 - **`unmeta build`** → the same 9 apps: with nothing changed every file goes back byte for byte. with a text, a color, a style, a layout, a picture, the

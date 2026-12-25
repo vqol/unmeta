@@ -322,6 +322,12 @@ impl csharp::Names for Linked<'_> {
     fn is_struct(&self, class: u32) -> bool {
         self.s.row("typeDefinitions", class, ["bits"]).is_some_and(|r| r[0] & 1 != 0)
     }
+    fn parts(&self, class: u32) -> Option<Vec<u32>> {
+        let [bits, first, n] = self.s.row("typeDefinitions", class, ["bits", "fields", "fieldCount"])?;
+        let all = first..first.checked_add(n)?;
+        // 0x50 = const or static
+        (bits & 1 != 0 && n <= 64).then(|| all.filter(|f| self.s.row("fields", *f, ["type"]).is_some_and(|[t]| self.bits(t) & 0x50 == 0)).collect())
+    }
     fn is_propertys(&self, field: u32) -> bool {
         self.s.row("fields", field, ["name"]).is_some_and(|r| self.own_name(&self.s.string(r[0])) != self.s.string(r[0]))
     }

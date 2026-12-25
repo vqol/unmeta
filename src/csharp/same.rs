@@ -38,6 +38,9 @@ enum No {
 
 pub struct Fake;
 impl Names for Fake {
+    fn parts(&self, i: u32) -> Option<Vec<u32>> {
+        (i == 40).then(|| vec![160, 161])
+    }
     fn list(&self) -> Option<[u32; 3]> {
         Some([901, 902, 903])
     }
@@ -890,4 +893,15 @@ fn small_leftovers() {
     assert!(s.contains("INFINITY"), "{s}");
     let s = say("  float f;", "f = (float)NEON_ucvtf((uint)a); this->f_160 = (int)f; return a;");
     assert!(s.0.contains("(float)(uint)num") && s.1 == 0, "{s:?}");
+}
+
+#[test]
+fn a_whole_struct() {
+    let say = |body: &str| translate(&format!("T_40 m_1(T_33 *this,T_40 p,void *method)\n{{\n  T_40 v;\n  T_40 w;\n{body}\n}}\n"), 33, &Fake).unwrap().body.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(say("w = p; v.f_161 = w.f_161; v.f_160 = w.f_160; return v;"), "return type40;");
+    // not all of it, the same one twice, two different ones, and the other way round
+    for body in ["v.f_160 = p.f_160; return v;", "v.f_160 = p.f_160; v.f_160 = p.f_160; return v;", "v.f_160 = p.f_160; v.f_161 = w.f_161; return v;", "v.f_160 = p.f_161; v.f_161 = p.f_160; return v;"] {
+        let s = say(body);
+        assert!(s.contains(".field160 = "), "{s}");
+    }
 }
