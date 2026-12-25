@@ -1,0 +1,43 @@
+# takes real apps apart, changes them, puts them back and starts them on a virtual phone
+name: phone
+on:
+  push:
+    paths: [src/asm.rs, src/build.rs, src/res/**, src/res.rs, src/sign.rs, src/smali.rs, src/zip.rs, tests/phone.py, .github/workflows/phone.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: phone-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  phone:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      IMAGE: system-images;android-34;default;x86_64
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-phone
+      - run: sudo apt-get update && sudo apt-get install -y clang cmake
+      - run: cargo build --release --locked
+      # without this one the phone is way too slow
+      - run: sudo chmod 666 /dev/kvm
+      - run: |
+          export PATH="$PATH:$ANDROID_HOME/cmdline-tools/latest/bin"
+          yes | sdkmanager --install emulator platform-tools "$IMAGE" > /dev/null
+          echo no | avdmanager create avd -n phone -k "$IMAGE" -d pixel_5
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+      - run: |
+          "$ANDROID_HOME/emulator/emulator" -avd phone -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 4096 > "$RUNNER_TEMP/phone.log" 2>&1 &
+          timeout 300 adb wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 1; done' || { tail -50 "$RUNNER_TEMP/phone.log"; exit 1; }
+          python3 tests/phone.py target/release/unmeta "$RUNNER_TEMP/apps"
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: screens
+          path: ${{ runner.temp }}/apps/*.png
