@@ -3,7 +3,7 @@
 
 use crate::elf::u32at;
 
-fn u16at(b: &[u8], o: usize) -> usize {
+pub fn u16at(b: &[u8], o: usize) -> usize {
     b.get(o..o.wrapping_add(2)).map_or(0, |x| u16::from_le_bytes([x[0], x[1]]) as usize)
 }
 
@@ -22,7 +22,7 @@ pub struct Dex<'a> {
 }
 
 /// uleb128, moves the cursor
-fn uleb(b: &[u8], at: &mut usize) -> u32 {
+pub fn uleb(b: &[u8], at: &mut usize) -> u32 {
     let (mut v, mut shift) = (0u32, 0);
     while let Some(c) = b.get(*at) {
         *at += 1;
@@ -58,21 +58,22 @@ impl<'a> Dex<'a> {
         Some(Dex { b, strings, types, protos, fields, methods })
     }
 
-    fn string(&self, i: usize) -> String {
+    pub fn string(&self, i: usize) -> String {
         String::from_utf8_lossy(self.strings.get(i).copied().unwrap_or(b"")).into_owned()
     }
 
     /// a type descriptor like "Ljava/lang/String;" or "[I"
-    fn type_name(&self, i: usize) -> String {
+    pub fn type_name(&self, i: usize) -> String {
         self.types.get(i).map_or_else(|| format!("type@{i}"), |s| self.string(*s))
     }
 
     /// the whole signature of a proto, like "(II)I"
-    fn proto(&self, i: usize) -> String {
+    pub fn proto(&self, i: usize) -> String {
         let Some(&(_, ret, params)) = self.protos.get(i) else { return format!("proto@{i}") };
         let mut s = String::from("(");
         if params != 0 {
-            let n = u32at(self.b, params) as usize;
+            // a method takes 255 things at most, a file that says more is lying
+            let n = (u32at(self.b, params) as usize).min(255);
             for k in 0..n {
                 s += &self.type_name(u16at(self.b, params + 4 + k * 2));
             }
@@ -81,12 +82,12 @@ impl<'a> Dex<'a> {
         s + &self.type_name(ret)
     }
 
-    fn field(&self, i: usize) -> String {
+    pub fn field(&self, i: usize) -> String {
         let Some(&(cls, ty, name)) = self.fields.get(i) else { return format!("field@{i}") };
         format!("{}.{}:{}", self.type_name(cls), self.string(name), self.type_name(ty))
     }
 
-    fn method(&self, i: usize) -> String {
+    pub fn method(&self, i: usize) -> String {
         let Some(&(cls, proto, name)) = self.methods.get(i) else { return format!("method@{i}") };
         format!("{}.{}:{}", self.type_name(cls), self.string(name), self.proto(proto))
     }
@@ -114,6 +115,28 @@ impl<'a> Dex<'a> {
     pub fn class_defs(&self) -> Vec<usize> {
         let (count, off) = (u32at(self.b, 0x60) as usize, u32at(self.b, 0x64) as usize);
         (0..count.min(self.b.len() / 32)).map(|i| off + i * 32).filter(|o| o + 32 <= self.b.len()).collect()
+    }
+
+    /// everything in a class_def: (is it a method, which one, flags, where its code is)
+    pub fn members(&self, o: usize, each: &mut dyn FnMut(bool, usize, u32, usize)) {
+        let mut at = u32at(self.b, o.saturating_add(24)) as usize;
+        if at == 0 || at >= self.b.len() {
+            return;
+        }
+        // every entry is at least two bytes
+        let n: Vec<u32> = (0..4).map(|_| uleb(self.b, &mut at).min(self.b.len() as u32 / 2)).collect();
+        for (i, n) in n.into_iter().enumerate() {
+            let mut idx = 0u32;
+            for _ in 0..n {
+                if at >= self.b.len() {
+                    return;
+                }
+                idx = idx.wrapping_add(uleb(self.b, &mut at));
+                let flags = uleb(self.b, &mut at);
+                let code = if i > 1 { uleb(self.b, &mut at) as usize } else { 0 };
+                each(i > 1, idx as usize, flags, code);
+            }
+        }
     }
 
     fn class(&self, o: usize, out: &mut String) {
