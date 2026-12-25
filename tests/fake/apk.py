@@ -19,6 +19,7 @@ if kind=='normal': b=pack(both)
 elif kind=='stored': b=pack(both,zipfile.ZIP_STORED)
 elif kind=='split':   # xapk / apks: the lib and the assets are in different apks inside
     b=pack([('manifest.json',b'{}'),('base.apk',pack(junk+[(META,meta)])),('config.arm64_v8a.apk',pack([(SO,so)])),('config.en.apk',pack(junk[:1]))],zipfile.ZIP_STORED)
+elif kind=='with_java': b=pack([junk[0],('classes.dex',b'dex\n035\0'*99),('classes2.dex',open(__file__.rsplit('/',1)[0]+'/java/classes.dex','rb').read()),(SO,so),(META,meta)])   # the first one is broken
 elif kind=='only_assets': b=pack(junk+[(META,meta)])   # these two are what a split game looks like once it's installed
 elif kind=='only_code': b=pack([(SO,so)])
 elif kind=='fake_password':   # says every file needs a password. android doesn't care, most tools give up

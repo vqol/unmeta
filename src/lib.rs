@@ -5,11 +5,13 @@ mod assets;
 mod build;
 mod cipher;
 mod csharp;
+mod dalvik;
 mod dex;
 mod code;
 mod elf;
 mod emu;
 mod find;
+mod java;
 mod getters;
 mod godot;
 mod keys;
@@ -139,7 +141,7 @@ fn names(so: &[u8], s: &layout::Solved, and: &mut dyn FnMut(&link::Linked) -> Re
         Err(e) => e,
     };
     // some games only fill those in when they start
-    let after = emu::Emu::new(&e, &[])?.image()?;
+    let after = emu::Emu::new(&e, &[], Default::default())?.image()?;
     say(link::link(&e, &after, s).map_err(|_| first)?)
 }
 
@@ -431,7 +433,7 @@ pub fn run(mut args: Vec<String>) {
             }
             apk::open(&apks).unwrap_or_else(|e| die(e))
         }
-        // anything behind those two is a lib the loader needs
+        // anything behind those two is a lib the loader needs, or the app's java code
         Some(_) if files.len() >= 2 && !apks.iter().any(|b| apk::is_app(b)) => {
             apks.clear();
             (read(files[0]), read(files[1]))
@@ -479,6 +481,9 @@ pub fn run(mut args: Vec<String>) {
     let how = |shortcut, watch| emu::How { shortcut, watch };
     // cheapest first, most games are done after the first one
     let tries = [how(true, false), how(false, false), how(true, true), how(false, true)];
+    // a lib can ask the java half of its app for things
+    let java = if apks.is_empty() { files[2..].iter().filter(|p| p.ends_with(".dex")).map(|p| read(p)).collect() } else { apk::java(&apks) };
+    let app = std::sync::Arc::new(dalvik::App::new(java));
     let mut game = Some(elf::Elf::load(&so).unwrap_or_else(|e| die(e)));
     // first go: only the good guesses, only the game itself
     let mut alone = true;
@@ -490,7 +495,7 @@ pub fn run(mut args: Vec<String>) {
         println!("{} functions, {good} could be the loader", e.funcs.len());
         // no other libs = those were all tried already
         let from = if !alone && e.libs.len() == 1 { good } else { 0 };
-        let mut emu = emu::Emu::new(&e, &meta).unwrap_or_else(|x| die(x));
+        let mut emu = emu::Emu::new(&e, &meta, app.clone()).unwrap_or_else(|x| die(x));
         let (mut last_asker, mut wild, mut early) = (None, false, true);
         let start = emu.start();
         let list = if alone { &c[..good] } else { &c[..] };
@@ -571,7 +576,7 @@ pub fn run(mut args: Vec<String>) {
             let more = if !apks.is_empty() {
                 apk::other_libs(&apks).unwrap_or_else(|e| die(e))
             } else {
-                files[2..].iter().map(|p| (p.rsplit(['/', '\\']).next().unwrap_or(p).to_string(), read(p))).collect()
+                files[2..].iter().filter(|p| !p.ends_with(".dex")).map(|p| (p.rsplit(['/', '\\']).next().unwrap_or(p).to_string(), read(p))).collect()
             };
             let all: Vec<(&str, &[u8])> = [("libil2cpp.so", &so[..])].into_iter().chain(more.iter().map(|(n, b)| (&n[..], &b[..]))).collect();
             let linked = elf::Elf::link(&all).unwrap_or_else(|e| die(e));
@@ -584,7 +589,7 @@ pub fn run(mut args: Vec<String>) {
         } else if gave_up.is_empty() {
             // nobody ever has the whole file. then the game has to open it bit by bit, and we can ask for every bit
             for &(f, shortcut) in &askers {
-                match getters::ask(&e, &meta, f, shortcut, stop) {
+                match getters::ask(&e, &meta, f, shortcut, app.clone(), stop) {
                     Ok(s) => {
                         println!("v{}, opened bit by bit with the game's own funcs", s.version);
                         // constants and attributes are just bytes, a layer that's still on those wouldn't fail any check

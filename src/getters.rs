@@ -1,9 +1,11 @@
 //! games that never decrypt the whole file: the loader only keeps it, and every getter opens the bit it's asked for.
 //! so stay where the loader stopped and call every func with 0, 1, 2.. til all of it came out
+use crate::dalvik::App;
 use crate::elf::Elf;
 use crate::emu::Emu;
 use crate::layout::{self, Solved};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// (where in the file, bytes)
@@ -16,10 +18,10 @@ const MISSES: usize = 64;
 const MOST: usize = 16;
 
 /// Err = how far it got, and why it isn't saving anything
-pub fn ask(e: &Elf, meta: &[u8], loader: u64, shortcut: bool, stop: Instant) -> Result<Solved, (usize, String)> {
+pub fn ask(e: &Elf, meta: &[u8], loader: u64, shortcut: bool, app: Arc<App>, stop: Instant) -> Result<Solved, (usize, String)> {
     let broke = |x| (0, x);
     let slow = || (4, "the game opens its metadata bit by bit, and there wasn't enough time to get all of it. more with -t".to_string());
-    let mut emu = Emu::new(e, meta).map_err(broke)?;
+    let mut emu = Emu::new(e, meta, app).map_err(broke)?;
     let bits = emu.stay(loader, shortcut, stop).map_err(broke)?;
     let mut getters = vec![];
     let mixing = crate::find::mixing(e);

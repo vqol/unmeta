@@ -15,7 +15,7 @@ const PHONE: [(&str, &str); 15] = [
 ];
 
 /// where printf gets its next value from: registers first, then the stack
-struct Args {
+pub struct Args {
     ints: Vec<u64>,
     floats: Vec<u64>,
     stack: u64,
@@ -23,7 +23,7 @@ struct Args {
 
 impl Args {
     /// right here in this call, behind `named` normal ones
-    fn here(uc: &Unicorn<State>, named: usize) -> Args {
+    pub fn here(uc: &Unicorn<State>, named: usize) -> Args {
         const X: [R; 8] = [R::X0, R::X1, R::X2, R::X3, R::X4, R::X5, R::X6, R::X7];
         const D: [R; 8] = [R::D0, R::D1, R::D2, R::D3, R::D4, R::D5, R::D6, R::D7];
         let get = |r: &[R]| r.iter().rev().map(|r| uc.reg_read(*r).unwrap_or(0)).collect();
@@ -31,7 +31,7 @@ impl Args {
     }
 
     /// a va_list: stack, end of the saved ints, end of the saved floats, and how far before those it is
-    fn list(uc: &Unicorn<State>, at: u64) -> Args {
+    pub fn list(uc: &Unicorn<State>, at: u64) -> Args {
         let word = |o: u64| read_int(uc, at.wrapping_add(o), 8);
         let saved = |top: u64, off: u64, step: u64| {
             let off = read_int(uc, at.wrapping_add(off), 4) as i32 as i64;
@@ -41,7 +41,7 @@ impl Args {
         Args { ints: saved(word(8), 24, 8), floats: saved(word(16), 28, 16), stack: word(0) }
     }
 
-    fn next(&mut self, uc: &Unicorn<State>, float: bool) -> u64 {
+    pub fn next(&mut self, uc: &Unicorn<State>, float: bool) -> u64 {
         let regs = if float { &mut self.floats } else { &mut self.ints };
         regs.pop().unwrap_or_else(|| {
             self.stack = self.stack.wrapping_add(8);

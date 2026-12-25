@@ -111,6 +111,94 @@ loader! {
     android_packed_relocs: "pointer" "-Wl,--pack-dyn-relocs=android";
 }
 
+/// a lib that needs the java half of its app
+fn with_java(way: &str, key: &[u8]) -> Vec<Result<Vec<u8>, String>> {
+    let want = &clean().1;
+    let hidden: Vec<u8> = xor(want).iter().enumerate().map(|(i, b)| b ^ key[i % key.len()]).collect();
+    ["-O2", "-Os", "-O0"].map(|opt| {
+        let test = format!("jni_{way}{opt}");
+        let _ = build(&test, "jni", &[opt, &format!("-D{way}")], &hidden);
+        let p = |n: &str| PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(&test).join(n).display().to_string();
+        let _ = fs::remove_file(p("out.dat"));
+        let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).args([p("game.so"), p("meta.dat"), format!("{SRC}/fake/java/classes.dex"), p("out.dat"), "-v".into()]).output().unwrap();
+        let said = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+        if o.status.success() { Ok(fs::read(p("out.dat")).unwrap()) } else { assert!(!PathBuf::from(p("out.dat")).exists(), "{said}"); Err(said) }
+    }).into()
+}
+
+fn sh_out(py: &str) -> Vec<u8> {
+    Command::new("python3").args(["-c", py]).output().unwrap().stdout
+}
+
+#[test]
+fn java_opens_the_file() {
+    with_java("STREAM", &[0]).into_iter().for_each(|r| exact(r, &clean().1));
+}
+
+#[test]
+fn java_calls_the_loader() {
+    with_java("NATIVE", &[0]).into_iter().for_each(|r| exact(r, &clean().1));
+}
+
+#[test]
+fn java_has_the_key() {
+    with_java("ASK", b"this one gets asked for").into_iter().for_each(|r| exact(r, &clean().1));
+}
+
+#[test]
+fn java_makes_the_key() {
+    // the same thing Keys.java does, written down again
+    let key = sh_out(r#"
+import hashlib,sys
+def h(s):
+    v=0
+    for c in s: v=(v*31+ord(c))&0xffffffff
+    return v-(1<<32) if v>>31 else v
+s='salt11:20'
+for i in range(11):
+    if i%3==0: s+=chr(97+i)
+    elif i%3==1: s=s[::-1]
+    else: s+=str(h(s))
+k=bytearray(hashlib.sha256(s.encode()).digest()); m=0x123456789abcdef; M=(1<<64)-1
+for i,b in enumerate(k): m=(m*6364136223846793005+(b-256 if b>127 else b))&M; k[i]=b^(m>>40&255)
+sys.stdout.buffer.write(k)"#);
+    assert_eq!(key.len(), 32);
+    with_java("MIXED", &key).into_iter().for_each(|r| exact(r, &clean().1));
+}
+
+#[test]
+fn java_keeps_the_key_in_a_field() {
+    let odd = [0x11, 0x22, 0x7f, 5];
+    let key: Vec<u8> = (0..20).map(|i| (i * 37) as u8 ^ odd[i % 4]).collect();
+    with_java("FIELD", &key).into_iter().for_each(|r| exact(r, &clean().1));
+}
+
+#[test]
+fn java_hands_over_the_key() {
+    let (a, b) = (b"java hands this over", b"hidden in base64");
+    let key: Vec<u8> = b.iter().enumerate().map(|(i, x)| x ^ 0x5a ^ a[i]).collect();
+    with_java("TOLD", &key).into_iter().for_each(|r| exact(r, &clean().1));
+}
+
+#[test]
+fn java_code_out_of_the_apk() {
+    let (key, want) = (b"this one gets asked for", &clean().1);
+    let hidden: Vec<u8> = xor(want).iter().enumerate().map(|(i, b)| b ^ key[i % key.len()]).collect();
+    // nobody told it about the java code here, so that has to fail
+    build("jni_apk", "jni", &["-O2", "-DASK"], &hidden).expect_err("made up a key");
+    let p = |n: &str| PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("jni_apk").join(n).display().to_string();
+    sh("python3", &[format!("{SRC}/fake/apk.py"), p("game.so"), p("meta.dat"), p("game.apk"), "with_java".into()]);
+    exact(unmeta_apk(&p("game.apk"), &p("out.dat")), want);
+}
+
+#[test]
+fn says_what_java_didnt_know() {
+    for r in with_java("UNKNOWN", b"nobody knows") {
+        let said = r.expect_err("that can't be right");
+        assert!(said.contains("asked java for com/fake/my_app/Keys.secret"), "{said}");
+    }
+}
+
 /// the file scrambled one way, by the same .c file that has the loader for it
 fn cipher(name: &str, flags: &[&str]) {
     let id = flags.iter().fold(name.to_string(), |a, f| a + f);

@@ -1,7 +1,7 @@
 //! runs one game func with everything around it faked
 //! can't touch the real system: we answer imports, syscalls kill the run
 //! the only file that exists in here is the metadata
-use crate::{elf::{Elf, IMPORT_BASE, LOAD_BASE}, threads};
+use crate::{dalvik::App, elf::{Elf, IMPORT_BASE, LOAD_BASE}, java::{self, Java}, threads};
 use std::collections::{HashMap, HashSet};
 use std::sync::{atomic::{AtomicUsize, Ordering::Relaxed}, Arc, Mutex};
 use std::time::Instant;
@@ -15,7 +15,7 @@ const TLS: u64 = 0x6100_0000_0000;
 const ARGS: u64 = 0x6200_0000_0000;
 /// what getters can write to. looks like a huge number when a func only takes the lower half, so it's never the 0th of something
 const ROOM: u64 = 0x6200_7000_0000;
-const META: u64 = 0x6300_0000_0000;
+pub const META: u64 = 0x6300_0000_0000;
 const HEAP: u64 = 0x6400_0000_0000;
 const DONE: u64 = 0x6f00_0000_0000;
 const MAX_HEAP: u64 = 512 << 20;
@@ -124,9 +124,11 @@ pub struct State {
     /// which one of those is BACK
     back_at: u64,
     /// every lib in here
-    libs: Libs,
+    pub libs: Libs,
     funcs: HashSet<u64>,
-    meta: Arc<[u8]>,
+    pub meta: Arc<[u8]>,
+    /// what the app's java half is up to
+    pub java: Java,
     heap: u64,
     asked: Option<String>,
     /// the file was handed to a func that got its name, nobody opened anything
@@ -265,7 +267,7 @@ impl State {
         }
     }
 
-    fn open(&mut self, name: &[u8]) -> Option<u64> {
+    pub fn open(&mut self, name: &[u8]) -> Option<u64> {
         if self.booting || !looks_like_metadata_name(name) {
             return None;
         }
@@ -274,7 +276,7 @@ impl State {
         Some(FILES + self.files.len() as u64 - 1)
     }
 
-    fn pos(&mut self, fd: u64) -> Option<&mut u64> {
+    pub fn pos(&mut self, fd: u64) -> Option<&mut u64> {
         self.files.get_mut((fd & 0xffff_ffff).checked_sub(FILES)? as usize)
     }
 
@@ -358,7 +360,7 @@ fn ret(uc: &mut Unicorn<State>, v: u64) {
     let _ = uc.reg_write(R::PC, lr);
 }
 
-fn alloc(uc: &mut Unicorn<State>, n: u64, align: u64) -> u64 {
+pub fn alloc(uc: &mut Unicorn<State>, n: u64, align: u64) -> u64 {
     let s = uc.get_data_mut();
     s.max_alloc = s.max_alloc.max(n);
     let align = if align.is_power_of_two() { align.clamp(16, 1 << 16) } else { 16 };
@@ -533,7 +535,7 @@ fn track(uc: &mut Unicorn<State>, dst: u64, off: u64, len: u64, soft: bool) {
     }
 }
 
-fn copy(uc: &mut Unicorn<State>, dst: u64, src: u64, n: u64, soft: bool) {
+pub fn copy(uc: &mut Unicorn<State>, dst: u64, src: u64, n: u64, soft: bool) {
     if n == 0 || n > MAX_HEAP {
         return;
     }
@@ -546,7 +548,7 @@ fn copy(uc: &mut Unicorn<State>, dst: u64, src: u64, n: u64, soft: bool) {
 }
 
 /// n bytes of the file at pos -> dst, returns how many there were
-fn read_file(uc: &mut Unicorn<State>, dst: u64, pos: u64, n: u64) -> u64 {
+pub fn read_file(uc: &mut Unicorn<State>, dst: u64, pos: u64, n: u64) -> u64 {
     let meta = uc.get_data().meta.clone();
     let from = meta.get(pos as usize..).unwrap_or(&[]);
     let b = &from[..from.len().min(n as usize)];
@@ -706,6 +708,8 @@ fn file_import(uc: &mut Unicorn<State>, name: &str, [a, b, c, d]: [u64; 4]) -> O
             let n = read_cstr(uc, a);
             uc.get_data_mut().open(&n).unwrap_or(0)
         }
+        // nobody looks inside that one
+        "AAssetManager_fromJava" => (b != 0) as u64 * ARGS,
         "AAssetManager_open" => {
             let n = read_cstr(uc, b);
             uc.get_data_mut().open(&n).unwrap_or(0)
@@ -810,6 +814,7 @@ pub struct Start<'a> {
     libs: Libs,
     sizes: HashMap<u64, u64>,
     ticks: u64,
+    java: Java,
 }
 
 fn er(x: unicorn_engine::uc_error) -> String {
@@ -817,13 +822,14 @@ fn er(x: unicorn_engine::uc_error) -> String {
 }
 
 /// everything mapped, args set, ready to jump somewhere
-fn machine<'a>(e: &Elf, meta: Arc<[u8]>) -> Result<Unicorn<'a, State>, String> {
+fn machine<'a>(e: &Elf, meta: Arc<[u8]>, java: Java) -> Result<Unicorn<'a, State>, String> {
     let st = State {
         imports: e.imports.iter().cloned().chain([BACK.to_string()]).collect(),
         back_at: e.imports.len() as u64,
         libs: Arc::new([]),
         funcs: e.funcs.iter().map(|f| f.0 + LOAD_BASE).collect(),
         meta: meta.clone(),
+        java,
         heap: HEAP,
         asked: None,
         early: false,
@@ -859,6 +865,7 @@ fn machine<'a>(e: &Elf, meta: Arc<[u8]>) -> Result<Unicorn<'a, State>, String> {
     let ret_op = 0xd65f_03c0u32.to_le_bytes();
     uc.mem_write(IMPORT_BASE, &ret_op.repeat(imp as usize / 4)).map_err(er)?;
     uc.mem_write(DONE, &ret_op).map_err(er)?;
+    java::map(&mut uc)?;
     hooks(&mut uc)?;
 
     uc.reg_write(R::SP, STACK + STACK_SZ - 0x10000).map_err(er)?;
@@ -871,10 +878,22 @@ fn machine<'a>(e: &Elf, meta: Arc<[u8]>) -> Result<Unicorn<'a, State>, String> {
     Ok(uc)
 }
 
+/// what java calls gets what java would hand it
+fn enter(uc: &mut Unicorn<State>, entry: u64) {
+    let args = java::called_by_java(uc, LOAD_BASE.wrapping_add(entry), LOAD_BASE).unwrap_or_default();
+    set_args(uc, &args);
+}
+
+fn set_args(uc: &mut Unicorn<State>, args: &[u64]) {
+    for (r, v) in [R::X0, R::X1, R::X2, R::X3, R::X4, R::X5, R::X6, R::X7].into_iter().zip(args) {
+        let _ = uc.reg_write(r, *v);
+    }
+}
+
 impl<'a> Emu<'a> {
-    pub fn new(e: &'a Elf, meta: &[u8]) -> Result<Emu<'a>, String> {
+    pub fn new(e: &'a Elf, meta: &[u8], app: Arc<App>) -> Result<Emu<'a>, String> {
         let libs = e.libs.iter().map(|l| (l.name.clone(), l.exports.clone())).collect();
-        let mut start = Start { e, meta: meta.into(), saved: HashMap::new(), heap: HEAP, imports: vec![], libs, sizes: HashMap::new(), ticks: 0, copies: vec![], files: vec![] };
+        let mut start = Start { e, meta: meta.into(), saved: HashMap::new(), heap: HEAP, imports: vec![], libs, sizes: HashMap::new(), ticks: 0, copies: vec![], files: vec![], java: Java::new(app) };
         let (mut scout, regs) = start.scout()?;
         scout.get_data_mut().booting = true;
         start.boot(&mut scout, &regs)?;
@@ -930,6 +949,7 @@ impl<'a> Emu<'a> {
         s.blocks = 0;
         // else what a func sees on its clock depends on who went before it
         s.ticks = self.start.ticks;
+        s.java.rewind(&self.start.java);
         s.max_alloc = 0;
         s.note.clear();
         s.last_dirty = 0;
@@ -945,6 +965,7 @@ impl<'a> Emu<'a> {
     /// does this func ever ask for the metadata file?
     pub fn asks(&mut self, entry: u64) -> Result<bool, String> {
         self.rewind()?;
+        enter(&mut self.scout, entry);
         let _ = self.scout.emu_start(LOAD_BASE + entry, DONE, 10_000_000, 0);
         Ok(self.scout.get_data().asked.is_some())
     }
@@ -999,6 +1020,7 @@ impl<'a> Emu<'a> {
         }
         self.scout.mem_map(ROOM, 1 << 20, Prot::ALL).map_err(er)?;
         let left = deadline.saturating_duration_since(Instant::now()).as_micros() as u64;
+        enter(&mut self.scout, entry);
         let _ = self.scout.emu_start(LOAD_BASE + entry, DONE, per_try_micros(self.start.meta.len(), true, left), 0);
         let s = self.scout.get_data_mut();
         s.shortcut = false;
@@ -1077,7 +1099,7 @@ impl<'a> Start<'a> {
 
     /// everything's mapped and nothing ran yet
     fn scout(&self) -> Result<(Unicorn<'a, State>, Context), String> {
-        let mut uc = machine(self.e, self.meta.clone())?;
+        let mut uc = machine(self.e, self.meta.clone(), self.java.clone())?;
         uc.add_mem_hook(HookType::MEM_WRITE, 1, 0, |uc, _, at, n, _| {
             uc.get_data_mut().touch(at, n as u64);
             true
@@ -1100,6 +1122,17 @@ impl<'a> Start<'a> {
                 break;
             }
         }
+        // on a phone java loaded the lib, so it's java's turn now
+        for part in [java::starts, java::told] {
+            for (at, args) in part(uc, LOAD_BASE) {
+                if uc.get_data().blocks > INIT_BLOCKS || t0.elapsed().as_secs() > 20 {
+                    break;
+                }
+                set_args(uc, &args);
+                let _ = uc.emu_start(at, DONE, 5_000_000, 0);
+                uc.context_restore(regs).map_err(er)?;
+            }
+        }
         self.save(uc);
         Ok(())
     }
@@ -1117,6 +1150,7 @@ impl<'a> Start<'a> {
         self.imports = s.imports.clone();
         self.sizes = s.sizes.iter().filter(|x| *x.0 < s.heap).map(|(a, n)| (*a, *n)).collect();
         self.ticks = s.ticks;
+        self.java = s.java.clone();
     }
 
     /// puts everything the constructors did into a new one
@@ -1131,12 +1165,13 @@ impl<'a> Start<'a> {
         s.imports = self.imports.clone();
         s.ticks = self.ticks;
         s.sizes = self.sizes.clone();
+        s.java = self.java.clone();
         Ok(())
     }
 
     /// inner = what came out of the file on an earlier run, treat that like it's the file
     pub fn run(&self, entry: u64, how: How, inner: Option<Buffer>, deadline: Instant) -> Result<Option<Run>, String> {
-        let mut uc = machine(self.e, self.meta.clone())?;
+        let mut uc = machine(self.e, self.meta.clone(), self.java.clone())?;
         self.fill(&mut uc)?;
         let s = uc.get_data_mut();
         s.shortcut = how.shortcut;
@@ -1151,6 +1186,7 @@ impl<'a> Start<'a> {
         let micros = per_try_micros(self.meta.len(), how.watch, remaining);
         // for tests: a computer that's this slow
         let micros = std::env::var("UNMETA_TRY").ok().and_then(|n| n.parse::<u64>().ok()).map_or(micros, |ms| ms.saturating_mul(1000).clamp(1, micros));
+        enter(&mut uc, entry);
         let mut begin = Instant::now();
         let mut end = uc.emu_start(LOAD_BASE + entry, DONE, micros, 0);
         // a slow computer isn't the game's fault: as long as more of the file keeps getting unlocked it can go on
@@ -1177,6 +1213,7 @@ impl<'a> Start<'a> {
             (Ok(_), _) => format!("stopped at {pc:#x}"),
             (Err(x), _) => format!("{x:?} at {pc:#x}"),
         };
+        let stopped = stopped + &s.java.unknown.as_ref().map_or(String::new(), |u| format!(", and it asked java for {u}"));
         let (file, len) = s.file();
         let pieces = s
             .copies
@@ -1272,6 +1309,19 @@ fn hooks(uc: &mut Unicorn<State>) -> Result<(), String> {
         }
         if pc >= IMPORT_BASE {
             return import(uc, pc);
+        }
+        if (java::JAVA..java::JAVA + java::SIZE).contains(&pc) {
+            let v = java::call(uc, pc);
+            if v.is_none() && uc.get_data().note.is_empty() {
+                uc.get_data_mut().note = "the game told java to give up".into();
+                let _ = uc.emu_stop();
+                return;
+            }
+            if uc.get_data().scouting && !uc.get_data().booting && uc.get_data().asked.is_some() {
+                let _ = uc.emu_stop();
+                return;
+            }
+            return ret(uc, v.unwrap_or(0));
         }
         let s = uc.get_data_mut();
         s.blocks += 1;

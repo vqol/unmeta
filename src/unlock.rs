@@ -547,7 +547,7 @@ fn made_strings(code: &[Code], stop: Instant) -> Vec<Vec<u8>> {
     for c in code {
         // only arm64 ones run in here
         let Ok(e) = Elf::load(&c.bytes) else { continue };
-        if let Ok(k) = Emu::new(&e, &[]).and_then(|mut m| m.strings(stop)) {
+        if let Ok(k) = Emu::new(&e, &[], Default::default()).and_then(|mut m| m.strings(stop)) {
             out.extend(k);
         }
     }

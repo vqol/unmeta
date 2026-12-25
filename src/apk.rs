@@ -217,6 +217,19 @@ pub fn other_libs(apks: &[impl std::ops::Deref<Target = [u8]>]) -> Result<Vec<(S
     Ok(out)
 }
 
+/// its java code. one that's locked isn't a .dex, whoever reads them skips it
+pub fn java(apks: &[impl std::ops::Deref<Target = [u8]>]) -> Vec<Vec<u8>> {
+    let mut out = vec![];
+    let most = |out: &Vec<Vec<u8>>| out.len() < 100;
+    let _ = each(apks, &mut |n, _, _| n.starts_with("classes") && n.ends_with(".dex"), &mut |_, b| {
+        if most(&out) {
+            out.push(b);
+        }
+        Ok(())
+    });
+    out
+}
+
 /// where the game keeps it, so it can go back in the same place
 pub fn metadata_name(apks: &[impl std::ops::Deref<Target = [u8]>]) -> String {
     let mut name = "global-metadata.dat".to_string();
