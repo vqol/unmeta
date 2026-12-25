@@ -65,6 +65,10 @@ pub trait Names {
     fn type_of(&self, i: u32) -> Option<String> {
         self.type_name(i)
     }
+    /// a field that class has from a parent like Thing<int>, and what's in it then
+    fn field_from(&self, _class: u32, _field: u32) -> Option<String> {
+        None
+    }
     /// what's in that field when it's the type at 5, so with its <T>s filled in
     fn field_in(&self, _: u64, _: u32) -> Option<String> {
         None
@@ -1764,8 +1768,10 @@ impl Work<'_> {
             X::Cast(k, _) => k.clone(),
             X::Dot(a, f) => match id(f, "f_") {
                 Some(i) => {
-                    let filled = self.kind(a).and_then(|k| k.strip_prefix("G_")?.strip_suffix('*')?.parse().ok());
-                    c_kind(&filled.and_then(|at| self.n.field_in(at, i)).or_else(|| Some(self.n.field(i)?.1))?)?
+                    let of = self.kind(a);
+                    let one = |p: &str| of.as_ref().and_then(|k| k.strip_prefix(p)?.strip_suffix('*')?.parse().ok());
+                    let filled = one("G_").and_then(|at| self.n.field_in(at, i)).or_else(|| self.n.field_from(one("T_")? as u32, i));
+                    c_kind(&filled.or_else(|| Some(self.n.field(i)?.1))?)?
                 }
                 None if f == "Length" || f == "Count" => "int".into(),
                 None => return self.kind(a).filter(|_| false),

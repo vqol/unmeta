@@ -414,6 +414,22 @@ impl csharp::Names for Linked<'_> {
     fn field_in(&self, at: u64, f: u32) -> Option<String> {
         self.filled_in(at)?.0.into_iter().find(|x| x.2 == f).map(|x| x.1)
     }
+    fn field_from(&self, class: u32, f: u32) -> Option<String> {
+        let container = |k: u32| Some(self.s.row("typeDefinitions", k, ["container"])?[0]);
+        if container(*self.field_owner.get(f as usize)?)? == NONE {
+            return None;
+        }
+        let mut k = class;
+        for _ in 0..32 {
+            let [parent] = self.s.row("typeDefinitions", k, ["parent"])?;
+            let p = self.type_place(parent)?;
+            if u32at(self.b, p as usize + 8) >> 16 & 0xff == 0x15 {
+                return csharp::Names::field_in(self, p, f);
+            }
+            k = self.class_of(parent)?;
+        }
+        None
+    }
     fn type_letter(&self, i: u32) -> Option<String> {
         Some(self.letter_fine(i))
     }
@@ -1098,6 +1114,11 @@ impl Linked<'_> {
                 // what it got from its parents
                 let mut up = d[4];
                 for _ in 0..32 {
+                    // Thing<int>: from there on it's something that gets worked out
+                    if let Some((all, _)) = self.type_place(up).filter(|p| u32at(self.b, *p as usize + 8) >> 16 & 0xff == 0x15).and_then(|p| self.filled_in(p)) {
+                        own.extend(all);
+                        break;
+                    }
                     let Some(p) = self.class_of(up).filter(|p| defs.get(*p as usize).is_some_and(|d| d[3] == NONE)) else { break };
                     own.extend(layout(p as usize, false));
                     up = defs[p as usize][4];
