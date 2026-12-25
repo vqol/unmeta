@@ -55,6 +55,10 @@ struct Run<'a> {
     class: bool,
     /// which class a thing turned out to be
     boxes: HashMap<String, u32>,
+    /// every List somebody walks through: how far that is
+    walks: Vec<u32>,
+    /// and which class the things in there are
+    items: HashMap<String, u32>,
 }
 
 fn num(n: i64) -> V {
@@ -277,6 +281,13 @@ impl Run<'_> {
         if let Some(at) = self.far(x) {
             return self.far_field(at, 8);
         }
+        // the things in a List, we know what those are
+        if let Some((v, at, _)) = walks::far(self.n, self.kinds, x).filter(|f| f.1 > 0) {
+            if let Some((V::A(s, 0), c)) = self.vars.get(&v).and_then(|v| Some((v.clone(), if let V::A(s, 0) = v { *self.items.get(s)? } else { return None }))) {
+                let f = self.n.field_at(c, at).ok_or(No::Skip("memory after something"))?;
+                return Ok(P::In(self.thing(&V::A(s, 0))?, format!("f_{}", f.0)));
+            }
+        }
         if let X::Un("*", a) = x {
             if let X::Cast(to, a) = &**a {
                 let (a, more) = match &**a {
@@ -305,6 +316,10 @@ impl Run<'_> {
                         self.thing(&V::A(a.clone(), 0))?;
                     }
                     p
+                }
+                V::A(s, n) if n > 0 && self.items.contains_key(&s) => {
+                    let f = self.n.field_at(self.items[&s], n as u32).ok_or(No::Skip("memory after something"))?;
+                    P::In(self.thing(&V::A(s, 0))?, format!("f_{}", f.0))
                 }
                 v => P::In(self.thing(&v)?, "klass".into()),
             },
@@ -595,8 +610,76 @@ impl Run<'_> {
             X::Call(f, args) => self.call(f, args)?,
         })
     }
+    /// starts walking through a List
+    fn walk(&mut self, l: &V) -> Result<usize, No> {
+        let l = self.thing(l)?;
+        self.said.push(format!("walk {l}"));
+        self.walks.push(0);
+        Ok(self.walks.len() - 1)
+    }
+    /// is there one more?
+    fn next(&mut self, at: usize) -> bool {
+        self.said.push(format!("next {at}"));
+        self.walks[at] += 1;
+        self.walks[at] < 4 && self.roll(&format!("walk#{at} goes on {}", self.walks[at]), 4) > 0
+    }
+    /// the same with everything of it on the stack
+    fn steps(&mut self, w: Walk, v: &str, l: Option<&X>) -> Result<V, No> {
+        let top = walks::place(v).unwrap_or(0);
+        let all: Vec<(String, i64, Option<u32>)> = self.kinds.iter().filter_map(|(k, of)| Some((k.clone(), top - walks::place(k)?, walks::size(of)))).filter(|k| (0..w.size as i64).contains(&k.1)).collect();
+        if let Some(l) = l {
+            let l = self.x(l)?;
+            let at = self.walk(&l)?;
+            for (v, k, _) in all {
+                self.vars.insert(v, V::A(format!("walk#{at} piece {k}"), 0));
+            }
+            return Ok(num(0));
+        }
+        // it has to be all there, a copy that forgot something doesn't work
+        let at = match self.vars.get(v) {
+            Some(V::A(s, 0)) => s.strip_prefix("walk#").and_then(|s| s.strip_suffix(" piece 0")).and_then(|s| s.parse::<usize>().ok()),
+            _ => None,
+        }.ok_or(No::Skip("walks through something else"))?;
+        if w.step == Step::End {
+            return Ok(num(0));
+        }
+        for (v, k, _) in all.iter().filter(|k| k.1 < w.at as i64) {
+            if !matches!(self.vars.get(v), Some(V::A(s, 0)) if *s == format!("walk#{at} piece {k}")) {
+                return Err(No::Skip("walks through something else"));
+            }
+        }
+        let more = self.next(at);
+        let it = format!("walk#{at}@{}", self.walks[at]);
+        for (v, k, size) in all {
+            let k = k - w.at as i64;
+            if !(0..w.each as i64).contains(&k) {
+                continue;
+            }
+            // (int)x of something bigger is its first half
+            let part = w.parts.iter().find(|p| p.0 as i64 == k && Some(p.1) <= size);
+            let class = |l: &str| id(l, "c");
+            let new = match part {
+                _ if !more => num(0),
+                Some(p) => {
+                    let it = part_of(&it, &p.2);
+                    class(&p.3).map(|c| self.items.insert(it.clone(), c));
+                    V::A(it, 0)
+                }
+                None if k == 0 && w.kind.is_some() && (size.is_none() || size >= Some(w.each)) => {
+                    w.kind.as_deref().and_then(class).map(|c| self.items.insert(it.clone(), c));
+                    V::A(it.clone(), 0)
+                }
+                None => V::A(format!("{it} piece {k}"), 0),
+            };
+            self.vars.insert(v, new);
+        }
+        Ok(num(more as i64))
+    }
     fn call(&mut self, f: &X, args: &[X]) -> Result<V, No> {
         let n = name(f).unwrap_or("").to_string();
+        if let (true, Some((w, v, l, _))) = (n.starts_with("generic_"), walks::step(self.n, &X::Call(Box::new(f.clone()), args.to_vec()))) {
+            return self.steps(w, v, l);
+        }
         if n == lists::ADD || n == lists::CLEAR {
             return self.list(&n, args);
         }
@@ -1029,6 +1112,24 @@ impl Run<'_> {
                     }
                 }
             }
+            S::Each(v, X::Call(f, l), b) if name(f) == Some(walks::LIST) => {
+                let l0 = self.x(&l[0])?;
+                let at = self.walk(&l0)?;
+                while self.next(at) {
+                    let p = self.place(v)?;
+                    let it = format!("walk#{at}@{}", self.walks[at]);
+                    if let Some(w) = l.get(1).and_then(name).and_then(|g| self.n.walk(id(g, "gen_")?)) {
+                        w.kind.as_deref().and_then(|k| id(k, "c")).map(|c| self.items.insert(it.clone(), c));
+                        for p in &w.parts {
+                            id(&p.3, "c").map(|c| self.items.insert(part_of(&it, &p.2), c));
+                        }
+                    }
+                    self.store(p, V::A(it, 0))?;
+                    if let Some(r) = self.round(b)? {
+                        return Ok(r);
+                    }
+                }
+            }
             S::Each(v, l, b) => {
                 let l = self.x(l)?;
                 let l = self.thing(&l)?;
@@ -1074,7 +1175,7 @@ type Said = Result<Vec<String>, &'static str>;
 fn run(n: &dyn Names, b: &[S], kinds: &HashMap<String, String>, given: &HashSet<String>, seed: u64) -> (Said, bool) {
     let mut order = vec![];
     loop {
-        let mut r = Run { n, kinds, given, vars: HashMap::new(), mem: HashMap::new(), said: vec![], calls: 0, made: vec![], built: vec![], order: order.clone(), worth: HashMap::new(), steps: 0, seed, has: None, class: false, boxes: HashMap::new() };
+        let mut r = Run { n, kinds, given, vars: HashMap::new(), mem: HashMap::new(), said: vec![], calls: 0, made: vec![], built: vec![], order: order.clone(), worth: HashMap::new(), steps: 0, seed, has: None, class: false, boxes: HashMap::new(), walks: vec![], items: HashMap::new() };
         let end = match r.body(b, 0) {
             Ok(Go::Back(v)) => format!("back {v}"),
             Ok(Go::Jump(_)) => return (Err("a jump into something"), false),

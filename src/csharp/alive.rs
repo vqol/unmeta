@@ -94,8 +94,16 @@ impl Walk<'_> {
 pub fn forget(b: &mut Vec<S>, v: &str, fine: &dyn Fn(&X) -> bool) -> bool {
     let me = X::Name(v.into());
     let mut hidden = false;
-    // then anybody could look at it
-    each(b, &mut |x| hidden |= matches!(x, X::Un("&", a) if first_name(a) == Some(v)));
+    // somebody keeps where it is, so then anybody could look at it. `other(&v)` only looks right there
+    let (mut all, mut there) = (0, 0);
+    let is = |x: &X| matches!(x, X::Un("&", a) if first_name(a) == Some(v));
+    each(b, &mut |x| {
+        all += is(x) as usize;
+        if let X::Call(_, args) = x {
+            there += args.iter().filter(|a| is(bare_all(a))).count();
+        }
+    });
+    hidden |= all != there;
     if hidden {
         return false;
     }

@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 mod alive;
+mod walks;
 mod calls;
 mod handles;
 mod lists;
@@ -91,6 +92,10 @@ pub trait Names {
     fn comes_from(&self, a: u32, b: u32) -> bool;
     /// the field that's that far into one of these, and how many bytes it has. None when there's not exactly one
     fn field_at(&self, class: u32, at: u32) -> Option<(u32, u32)>;
+    /// how many bytes one of these has
+    fn how_big(&self, _class: u32) -> Option<u32> {
+        None
+    }
     /// the static field right where a class's statics start
     fn first_static(&self, _class: u32) -> Option<u32> {
         None
@@ -122,6 +127,10 @@ pub trait Names {
     fn list(&self) -> Option<[u32; 3]> {
         None
     }
+    /// gen_5 is a step of walking through a List, a Dictionary..: which one, and what that keeps where
+    fn walk(&self, _: u32) -> Option<Walk> {
+        None
+    }
     /// comes right from object, and `new Thing()` works without anything in there
     fn empty_new(&self, class: u32) -> Option<bool>;
     /// the one that everything comes from
@@ -150,6 +159,27 @@ pub struct Method {
     pub event: Option<(String, bool)>,
     /// List<int>, when its class has <T>s
     pub of: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Step {
+    Start,
+    Next,
+    End,
+}
+
+/// `foreach` over a List: the struct that remembers how far it is
+#[derive(Clone, PartialEq, Debug)]
+pub struct Walk {
+    pub step: Step,
+    /// how big, and where in there it keeps the one it's at
+    pub size: u32,
+    pub at: u32,
+    /// how big that one is, and what it is as a letter. None = a key and a value
+    pub each: u32,
+    pub kind: Option<String>,
+    /// what's in that one if it's a struct: (where, how big, its name, letter)
+    pub parts: Vec<(u32, u32, String, String)>,
 }
 
 impl Method {
@@ -1045,6 +1075,7 @@ impl Work<'_> {
             b.retain(|s| !set_up(s));
         });
         own(b);
+        self.walks(b);
         change(b, &mut simpler);
         self.little_ones(b);
         self.always_there(b);
@@ -1998,6 +2029,9 @@ impl Work<'_> {
             let start = match &self.kinds[v][..] {
                 // it goes into some method, so that one's name for it fits
                 _ if v.starts_with("p_") => id(v, "p_").and_then(|i| self.n.param(i)).map_or("num".into(), |p| p.0),
+                _ if v.starts_with("walk_") && v.ends_with("Key") => "key".into(),
+                _ if v.starts_with("walk_") && v.ends_with("Value") => "value".into(),
+                "var" => "pair".into(),
                 "bool" => "flag".into(),
                 "float" | "double" => "value".into(),
                 "STR*" => "text".into(),
@@ -2026,6 +2060,7 @@ impl Work<'_> {
         let base = k.trim_end_matches('*');
         let s = match (base, k.len() - base.len()) {
             ("STR", 1) => Some("string".into()),
+            ("var", 0) => Some("var".into()),
             ("void", 1) => Some("object".into()),
             ("longlong", 0) => Some("long".into()),
             ("ulonglong", 0) => Some("ulong".into()),
@@ -2149,6 +2184,7 @@ impl Work<'_> {
             S::Each(v, l, b) => {
                 let me = name(v).unwrap_or("?").to_string();
                 let kind = self.kinds.get(&me).cloned().unwrap_or_default();
+                let l = walks::list(l);
                 let (kind, l) = (self.spell(&kind), self.x(l, 13, names));
                 let _ = writeln!(out, "{pad}foreach ({kind} {} in {l}) {{", names.get(&me).unwrap_or(&me));
                 let mut known = known.clone();
@@ -2371,7 +2407,9 @@ impl Work<'_> {
             }
             X::Dot(a, f) => {
                 let Some((n, _, owner, fixed)) = id(f, "f_").and_then(|i| self.n.field(i)) else {
-                    if f != "Length" && f != "Count" {
+                    // the key and the value of a pair
+                    let pair = self.kind(a).as_deref() == Some("var");
+                    if f != "Length" && f != "Count" && !pair {
                         self.odd("leftovers from the machine code");
                     }
                     return format!("{}.{f}", self.x(a, TOP, names));

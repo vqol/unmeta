@@ -270,6 +270,69 @@ impl csharp::Names for Linked<'_> {
         }
         Some((out, *g.code.get(&i)?))
     }
+    fn how_big(&self, class: u32) -> Option<u32> {
+        let t = self.types.as_ref()?;
+        let [open] = self.s.row("typeDefinitions", class, ["container"])?;
+        follow(self.b, t.sizes + class as u64 * 8).filter(|p| open == NONE && p + 4 <= self.b.len() as u64).map(|p| u32at(self.b, p as usize)).filter(|s| (16..=1 << 20).contains(s))
+    }
+    fn walk(&self, i: u32) -> Option<csharp::Walk> {
+        let t = self.types.as_ref()?;
+        let [m, of, _] = self.spec(i)?;
+        let [name, owner, back, takes, flags] = self.s.row("methods", m, ["name", "owner", "return", "paramCount", "flags"])?;
+        let put = self.inst(of);
+        let (step, d, args) = match &self.s.string(name)[..] {
+            "GetEnumerator" => {
+                let at = self.type_place(back).filter(|at| u32at(self.b, *at as usize + 8) >> 16 & 0xff == 0x15)?;
+                (csharp::Step::Start, self.def_of(t, at)?, self.args(at, &put)?)
+            }
+            "MoveNext" => (csharp::Step::Next, owner, put),
+            "Dispose" => (csharp::Step::End, owner, put),
+            _ => return None,
+        };
+        let [bits, first, n] = self.s.row("typeDefinitions", d, ["bits", "fields", "fieldCount"])?;
+        // c#'s own ones. one a game made could do anything in there
+        let own = |d: u32, end: &str| self.type_name(d).strip_prefix("System.Collections.Generic.").is_some_and(|n| n.contains(end));
+        if takes != 0 || flags & 0x10 != 0 || bits & 1 == 0 || !own(d, "Enumerator") {
+            return None;
+        }
+        // same as filled_in: one wrong one and nobody gets told anything
+        if !*self.lays.get_or_init(|| matches!(self.lays(), (1.., 0))) {
+            return None;
+        }
+        let (all, size, _) = self.laid(d, &args, 0)?;
+        let now = ["current", "currentValue", "currentKey", "currentElement"];
+        let mut now = (first..first.checked_add(n)?).filter(|f| self.s.row("fields", *f, ["name"]).is_some_and(|r| now.contains(&self.s.string(r[0]).trim_start_matches('_'))));
+        let f = now.next().filter(|_| now.next().is_none())?;
+        let (at, of, _) = *all.iter().find(|x| x.2 == f)?;
+        let filled = [args.clone(), vec![]];
+        let letter = |at: u64, put: &[Vec<u64>; 2]| Some(self.letter_in(at, 0, Some(put), true)).filter(|l| !l.contains('?'));
+        let mut out = csharp::Walk { step, size, at, each: self.room(of, &args, 0)?.0, kind: letter(of, &filled), parts: vec![] };
+        // the T can be a struct itself
+        let real = match u32at(self.b, of as usize + 8) >> 16 & 0xff {
+            0x13 => *args.get(self.s.row("genericParameters", u64at(self.b, of as usize) as u32, ["num"])?[0] as usize)?,
+            _ => of,
+        };
+        if out.kind.is_none() || out.kind.as_ref().is_some_and(|k| k.starts_with('s')) {
+            let k = self.def_of(t, real)?;
+            let pair = out.kind.is_none();
+            if pair && !own(k, "KeyValuePair<") {
+                return None;
+            }
+            let with = if pair { self.args(real, &args)? } else { vec![] };
+            for (o, of, f) in self.laid(k, &with, 0)?.0 {
+                let name = match &self.s.string(self.s.row("fields", f, ["name"])?[0])[..] {
+                    "key" if pair => "Key".into(),
+                    "value" if pair => "Value".into(),
+                    _ if pair => return None,
+                    _ => format!("f_{f}"),
+                };
+                // a struct in a struct can still be there as long as nobody looks at it
+                let Some(l) = letter(of, &[with.clone(), vec![]]) else { continue };
+                out.parts.push((o, self.room(of, &with, 0)?.0, name, l));
+            }
+        }
+        Some(out)
+    }
     fn slot(&self, class: &str, slot: u32) -> Option<String> {
         let t = self.types.as_ref()?;
         let (k, n) = class.split_once('_')?;
