@@ -879,7 +879,7 @@ impl Linked<'_> {
         for m in methods.iter().copied() {
             let Some([name, back, p0, pn, flags, container]) = s.row("methods", m, ["name", "return", "params", "paramCount", "flags", "container"]) else { break };
             let args: Vec<String> = (0..pn).map_while(|k| s.row("parameters", p0.checked_add(k)?, ["name", "type"])).map(|p| format!("{} {}", say(self.type_at(p[1])), s.string(p[0]))).collect();
-            let kind = if flags & 0x10 != 0 { "static " } else if what != "interface" && flags & 0x400 != 0 { "abstract " } else if flags & 0x140 == 0x140 { "virtual " } else if flags & 0x40 != 0 { "override " } else { "" };
+            let kind = if flags & 0x2010 == 0x2010 { "static extern " } else if flags & 0x10 != 0 { "static " } else if what != "interface" && flags & 0x400 != 0 { "abstract " } else if flags & 0x140 == 0x140 { "virtual " } else if flags & 0x40 != 0 { "override " } else { "" };
             let at = self.methods[m as usize].map_or("no code".into(), |a| format!("{a:#x}"));
             let name = s.string(name);
             let mut head = format!("    {}{kind}{} {name}{}({})", access(flags & 7, false), say(self.type_at(back)), self.generics(container), args.join(", "));
@@ -921,6 +921,7 @@ impl Linked<'_> {
             }
             let _ = match code.get(&m) {
                 None => writeln!(out, "{head}; // {at}"),
+                Some(Code { outside: Some(from), .. }) => writeln!(out, "\n    {from}\n{head}; // {at}"),
                 Some(c) => writeln!(out, "\n{head}{} // {at}\n    {{\n{}    }}", c.base.as_ref().map_or(String::new(), |b| format!(" : {b}")), indent(&c.body, 8)),
             };
         }
@@ -961,10 +962,15 @@ impl Linked<'_> {
                     if self.methods.get(m as usize).copied().flatten().is_none() {
                         continue;
                     }
+                    // 0x2000 = only the name is in here, il2cpp wrote the code that looks for it
+                    if let (true, Some(from)) = (self.s.row("methods", m, ["flags"]).is_some_and(|f| f[0] & 0x2000 != 0), c.get(&m).and_then(|c| self.outside(c, m))) {
+                        code.insert(m, Code { all: true, body: String::new(), base: None, starts: vec![], outside: Some(from) });
+                        continue;
+                    }
                     let done = c.get(&m).and_then(|c| csharp::translate(c, i, self));
                     code.insert(m, match done {
-                        Some(d) => Code { all: d.odd.is_empty(), body: if d.odd.is_empty() { d.body } else { format!("// not all c# yet: {}\n{}", d.odd.join(", "), d.body) }, base: d.base, starts: d.starts },
-                        None => Code { all: false, body: "// couldn't get this one\n".into(), base: None, starts: vec![] },
+                        Some(d) => Code { all: d.odd.is_empty(), body: if d.odd.is_empty() { d.body } else { format!("// not all c# yet: {}\n{}", d.odd.join(", "), d.body) }, base: d.base, starts: d.starts, outside: None },
+                        None => Code { all: false, body: "// couldn't get this one\n".into(), base: None, starts: vec![], outside: None },
                     });
                 }
                 // `int health = 100;` ends up in every constructor. when they don't agree it was something else
@@ -995,6 +1001,60 @@ impl Linked<'_> {
             }
         }
         (out, n.get())
+    }
+
+    /// which lib a method is in and what it's called in there. il2cpp puts both in a struct: a text, how long it is, another one, and then
+    /// how to call it. this only believes it when all of that is there
+    fn outside(&self, c: &str, m: u32) -> Option<String> {
+        // ghidra starts counting there
+        const BASE: usize = 0x10_0000;
+        let hex = |s: &str| usize::from_str_radix(s, 16).ok();
+        let num = |s: &str| if let Some(h) = s.strip_prefix("0x") { hex(h) } else { s.parse().ok() };
+        // its name says where it is, counted from the end
+        let place = |v: &str| hex(v.split_once("Stack_")?.1);
+        let mut puts = HashMap::new();
+        for (to, x) in c.lines().filter_map(|l| l.trim().strip_suffix(';')?.split_once(" = ")) {
+            if let Some(at) = place(to) {
+                if puts.insert(at, x).is_some() {
+                    return None;
+                }
+            }
+        }
+        let mut all = c.match_indices("(&").filter_map(|(i, _)| place(c[i + 2..].split([',', ')']).next()?));
+        let start = all.next().filter(|_| all.next().is_none())?;
+        let part = |at: usize| puts.get(&start.checked_sub(at)?).copied();
+        let text = |at: usize| {
+            let from = hex(part(at)?.strip_prefix('&')?.rsplit_once('_')?.1)?.checked_sub(BASE)?;
+            let n = num(part(at + 8)?).filter(|n| (1..1000).contains(n))?;
+            let b = self.b.get(from..from.checked_add(n + 1)?)?;
+            // it ends right there, and it's something you can write down
+            let s = std::str::from_utf8(&b[..n]).ok().filter(|s| b[n] == 0 && s.bytes().all(|c| (32..127).contains(&c) && c != b'"' && c != b'\\'))?;
+            Some(s.to_string())
+        };
+        let (lib, name) = (text(0)?, text(16)?);
+        // two small numbers that got put there as one, when the second one isn't on its own
+        let both = num(part(32)?)?;
+        let (call, set) = match part(36) {
+            Some(b) => (both, num(b)?),
+            None => (both & 0xffff_ffff, both >> 32),
+        };
+        let mut from = format!("[DllImport(\"{lib}\"");
+        if name != self.s.string(self.s.row("methods", m, ["name"])?[0]) {
+            let _ = write!(from, ", EntryPoint = \"{name}\"");
+        }
+        match call {
+            0 => {}
+            1 => from.push_str(", CallingConvention = CallingConvention.Cdecl"),
+            2 => from.push_str(", CallingConvention = CallingConvention.StdCall"),
+            _ => return None,
+        }
+        match set {
+            // that's what it is when nobody says
+            0 | 2 => {}
+            1 => from.push_str(", CharSet = CharSet.Unicode"),
+            _ => return None,
+        }
+        Some(from + ")]")
     }
 
     /// what ghidra has to know, see unmeta_ghidra.java. every type is a letter: c12 = an object of class 12, s12 = struct 12, a5 = int[]
@@ -2044,6 +2104,8 @@ struct Code {
     body: String,
     base: Option<String>,
     starts: Vec<(u32, String)>,
+    /// `[DllImport("sounds")]`, for one that's in another lib
+    outside: Option<String>,
 }
 
 fn indent(b: &str, by: usize) -> String {
