@@ -191,6 +191,8 @@ checksum fits or all of it reads right, everything else stays locked and it tell
 - a **made-up protection** built to share nothing with that game, across 3 compiler settings → byte-exact
 - **16 more made-up loaders** → byte-exact. files read with open/read/mmap/stdio/AAsset, packed
   relocs, names hidden by constructors, hardware aes, rc4, decrypting into new buffers, and more
+- **a made-up app whose lib needs java**, 6 ways → byte-exact. java opens the file, java calls the loader, java hands over the key or gets asked for it. the
+  key can be a text, a field, or get mixed together by the app's own java code first. no real one yet
 - **18 common ciphers** → byte-exact. aes, zlib + xor, on another thread, add/sub, bit flips, lookup tables, xtea, xxtea, chacha20, chained bytes, reversed,
   shuffled pages, packed + xor, two on top of each other. when the smart guesses fail it tries every function
 
