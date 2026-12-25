@@ -900,26 +900,7 @@ pub fn unread(b: &mut Vec<S>, all: &HashSet<String>) {
                 continue;
             }
             // something else goes in there before anybody looks
-            lists(b, &mut |b| {
-                let mut i = 0;
-                while i < b.len() {
-                    i += 1;
-                    if !sets(&b[i - 1], &me).is_some_and(quiet) {
-                        continue;
-                    }
-                    let over = b[i..].iter().find_map(|s| match s {
-                        s if sets(s, &me).is_some_and(|to| uses(&[S::Do(to.clone())], &me) == 0) => Some(true),
-                        s if uses(std::slice::from_ref(s), &me) > 0 || jumps(std::slice::from_ref(s)) => Some(false),
-                        S::Return(_) => Some(true),
-                        s if stops(s) => Some(true),
-                        _ => None,
-                    });
-                    if over == Some(true) {
-                        i -= 1;
-                        b.remove(i);
-                    }
-                }
-            });
+            alive::forget(b, v, &quiet);
         }
         if all.iter().map(|v| uses(b, &X::Name(v.to_string()))).sum::<usize>() == before {
             return;

@@ -750,7 +750,7 @@ fn stored_code() {
     // a `long *` that's only ever one kind of thing
     let (s, clean) = say("l = (long *)o; if (l == (long *)0x0) { return 1; } return m_7((T_30 *)l,2,0);");
     assert!(clean && s.contains("type30.Method7(2)") && !s.contains("long"), "{clean} {s}");
-    for c in ["l = (long *)o; return *l;", "l = (long *)o; l = (long *)d; return m_7((T_30 *)l,2,0);", "l = (long *)o; return m_7((T_30 *)(l + 1),2,0);"] {
+    for c in ["l = (long *)o; return *l;", "l = (long *)o; p_4 = m_7((T_30 *)l,2,0); l = (long *)d; return m_7((T_30 *)l,p_4,0);", "l = (long *)o; return m_7((T_30 *)(l + 1),2,0);"] {
         let (s, clean) = say(c);
         assert!(!clean, "{s}");
     }
@@ -944,4 +944,29 @@ fn a_whole_struct() {
         let s = say(body);
         assert!(s.contains(".field160 = "), "{s}");
     }
+}
+
+#[test]
+fn wanted_or_not() {
+    // n = 1 has to go only when nobody can still see it
+    for (goes, c) in [
+        (true, "n = 1; n = 2; return n;"), (false, "n = 1; if (p_4 == 3) { n = 2; } return n;"), (true, "n = 1; if (p_4 == 3) { n = 2; } else { n = 3; } return n;"),
+        (true, "n = 1; if (p_4 == 3) { return 5; } n = 2; return n;"), (false, "n = 1; if (p_4 == 3) { return n; } n = 2; return n;"),
+        (false, "n = 1; while (p_4 < 9) { p_4 = p_4 + 1; n = 2; } return n;"), (false, "k = 0; do { p_4 = p_4 + k; k = n; n = 1; } while (p_4 < 9); return 0;"),
+        (true, "do { n = 1; if (p_4 == 3) { break; } n = 2; p_4 = p_4 + n; } while (p_4 < 9); return 0;"), (false, "do { n = 1; if (p_4 == 3) { break; } n = 2; p_4 = p_4 + n; } while (p_4 < 9); return n;"),
+        (true, "while (true) { n = 1; if (p_4 == 3) { return 0; } n = 2; p_4 = p_4 + n; }"), (false, "n = 1; goto a; b: return n; a: if (p_4 == 3) { goto b; } n = 2; goto b;"),
+        (false, "switch (p_4) { case 1: n = 1; break; case 2: n = 3; } return n;"), (true, "switch (p_4) { case 1: n = 1; default: n = 3; } return n;"),
+        (false, "n = 1; m_81(&n,0); n = 2; return n;"),
+    ] {
+        let (mut b, ..) = read(&format!("int m_1(int p_4,void *method)\n{{\n  int n;\n  int k;\n{c}\n}}\n")).unwrap();
+        let had = lines(&b);
+        alive::forget(&mut b, "n", &|x| *x == X::Num("1".into()));
+        assert_eq!(lines(&b) != had, goes, "{c}");
+    }
+}
+
+fn lines(b: &[S]) -> usize {
+    let mut n = 0;
+    lists_ref(b, &mut |_| n += 1);
+    n
 }

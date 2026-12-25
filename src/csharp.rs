@@ -3,6 +3,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
+mod alive;
 mod calls;
 mod handles;
 mod lists;
@@ -1070,6 +1071,7 @@ impl Work<'_> {
                 i += 1;
             }
         });
+        self.unread(b);
         self.fits(b);
         change(b, &mut simpler);
         self.loops(b, false);
@@ -1172,6 +1174,10 @@ impl Work<'_> {
                 gone |= dead;
                 !dead
             }));
+            // or something else goes in there first
+            for v in set.keys().filter(|v| self.kinds.contains_key(*v) && !self.given.contains(*v) && !v.contains("Stack_")) {
+                gone |= alive::forget(b, v, &harmless);
+            }
             if !gone {
                 return;
             }
