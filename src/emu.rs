@@ -194,6 +194,9 @@ impl State {
     fn saw_write(&mut self, at: u64, n: u64) {
         let Some(off) = self.read_at else { return };
         self.wrote = true;
+        if at.checked_add(n).is_none() {
+            return;
+        }
         if let Some(i) = self.streams.iter().position(|s| at.wrapping_sub(s.dst) <= s.len) {
             let s = &mut self.streams[i];
             s.len = s.len.max(at + n - s.dst);
@@ -504,6 +507,10 @@ fn zlib_import(uc: &mut Unicorn<State>, name: &str, [a, b, c, d]: [u64; 4]) -> O
 
 /// call before writing file bytes from off to dst
 fn track(uc: &mut Unicorn<State>, dst: u64, off: u64, len: u64, soft: bool) {
+    // a broken game copies to anywhere, also past the last address there is
+    if dst.checked_add(len).is_none() || off.checked_add(len).is_none() {
+        return;
+    }
     let cs = &uc.get_data().copies;
     // temp buffers get reused, grab what's in there first
     let hit = |c: &Copy| c.old.is_none() && c.dst < dst + len && dst < c.dst + c.len;
