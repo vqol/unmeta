@@ -792,9 +792,7 @@ impl Run<'_> {
         if let (true, Some(m)) = (n.starts_with("inv_"), calls::virt(self.n, &n)) {
             let all = args[..args.len() - 1].iter().map(|a| self.x(a)).collect::<Result<Vec<_>, _>>()?;
             self.thing(&all[0])?;
-            let dot = |i: &usize| matches!(&m.kinds[*i][..], "f" | "d");
-            let order: Vec<usize> = (0..m.takes).filter(dot).chain((0..m.takes).filter(|i| !dot(i))).collect();
-            let sorted: Vec<V> = [0].into_iter().chain(order.into_iter().map(|i| i + 1)).map(|i| all[i].clone()).collect();
+            let sorted = calls::dots_first(&m.kinds, &all);
             return Ok(self.ran("invoke", &sorted));
         }
         if let (Some(d), Some((_, first, last))) = (calls::stored(self.n, f), self.n.delegate()) {
@@ -818,15 +816,20 @@ impl Run<'_> {
                 return Err(No::Skip("not what it takes"));
             }
             let of = self.thing(&all[0])?;
+            let all = calls::dots_first(&m.kinds, &all);
             return Ok(self.over_there(if list { format!("list {owner}") } else { "class".into() }, slot as i64, of, &all));
         }
         if let (true, [_, .., last]) = (n.is_empty(), args) {
             let to = say(&self.x(f)?);
             if let Some((how, slot, of)) = self.way(&to, ".klass.klass", 0) {
                 let last = say(&self.x(last)?);
-                if self.way(&last, ".klass", 8) == Some((how.clone(), slot, of.clone())) {
-                    let all = args[..args.len() - 1].iter().map(|a| self.x(a)).collect::<Result<Vec<_>, _>>()?;
-                    if all.first().map(say) == Some(of.clone()) {
+                let there = self.way(&last, ".klass", 8) == Some((how.clone(), slot, of.clone()));
+                // ghidra leaves that one out sometimes
+                if there || how.starts_with("list ") {
+                    let mut all = args[..args.len() - there as usize].iter().map(|a| self.x(a)).collect::<Result<Vec<_>, _>>()?;
+                    // after the numbers with a dot
+                    if let Some(at) = all.iter().position(|a| say(a) == of) {
+                        all[..=at].rotate_right(1);
                         return Ok(self.over_there(how, slot, of, &all));
                     }
                 }

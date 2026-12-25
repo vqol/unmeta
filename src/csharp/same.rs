@@ -77,6 +77,13 @@ impl Names for Fake {
             let takes = (i != 84) as usize;
             return Some(Method { name: format!("Method{i}"), owner: 40, fixed: i != 84, takes, kinds: vec![kinds.into(); takes], ways: vec![ways; takes], back: "5".into(), open: false, prop: None, event: None, of: None });
         }
+        // one an interface has
+        if i == 86 {
+            return Some(Method { name: "Method86".into(), owner: 35, fixed: false, takes: 1, kinds: vec!["5".into()], ways: vec![None], back: "5".into(), open: false, prop: None, event: None, of: None });
+        }
+        if i == 87 {
+            return Some(Method { name: "Method87".into(), owner: 35, fixed: false, takes: 2, kinds: vec!["5".into(), "f".into()], ways: vec![None; 2], back: "5".into(), open: false, prop: None, event: None, of: None });
+        }
         Some(Method { name: format!("Method{i}"), owner: 30, fixed: false, takes: 1, kinds: vec![], ways: vec![], back: "5".into(), open: false, prop: None, event: None, of: None })
     }
     fn generic(&self, i: u32) -> Option<(Method, u64)> {
@@ -150,8 +157,8 @@ impl Names for Fake {
     fn comes_from(&self, a: u32, b: u32) -> bool {
         a == 33 && (b == 42 || b == 43)
     }
-    fn slot(&self, _: &str, _: u32) -> Option<String> {
-        None
+    fn slot(&self, class: &str, slot: u32) -> Option<String> {
+        (class == "T_35" && matches!(slot, 2 | 3)).then(|| format!("v_{}", 84 + slot))
     }
     fn first_slot(&self) -> Option<u64> {
         None
@@ -998,4 +1005,29 @@ fn short_way_out() {
     let say = |body: &str| translate(&format!("int m_5(T_33 *this,int x,void *method)\n{{\n  int k;\n  int n;\n{body}\n}}\n"), 33, &Fake).expect("can't read that").body;
     let s = say("if (x != 1) { for (k = 0; k < x; k = k + 1) { n = m_7(this,k,0); if (n == 3) { m_8(this,1,0); goto end; } } m_8(this,2,0); m_9(this,k,0); end: m_10(this,3,0); } return x;");
     assert!(!s.contains("goto") && s.matches("Method10(3)").count() == 2 && s.matches("return num;").count() == 2, "{s}");
+}
+
+/// a call through an interface: look it up, and then a few other lines before it gets called
+#[test]
+fn looked_up() {
+    let at = |slot: u32, rest: &str| {
+        let find = "h = *(long *)p; n = (ulong)*(ushort *)(h + 0x12e); if (n != 0) { q = (int *)(*(long *)(h + 0xb0) + 8); do { if (*(K_35 **)(q + -2) == cls_35) { r = (code **)(h + (long)*q * 0x10 + 0x158); goto got; } n = n - 1; q = q + 4; } while (n != 0); } r = (code **)func_0x1234(p,cls_35,SLOT); got:".replace("SLOT", &slot.to_string());
+        translate(&format!("int m_5(T_33 *this,T_35 *p,int x,void *method)\n{{\n  long h;\n  ulong n;\n  int *q;\n  code **r;\n  code *c;\n  void *o;\n  int k;\n{find} {rest}\n}}\n"), 33, &Fake).expect("can't read that").body.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let say = |rest: &str| at(2, rest);
+    for rest in ["k = (**r)(p,x,r[1]); return k;", "c = *r; o = r[1]; k = (*c)(p,x,o); return k;", "o = r[1]; k = (**r)(p,x,o); return k;", "method = r[1]; k = (**r)(p,x,method); return k;", "k = (**r)(p,x); return k;", "o = r[1]; k = (**r)(p,x,o); k = m_9(this,k,o); return k;"] {
+        let s = say(rest);
+        assert!(s.contains(".Method86(") && !s.contains("*"), "{rest}: {s}");
+    }
+    // Method87(int, float): the float comes first
+    let s = at(3, "k = (**r)(1.5,p,x,r[1]); return k;");
+    assert!(s.contains(".Method87(num, 1.5") || s.contains(".Method87(num2, 1.5"), "{s}");
+    // something else in between stays, and still happens before
+    let s = say("k = x + 1; k = (**r)(p,k,r[1]); return k;");
+    assert!(s.contains(".Method86(") && s.contains("+ 1") && !s.contains("*"), "{s}");
+    // somebody wants it later, it's called on something else, or a call comes first
+    for rest in ["o = r[1]; k = (**r)(p,x,o); m_9(this,o,0); return k;", "p = 0; k = (**r)(p,x,r[1]); return k;", "k = m_7(this,x,0); k = (**r)(p,k,r[1]); return k;", "o = r[2]; k = (**r)(p,x,o); return k;", "k = (**r)(p); return k;", "k = (**r)(p,x,x,x); return k;", "k = (**r)(x,p,r[1]); return k;"] {
+        let s = say(rest);
+        assert!(s.contains("(*(") || s.contains("**"), "{rest}: {s}");
+    }
 }

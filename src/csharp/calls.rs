@@ -298,7 +298,19 @@ impl Work<'_> {
 
     /// it goes through the list of interfaces its class has, and asks a helper when it's not in there. what comes out is the same
     pub(super) fn interfaces(&self, b: &mut Vec<S>) {
+        let mut new = b.clone();
+        // a variable that kept half of what it found could still be wanted somewhere. then that can't go
+        *b = if self.look_up(&mut new, true) { new } else {
+            self.look_up(b, false);
+            return;
+        };
+    }
+    /// between = ghidra put a few other lines between the search and the call
+    fn look_up(&self, b: &mut Vec<S>, between: bool) -> bool {
+        const GONE: &str = "found before";
+        let mut halves: HashSet<String> = HashSet::new();
         let mut gone: HashSet<String> = HashSet::new();
+        let why = |w: &str| if cfg!(test) && std::env::var("UNMETA_IFACES").is_ok() { eprintln!("iface: {w} m_{}", self.me.unwrap_or(0)) };
         lists(b, &mut |b| {
             let mut i = 0;
             while i + 1 < b.len() {
@@ -333,44 +345,88 @@ impl Work<'_> {
                         out += matches!(s, S::Goto(_) | S::Return(_) | S::Break | S::Continue | S::Label(_)) as usize;
                     });
                     if calls || !asks || there != 1 || out != 1 || !no.is_empty() || yes.is_empty() || mine.iter().any(|v| self.given.contains(v)) {
-                        continue;
+                        why("odd search"); continue;
                     }
                     from = i - 2;
                     to = i + 1;
                 }
                 // (*r[0])(x, 5, r[1]) has to be in the next line
-                let Some(next) = b.get(to) else { continue };
+                let (mut at, mut code, mut last) = (to, None, None);
+                while let (true, Some(S::Do(X::Bin("=", v, x)))) = (between, b.get(at)) {
+                    let mine = |x: &X| uses(&[S::Do(x.clone())], v) > 0;
+                    if name(v).is_none() || **v == r || mine(&of) {
+                        break;
+                    }
+                    match bare_all(x) {
+                        X::Un("*", a) if **a == r && code.is_none() => code = Some((**v).clone()),
+                        X::At(a, n) if **a == r && last.is_none() && matches!(&**n, X::Num(n) if n == "1") => last = Some((**v).clone()),
+                        x if quiet(x) && uses(&[S::Do(x.clone())], &r) == 0 && code.as_ref() != Some(&**v) && last.as_ref() != Some(&**v) => {}
+                        _ => break,
+                    }
+                    at += 1;
+                }
+                let Some(next) = b.get(at) else { why("nothing after"); continue };
                 let mut hit = None;
                 let mut also = 0;
-                let mut look = |x: &X| if let X::Call(f, args) = x {
-                    let first = matches!(&**f, X::Un("*", a) if matches!(bare_all(a), X::Un("*", a) if *bare_all(a) == r));
-                    let last = args.last().is_some_and(|a| matches!(bare_all(a), X::At(a, n) if **a == r && matches!(&**n, X::Num(n) if n == "1")));
-                    if first && last && args.len() >= 2 && *bare_all(&args[0]) == of {
+                // numbers with a dot have registers of their own, so those come first
+                let method = self.n.slot(kind.strip_suffix('*').unwrap_or(""), slot as u32).and_then(|n| Some((virt(self.n, &n)?, n))).filter(|(m, _)| {
+                    let odd = |l: &String| l.starts_with(['?', 's', 'v']);
+                    slot <= u32::MAX as u64 && !m.fixed && m.kinds.len() == m.takes && !m.kinds.iter().any(odd) && !m.back.starts_with(['?', 's'])
+                });
+                let is_dot = |l: &String| l == "f" || l == "d";
+                let dots = method.as_ref().map_or(0, |m| m.0.kinds.iter().filter(|k| is_dot(k)).count());
+                let is_first = |f: &X| matches!(f, X::Un("*", a) if matches!(bare_all(a), X::Un("*", a) if *bare_all(a) == r) || code.as_ref() == Some(bare_all(a)));
+                let is_last = |args: &[X]| args.last().is_some_and(|a| matches!(bare_all(a), X::At(a, n) if **a == r && matches!(&**n, X::Num(n) if n == "1")) || last.as_ref() == Some(bare_all(a)));
+                let mut reads_last = last.is_some();
+                let mut look = |x: &X| if let (X::Call(f, args), Some((m, n))) = (x, &method) {
+                    // the last one is only there for il2cpp, ghidra leaves it out sometimes
+                    let there = is_last(args);
+                    if is_first(f) && args.len() == m.takes + 1 + there as usize && *bare_all(&args[dots]) == of {
                         also += 1;
-                        hit = self.in_slot(&kind, slot, args.len() - 2);
+                        reads_last |= there;
+                        hit = Some(n.clone());
                     }
                 };
                 match next {
                     S::Do(x) | S::If(x, ..) | S::Return(Some(x)) => each_x(x, &mut look),
-                    _ => continue,
+                    _ => { why("no call"); continue }
                 }
-                let (Some(n), 1) = (hit, also) else { continue };
-                if uses(std::slice::from_ref(next), &r) != 2 {
+                let (Some(n), 1) = (hit.clone(), also) else { why(if method.is_some() { "another call" } else { "no method" }); continue };
+                if uses(&b[to..=at], &r) != 1 + reads_last as usize {
+                    why("used more");
                     continue;
                 }
+                let Some((m, _)) = &method else { continue };
                 let new = |x: &mut X| if let X::Call(f, args) = x {
-                    if args.last().is_some_and(|a| matches!(bare_all(a), X::At(a, _) if **a == r)) {
+                    if is_first(f) {
                         **f = X::Name(n.clone());
-                        *args.last_mut().unwrap() = X::Num("0".into());
-                        // it only does that when it isn't one already
-                        if self.class_kind(&args[0]).as_ref() != Some(&kind) {
-                            args[0] = X::Cast(kind.clone(), Box::new(bare_all(&args[0]).clone()));
+                        if is_last(args) {
+                            args.pop();
                         }
+                        let mut rest = args.split_off(dots);
+                        let mut out = vec![rest.remove(0)];
+                        let (mut first, mut rest) = (args.drain(..), rest.into_iter());
+                        out.extend(m.kinds.iter().filter_map(|k| if is_dot(k) { first.next() } else { rest.next() }));
+                        drop(first);
+                        out.push(X::Num("0".into()));
+                        // it only does that when it isn't one already
+                        if self.class_kind(&out[0]).as_ref() != Some(&kind) {
+                            out[0] = X::Cast(kind.clone(), Box::new(bare_all(&out[0]).clone()));
+                        }
+                        *args = out;
                     }
                 };
-                match &mut b[to] {
+                match &mut b[at] {
                     S::Do(x) | S::If(x, ..) | S::Return(Some(x)) => change_x(x, &mut { new }),
                     _ => {}
+                }
+                for s in &mut b[to..at] {
+                    if let S::Do(X::Bin("=", v, x)) = s {
+                        if code.as_ref() == Some(&**v) || last.as_ref() == Some(&**v) {
+                            **x = X::Name(GONE.into());
+                            halves.extend(name(v).map(String::from));
+                        }
+                    }
                 }
                 b.drain(from..to);
                 gone.extend(mine);
@@ -378,7 +434,23 @@ impl Work<'_> {
                 i = from;
             }
         });
-        unread(b, &gone);
+        // every method gets one more than it takes, and only il2cpp looks at that one. whatever is still in x3 looks like it to ghidra
+        change(b, &mut |x| if let X::Call(f, args) = x {
+            if args.last().and_then(|a| name(bare_all(a))).is_some_and(|a| halves.contains(a)) && name(f).is_some_and(|f| f.starts_with("m_")) {
+                if who(self.n, f, args).is_some_and(|m| args.len() == m.takes + !m.fixed as usize + 1) {
+                    *args.last_mut().unwrap() = X::Num("0".into());
+                }
+            }
+        });
+        for v in &halves {
+            alive::forget(b, v, &|x| name(x) == Some(GONE));
+        }
+        let mut left = false;
+        each(b, &mut |x| left |= name(x) == Some(GONE));
+        if !left {
+            unread(b, &gone);
+        }
+        !left
     }
 
     /// `x is a Thing? if not, throw` is `(Thing)x`
@@ -916,6 +988,14 @@ pub fn stored<'a>(n: &dyn Names, f: &'a X) -> Option<&'a X> {
         X::Dot(d, f) if id(f, "f_").is_some_and(|f| n.delegate().is_some_and(|d| d.0 == f)) => Some(d),
         _ => None,
     }
+}
+
+/// how the machine code hands them over: the object, the numbers with a dot, then the others
+#[cfg(test)]
+pub fn dots_first<T: Clone>(kinds: &[String], all: &[T]) -> Vec<T> {
+    let dot = |i: &usize| matches!(kinds.get(*i).map(|k| &k[..]), Some("f" | "d"));
+    let n = all.len().saturating_sub(1);
+    all.iter().take(1).chain((0..n).filter(dot).chain((0..n).filter(|i| !dot(i))).map(|i| &all[i + 1])).cloned().collect()
 }
 
 pub fn virt(n: &dyn Names, f: &str) -> Option<Method> {
