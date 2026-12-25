@@ -205,7 +205,9 @@ impl Key {
         crate::also("making a key to sign with, only this once");
         let k = Key::new()?;
         fs::create_dir_all(dir).map_err(odd)?;
-        let part = dir.join(format!("build-key.{}.part", std::process::id()));
+        // one of its own for everybody, or they throw away each other's
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let part = dir.join(format!("build-key.{}-{}.part", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         let _ = fs::remove_file(&part);
         let mut o = fs::OpenOptions::new();
         o.write(true).create_new(true);
