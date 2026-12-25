@@ -1,5 +1,6 @@
 //! ghidra's c to c# like somebody would write it. reads the c into a tree, throws out what il2cpp added, puts the real names in.
 //! what it can't turn into c# stays how the machine has it, and gets counted so the file can say so. it never fills in a guess
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
@@ -228,7 +229,7 @@ pub fn starter(c: &str, class: u32, n: &dyn Names) -> Option<Starter> {
     let (mut b, kinds, given) = read(c).filter(|_| c.len() < 5000)?;
     let mut takes: Vec<String> = given.iter().filter(|v| v.starts_with("p_")).cloned().collect();
     takes.sort_by_key(|v| id(v, "p_"));
-    let mut w = Work { n, kinds, odd: BTreeSet::new(), taken: HashSet::new(), class, given, me: None, refs: HashSet::new() };
+    let mut w = Work { n, kinds, odd: BTreeSet::new(), taken: HashSet::new(), class, given, me: None, refs: HashSet::new(), wants: RefCell::default() };
     w.clean(&mut b);
     let mut lines = b.iter().take_while(|s| matches!(s, S::Do(_))).count();
     w.handed_on(&mut b, &mut lines);
@@ -959,8 +960,17 @@ fn uses(b: &[S], what: &X) -> usize {
     n
 }
 
+/// what kind of thing something goes in as, and if that's as a ref
+type Ways = Vec<(String, Option<&'static str>)>;
+
+fn ways(m: &Method) -> Ways {
+    m.kinds.iter().cloned().zip(m.ways.iter().copied().chain(std::iter::repeat(None))).collect()
+}
+
 struct Work<'a> {
     n: &'a dyn Names,
+    /// what a `new_5` with that many things takes. one that's empty = there are two and they don't agree
+    wants: RefCell<HashMap<(String, usize), Ways>>,
     /// what ghidra says every variable is
     kinds: HashMap<String, String>,
     /// what's not c# yet
@@ -1061,7 +1071,7 @@ pub fn translate(c: &str, class: u32, n: &dyn Names) -> Option<Done> {
     }
     let (mut b, kinds, given) = read(c)?;
     let me = c.split_once('(').and_then(|x| id(x.0.rsplit(|c: char| c.is_whitespace() || c == '*').next()?, "m_"));
-    let mut w = Work { n, kinds, odd: BTreeSet::new(), taken: HashSet::new(), class, given, me, refs: HashSet::new() };
+    let mut w = Work { n, kinds, odd: BTreeSet::new(), taken: HashSet::new(), class, given, me, refs: HashSet::new(), wants: RefCell::default() };
     #[cfg(test)]
     let before = (b.clone(), w.kinds.clone());
     w.clean(&mut b);
@@ -1073,7 +1083,10 @@ pub fn translate(c: &str, class: u32, n: &dyn Names) -> Option<Done> {
     let mut names = w.names(&mut b);
     let mut body = String::new();
     w.lines(&b, 0, &names, &mut body);
-    let base = base.map(|(what, args)| format!("{what}({})", w.list(&args, &names)));
+    let base = base.map(|(what, args, ways)| {
+        let args = w.handed(&args, &ways, &names);
+        format!("{what}({})", w.list(&args, &names))
+    });
     names.clear();
     let starts = starts.into_iter().map(|(f, x)| (f, w.x(&x, 0, &names))).collect();
     #[cfg(test)]
@@ -1566,6 +1579,7 @@ impl Work<'_> {
             }
         });
         self.full_lists(b);
+        self.new_structs(b);
         lists(b, &mut |b| {
             let mut i = 0;
             while i < b.len() {
@@ -1579,6 +1593,24 @@ impl Work<'_> {
                 let v = (**v).clone();
                 // the first one who wants it
                 let Some(at) = (i..b.len()).find(|j| uses(&b[*j..=*j], &v) > 0) else { continue };
+                // its own constructor got copied in here, then its parent's is the one that gets called
+                let up = |s: &S| matches!(s, S::Do(X::Call(f, args)) if args.first().is_some_and(|a| *as_it_is(a) == v) && who(self.n, f, args).is_some_and(|m| m.makes() && m.owner != k && args.len() == m.takes + 2));
+                if let Some(mut now) = (at..b.len()).find(|j| up(&b[*j])).filter(|_| filled.is_none()) {
+                    let mut new = b.clone();
+                    if self.copied(&mut new, &mut now, &v, k) && uses(&new[i..now], &v) == 0 {
+                        // that's all of what it does
+                        let S::Do(X::Call(f, args)) = &new[now] else { continue };
+                        let which = name(f).and_then(|f| id(f, "m_")).unwrap_or_default();
+                        let whose = v.clone();
+                        new[now] = S::Do(X::Bin("=", Box::new(v), Box::new(self.fresh(format!("new_in_{k}_{which}"), self.n.method(which).as_ref(), args[1..args.len() - 1].to_vec()))));
+                        i -= 1;
+                        new.remove(i);
+                        *b = new;
+                        // ghidra can still think it's just some object
+                        made.extend(name(&whose).map(|v| (v.to_string(), k, true)));
+                        continue;
+                    }
+                }
                 let S::Do(X::Call(f, args)) = &b[at] else { continue };
                 let Some(m) = who(self.n, f, args) else { continue };
                 // a small constructor gets copied into whoever calls it, then only object's own one is left of it
@@ -1586,7 +1618,7 @@ impl Work<'_> {
                 if !m.makes() || (if filled.is_some() { m.of != filled && !(m.of.is_none() && self.n.made_from(k, m.owner)) } else { m.of.is_some() || m.owner != k && copied.is_none() }) || args.len() != m.takes + 2 || (if let X::Cast(_, a) = &args[0] { a } else { &args[0] }) != &v || uses(&b[at..=at], &v) - args[1 + m.takes..].iter().filter(|x| **x == v).count() != 1 {
                     continue;
                 }
-                let new = X::Call(Box::new(X::Name(if filled.is_some() { format!("new_typ_{k}") } else { format!("new_{k}") })), args[1..=m.takes].to_vec());
+                let new = self.fresh(if filled.is_some() { format!("new_typ_{k}") } else { format!("new_{k}") }, Some(&m), args[1..=m.takes].to_vec());
                 filled_in |= filled.is_some();
                 if let Some(empty) = copied {
                     made.extend(name(&v).map(|v| (v.to_string(), k, empty)));
@@ -1642,6 +1674,44 @@ impl Work<'_> {
                 self.odd("a constructor that isn't where they go");
             }
         }
+    }
+
+    /// `new Thing(5)`
+    fn fresh(&self, new: String, m: Option<&Method>, args: Vec<X>) -> X {
+        if let Some(m) = m {
+            let mut all = self.wants.borrow_mut();
+            let old = all.entry((new.clone(), args.len())).or_insert_with(|| ways(m));
+            for (i, old) in old.iter_mut().enumerate() {
+                if m.kinds.get(i) != Some(&old.0) || m.ways.get(i).copied().flatten() != old.1 {
+                    *old = Default::default();
+                }
+            }
+        }
+        X::Call(Box::new(X::Name(new)), args)
+    }
+
+    /// a struct's constructor gets told where to put it: `m(&v, 5)` is `v = new Thing(5)`
+    fn new_structs(&self, b: &mut Vec<S>) {
+        lists(b, &mut |b| {
+            let mut i = 0;
+            while i < b.len() {
+                i += 1;
+                let S::Do(X::Call(f, args)) = &b[i - 1] else { continue };
+                let Some(X::Un("&", v)) = args.first() else { continue };
+                let (v, k) = ((**v).clone(), name(v).and_then(|v| id(self.kinds.get(v)?, "T_")));
+                let fits = |m: Method| m.makes() && m.of.is_none() && Some(m.owner) == k && self.n.is_struct(m.owner) && args.len() == m.takes + 2;
+                if self.var(&v).is_none() || !who(self.n, f, args).is_some_and(fits) || uses(&b[i - 1..i], &v) != 1 {
+                    continue;
+                }
+                let new = self.fresh(format!("new_{}", k.unwrap_or_default()), who(self.n, f, args).as_ref(), args[1..args.len() - 1].to_vec());
+                b[i - 1] = S::Do(X::Bin("=", Box::new(v.clone()), Box::new(new)));
+                // it's all 0 before that, nobody wrote that down
+                while i > 1 && matches!(&b[i - 2], S::Do(X::Bin("=", to, x)) if zero(x) && matches!(&**to, X::Dot(a, _) if **a == v)) {
+                    i -= 1;
+                    b.remove(i - 1);
+                }
+            }
+        });
     }
 
     /// `v = new Thing(); v.a = 5;` was `v = new Thing(5);` when that's what its constructor does
@@ -1700,7 +1770,7 @@ impl Work<'_> {
                     Some((how.me, args, puts.last()?.2))
                 };
                 if let Some((m, args, at)) = hows.iter().filter_map(fits).max_by_key(|f| f.2) {
-                    b[i - 1] = S::Do(X::Bin("=", Box::new(me.clone()), Box::new(X::Call(Box::new(X::Name(format!("new_in_{k}_{m}"))), args))));
+                    b[i - 1] = S::Do(X::Bin("=", Box::new(me.clone()), Box::new(self.fresh(format!("new_in_{k}_{m}"), self.n.method(m).as_ref(), args))));
                     b.drain(i..at);
                     good += 1;
                 }
@@ -1766,7 +1836,7 @@ impl Work<'_> {
     }
 
     /// a constructor starts with another one: `: base(..)` or `: this(..)`. and with what its fields start with
-    fn constructor(&mut self, b: &mut Vec<S>) -> (Option<(&'static str, Vec<X>)>, Vec<(u32, X)>) {
+    fn constructor(&mut self, b: &mut Vec<S>) -> (Option<(&'static str, Vec<X>, Ways)>, Vec<(u32, X)>) {
         let none = (None, vec![]);
         if !self.me.and_then(|m| self.n.method(m)).is_some_and(|m| m.makes()) {
             return none;
@@ -1776,20 +1846,17 @@ impl Work<'_> {
             let m = who(self.n, f, args).filter(|m| m.makes() && args.len() == m.takes + 2)?;
             let on = if let X::Cast(k, x) = &args[0] { (k.ends_with('*')).then_some(x)? } else { &args[0] };
             let mine = name(on) == Some("this") && (m.owner == self.class || self.n.comes_from(self.class, m.owner));
-            mine.then(|| (m.owner, args[1..=m.takes].to_vec()))
+            mine.then(|| (m.owner, args[1..=m.takes].to_vec(), ways(&m)))
         };
         self.right_before(b, &|s| other(s).is_some());
-        // the parent's constructor got copied in here, that's why it calls the one of the parent's parent
-        while let Some((at, (owner, _))) = b.iter().enumerate().find_map(|(i, s)| Some((i, other(s)?))).filter(|x| x.1.0 != self.class) {
-            let mut ups = std::iter::successors(self.n.parent(self.class), |p| self.n.parent(*p)).take(32).take_while(|p| *p != owner).filter(|p| self.n.starters(*p).is_some()).peekable();
-            if ups.peek().is_none() {
-                break;
-            }
-            if !ups.any(|p| self.copied(b, at, p)) {
-                return none;
+        if let Some((mut at, (owner, ..))) = b.iter().enumerate().find_map(|(i, s)| Some((i, other(s)?))) {
+            if let Some(up) = self.n.parent(self.class).filter(|_| owner != self.class) {
+                if !self.uncopied(b, &mut at, &X::Name("this".into()), up) {
+                    return none;
+                }
             }
         }
-        let Some((at, (owner, args))) = b.iter().enumerate().find_map(|(i, s)| Some((i, other(s)?))) else { return none };
+        let Some((at, (owner, args, ways))) = b.iter().enumerate().find_map(|(i, s)| Some((i, other(s)?))) else { return none };
         let start = |s: &S| {
             let S::Do(X::Bin("=", to, x)) = s else { return None };
             let X::Dot(on, f) = &**to else { return None };
@@ -1833,7 +1900,7 @@ impl Work<'_> {
                 b.drain(..=at);
                 let base = if owner == self.class { "this" } else { "base" };
                 // everything does that one without being asked
-                ((!args.is_empty() || base == "this").then_some((base, args)), starts)
+                ((!args.is_empty() || base == "this").then_some((base, args, ways)), starts)
             }
             // what everything comes from does nothing in there, so it doesn't matter when
             _ if self.n.is_object(owner) => {
@@ -1844,12 +1911,32 @@ impl Work<'_> {
         }
     }
 
-    /// a parent's constructor was so small that it got copied in here, line `at` is what it called. that turns into the call it was.
+    /// line `at` should be `class`'s constructor on `me`. when it's the one of its parent (or the parent's parent..) then the ones
+    /// in between got copied in here. true = now it is that one
+    fn uncopied(&self, b: &mut Vec<S>, at: &mut usize, me: &X, class: u32) -> bool {
+        loop {
+            let owner = match &b[*at] {
+                S::Do(X::Call(f, args)) if args.first().is_some_and(|a| as_it_is(a) == me) => who(self.n, f, args).filter(|m| m.makes() && args.len() == m.takes + 2),
+                _ => None,
+            };
+            let Some(owner) = owner.map(|m| m.owner) else { return false };
+            let mut ups = std::iter::successors(Some(class), |p| self.n.parent(*p)).take(32).take_while(|p| *p != owner).filter(|p| self.n.starters(*p).is_some()).peekable();
+            if ups.peek().is_none() {
+                return true;
+            }
+            if !ups.any(|p| self.copied(b, at, me, p)) {
+                return false;
+            }
+        }
+    }
+
+    /// a constructor was so small that it got copied in here, line `at` is what it called. that turns into the call it was.
     /// false = there's none that does exactly this
-    fn copied(&self, b: &mut Vec<S>, at: usize, parent: u32) -> bool {
+    fn copied(&self, b: &mut Vec<S>, line: &mut usize, me: &X, class: u32) -> bool {
+        let at = *line;
         let S::Do(X::Call(up, args)) = &b[at] else { return false };
         let mut found: Option<(&Starter, Vec<usize>, Vec<X>)> = None;
-        'next: for how in self.n.starters(parent).unwrap_or_default() {
+        'next: for how in self.n.starters(class).unwrap_or_default() {
             if how.up.1 != **up || how.up.2.len() + 2 != args.len() {
                 continue;
             }
@@ -1871,10 +1958,10 @@ impl Work<'_> {
             // what it does before and after that
             let mut gone = vec![];
             // simple values can be in between this one's own, the order of those doesn't matter
-            let simple = |s: &S| matches!(s, S::Do(X::Bin("=", to, x)) if matches!(&**to, X::Dot(on, _) if name(on) == Some("this")) && matches!(as_it_is(x), X::Num(_) | X::Name(_) | X::Text(_)));
+            let simple = |s: &S| matches!(s, S::Do(X::Bin("=", to, x)) if matches!(&**to, X::Dot(on, _) if as_it_is(on) == me) && matches!(as_it_is(x), X::Num(_) | X::Name(_) | X::Text(_)));
             let after = if how.sets.iter().all(|s| quiet(&s.1)) { b[at + 1..].iter().take_while(|s| simple(s)).count() } else { 0 }.max(how.sets.len() - how.first);
             for (i, (f, want)) in how.sets.iter().enumerate() {
-                let is = |s: &S| if let S::Do(X::Bin("=", to, x)) = s { matches!(&**to, X::Dot(on, g) if name(on) == Some("this") && id(g, "f_") == Some(*f)).then(|| (**x).clone()) } else { None };
+                let is = |s: &S| if let S::Do(X::Bin("=", to, x)) = s { matches!(&**to, X::Dot(on, g) if as_it_is(on) == me && id(g, "f_") == Some(*f)).then(|| (**x).clone()) } else { None };
                 // the ones after have to be right there, the ones before are in between what this one's own fields start with
                 let all = if i < how.first { 0..at } else { at + 1..b.len().min(at + 1 + after) };
                 let mut here = all.filter_map(|k| Some((k, is(&b[k])?)));
@@ -1897,9 +1984,10 @@ impl Work<'_> {
             }
         }
         let Some((how, mut gone, mut new)) = found else { return false };
-        new.insert(0, X::Name("this".into()));
+        new.insert(0, me.clone());
         new.push(X::Num("0".into()));
         b[at] = S::Do(X::Call(Box::new(X::Name(format!("m_{}", how.me))), new));
+        *line -= gone.iter().filter(|k| **k < at).count();
         gone.sort_unstable();
         for k in gone.into_iter().rev() {
             b.remove(k);
@@ -2510,6 +2598,15 @@ impl Work<'_> {
         }
     }
 
+    /// what goes into a method, the way c# writes that
+    fn handed(&mut self, args: &[X], ways: &Ways, names: &HashMap<String, String>) -> Vec<X> {
+        args.iter().enumerate().map(|(i, x)| match ways.get(i) {
+            Some((k, None)) if k == "f" => half(x),
+            Some((k, way)) => self.as_ref(x, k, *way, names),
+            _ => x.clone(),
+        }).collect()
+    }
+
     /// `this.name` only when there's something else with that name around
     fn mine(&self, n: String) -> String {
         if self.taken.contains(&n) { format!("this.{n}") } else { n }
@@ -2684,6 +2781,12 @@ impl Work<'_> {
                             args = &made;
                         }
                     }
+                    let handed;
+                    let ways = name(f).and_then(|f| self.wants.borrow().get(&(f.to_string(), args.len())).cloned());
+                    if let Some(ways) = ways {
+                        handed = self.handed(args, &ways, names);
+                        args = &handed;
+                    }
                     if let Some(t) = id(new, "typ_").and_then(|i| self.n.type_name(i)) {
                         return format!("new {t}({})", self.list(args, names));
                     }
@@ -2752,12 +2855,7 @@ impl Work<'_> {
                 }
                 let args = &args[..args.len() - 1];
                 let (of, args) = if m.fixed { (None, args) } else { (args.first(), &args[1.min(args.len())..]) };
-                let args: Vec<X> = args.iter().enumerate().map(|(i, x)| match (m.kinds.get(i), m.ways.get(i).copied().flatten()) {
-                    (Some(k), None) if k == "f" => half(x),
-                    (Some(k), way) => self.as_ref(x, k, way, names),
-                    _ => x.clone(),
-                }).collect();
-                let args = &args[..];
+                let args = &self.handed(args, &ways(&m), names)[..];
                 let to = match of {
                     None if m.of.is_some() => m.of.clone().unwrap_or_default() + ".",
                     None if m.owner == self.class => String::new(),

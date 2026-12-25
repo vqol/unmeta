@@ -900,14 +900,21 @@ impl Run<'_> {
             let i = fresh(self, k);
             self.built.push(i);
             self.calls += 1;
-            self.said.push(format!("new {k}()"));
             let it = format!("new_#{}", self.built.len() - 1);
-            for (f, x) in &how.sets {
-                let v = match name(as_it_is(x)).and_then(|x| how.takes.iter().position(|t| t == x)) {
-                    Some(at) => all[at].clone(),
-                    None => self.x(x)?,
-                };
-                self.store(P::In(it.clone(), format!("f_{f}")), v)?;
+            let mut put = |me: &mut Self, x: &X| match name(as_it_is(x)).and_then(|x| how.takes.iter().position(|t| t == x)) {
+                Some(at) => Ok(all[at].clone()),
+                None => me.x(x),
+            };
+            // everything it does, one after the other
+            for i in 0..=how.sets.len() {
+                if i == how.first {
+                    let up = how.up.2.iter().map(|x| put(self, x)).collect::<Result<Vec<_>, _>>()?;
+                    self.said.push(format!("new {k}({})", list(self, &up)));
+                }
+                if let Some((f, x)) = how.sets.get(i) {
+                    let v = put(self, x)?;
+                    self.store(P::In(it.clone(), format!("f_{f}")), v)?;
+                }
             }
             return Ok(V::A(it, 0));
         }
@@ -923,11 +930,24 @@ impl Run<'_> {
             return Ok(called(self, i));
         }
         if let Some(m) = &m {
+            // a struct, where it goes is the first thing it gets
+            if let (true, Some(X::Un("&", v))) = (m.makes() && self.n.is_struct(m.owner), args.first()) {
+                if name(v).is_some_and(|v| self.kinds.get(v) == Some(&format!("T_{}", m.owner))) {
+                    self.calls += 1;
+                    let i = fresh(self, m.owner);
+                    self.built.push(i);
+                    self.said.push(format!("new {}({})", m.owner, list(self, &all[1..])));
+                    let it = V::A(format!("new_#{}", self.built.len() - 1), 0);
+                    let to = self.place(v)?;
+                    self.store(to, it)?;
+                    return Ok(num(0));
+                }
+            }
             if m.makes() {
                 let which = (0..self.made.len()).find(|i| !self.built.contains(i) && all.first() == Some(&called(self, *i)));
                 if let Some(i) = which {
                     let k = self.made[i];
-                    if if k & FILLED != 0 { m.of.is_some() && m.of == self.n.type_name(k ^ FILLED) || n.starts_with("maker_") && self.n.made_from(k ^ FILLED, m.owner) } else { m.owner == k || self.n.is_object(m.owner) } {
+                    if if k & FILLED != 0 { m.of.is_some() && m.of == self.n.type_name(k ^ FILLED) || n.starts_with("maker_") && self.n.made_from(k ^ FILLED, m.owner) } else { m.owner == k || self.n.is_object(m.owner) || self.n.comes_from(k, m.owner) } {
                         self.built.push(i);
                         self.calls += 1;
                         self.said.push(format!("new {k}({})", list(self, &all[1..])));

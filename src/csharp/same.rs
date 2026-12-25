@@ -73,10 +73,14 @@ impl Names for Fake {
             let (owner, takes) = [(41, 0), (42, 1), (33, 0), (43, 0)][i as usize - 91];
             return Some(Method { name: ".ctor".into(), owner, fixed: false, takes, kinds: vec!["5".into(); takes], ways: vec![None; takes], back: "v".into(), open: false, prop: None, event: None, of: None });
         }
-        // what 34 is built on: 101 = Type42(), 102 = Type42(int), 103 = Type43(), 104 = Type43(int, int), 106 = its own
-        if (101..=104).contains(&i) || i == 106 {
-            let (owner, takes) = [(42, 0), (42, 1), (43, 0), (43, 2), (0, 0), (34, 1)][i as usize - 101];
+        // what 34 is built on: 101 = Type42(), 102 = Type42(int), 103 = Type43(), 104 = Type43(int, int), 106 = its own, 108 = Type49()
+        if (101..=104).contains(&i) || i == 106 || i == 108 {
+            let (owner, takes) = [(42, 0), (42, 1), (43, 0), (43, 2), (0, 0), (34, 1), (0, 0), (49, 0)][i as usize - 101];
             return Some(Method { name: ".ctor".into(), owner, fixed: false, takes, kinds: vec!["5".into(); takes], ways: vec![None; takes], back: "v".into(), open: false, prop: None, event: None, of: None });
+        }
+        // a struct's: Type40(int) and Type40(float)
+        if i == 107 || i == 109 {
+            return Some(Method { name: ".ctor".into(), owner: 40, fixed: false, takes: 1, kinds: vec![if i == 107 { "5" } else { "f" }.into()], ways: vec![None], back: "v".into(), open: false, prop: None, event: None, of: None });
         }
         // static, takes nothing
         if i == 105 {
@@ -147,9 +151,11 @@ impl Names for Fake {
         }
         let c = [
             "void m_101(T_42 *this,void *method)\n{\n  this->f_186 = 5;\n  m_103(this,0);\n  return;\n}\n",
+            "void m_108(T_49 *this,void *method)\n{\n  m_91(this,0);\n  return;\n}\n",
             "void m_102(T_42 *this,int p_802,void *method)\n{\n  m_104(this,p_802,3,0);\n  this->f_187 = p_802;\n  return;\n}\n",
         ];
-        (i == 42).then(|| &ALL.get_or_init(|| c.iter().filter_map(|c| starter(c, 42, &Fake)).collect())[..])
+        let all = ALL.get_or_init(|| c.iter().filter_map(|c| starter(c, 42, &Fake)).collect());
+        match i { 42 => Some(&all[..]), 49 => all.iter().find(|s| s.me == 108).map(std::slice::from_ref), _ => None }
     }
     fn is_public(&self, f: u32) -> bool {
         f != 52
@@ -178,7 +184,7 @@ impl Names for Fake {
         })
     }
     fn comes_from(&self, a: u32, b: u32) -> bool {
-        a == 33 && (b == 42 || b == 43) || a == 34 && (41..=43).contains(&b)
+        a == 33 && (b == 42 || b == 43) || (a == 34 || a == 42) && (41..=43).contains(&b)
     }
     fn slot(&self, class: &str, slot: u32) -> Option<String> {
         (class == "T_35" && matches!(slot, 2 | 3)).then(|| format!("v_{}", 84 + slot))
@@ -205,7 +211,7 @@ impl Names for Fake {
         match (k, at) { (49, 16) => Some((180, 4)), (49, 20) => Some((181, 4)), _ => None }
     }
     fn empty_new(&self, i: u32) -> Option<bool> {
-        (i == 44 || i == 45).then_some(false)
+        match i { 44 | 45 => Some(false), 49 => Some(true), _ => None }
     }
     fn text(&self, _: u32) -> Option<String> {
         None
@@ -643,7 +649,7 @@ fn break_it(b: &mut Vec<S>, s: &mut u64) {
 const MORE: &str = include_str!("../../tests/fake/loops.txt");
 
 fn text(b: &[S], kinds: &HashMap<String, String>) -> String {
-    let mut w = Work { n: &Fake, kinds: kinds.clone(), odd: BTreeSet::new(), taken: HashSet::new(), class: 33, given: HashSet::new(), me: None, refs: HashSet::new() };
+    let mut w = Work { n: &Fake, kinds: kinds.clone(), odd: BTreeSet::new(), taken: HashSet::new(), class: 33, given: HashSet::new(), me: None, refs: HashSet::new(), wants: RefCell::default() };
     let mut out = String::new();
     w.lines(b, 0, &HashMap::new(), &mut out);
     out
@@ -663,7 +669,7 @@ fn does_the_same_as_before() {
             for _ in 0..mistakes % 4 {
                 break_it(&mut b, &mut s);
             }
-            let mut w = Work { n: &Fake, kinds: kinds.clone(), odd: BTreeSet::new(), taken: HashSet::new(), class: 33, given: given.clone(), me: None, refs: HashSet::new() };
+            let mut w = Work { n: &Fake, kinds: kinds.clone(), odd: BTreeSet::new(), taken: HashSet::new(), class: 33, given: given.clone(), me: None, refs: HashSet::new(), wants: RefCell::default() };
             let mut new = b.clone();
             w.clean(&mut new);
             changed += (new != b) as usize;
@@ -688,14 +694,14 @@ fn does_the_same_as_before() {
 fn a_pointer_to_a_field_goes_away() {
     let c = "\nvoid m_1(T_33 *this,void *method)\n\n{\n  T_31 **a;\n  T_31 *b;\n  \n  a = &this->f_153;\n  *a = (T_31 *)0x0;\n  barrier_1(a,0);\n  b = *a;\n  a = &this->f_157;\n  *a = b;\n  barrier_1(a,b);\n  if (*a != (T_31 *)0x0) {\n    this->f_167 = *a;\n  }\n  return;\n}\n";
     let (mut b, kinds, given) = read(c).unwrap();
-    let mut w = Work { n: &Fake, kinds, odd: BTreeSet::new(), taken: HashSet::new(), class: 33, given, me: None, refs: HashSet::new() };
+    let mut w = Work { n: &Fake, kinds, odd: BTreeSet::new(), taken: HashSet::new(), class: 33, given, me: None, refs: HashSet::new(), wants: RefCell::default() };
     w.clean(&mut b);
     let out = text(&b, &w.kinds);
     assert!(!out.contains('*') && !out.contains('&'), "{out}");
     // the thing it's in is another one by then, so it has to stay
     let c = "\nvoid m_1(T_33 *this,void *method)\n\n{\n  T_31 **a;\n  T_33 *b;\n  \n  b = this;\n  a = &b->f_153;\n  b = (T_33 *)m_7(this);\n  *a = (T_31 *)0x0;\n  a = &b->f_157;\n  *a = (T_31 *)0x0;\n  return;\n}\n";
     let (mut b, kinds, given) = read(c).unwrap();
-    let mut w = Work { n: &Fake, kinds, odd: BTreeSet::new(), taken: HashSet::new(), class: 33, given, me: None, refs: HashSet::new() };
+    let mut w = Work { n: &Fake, kinds, odd: BTreeSet::new(), taken: HashSet::new(), class: 33, given, me: None, refs: HashSet::new(), wants: RefCell::default() };
     w.clean(&mut b);
     let out = text(&b, &w.kinds);
     assert!(out.contains("a = &b.field153;\nb = Type30.Method7(this);\n*a = null;"), "{out}");
@@ -814,6 +820,38 @@ fn copied_parents() {
         "m_101(this,0); t = (T_45 *)make_1(cls_45); m_91(t,0); t->f_160 = 4; n = m_7(p_4,1,0); t->f_161 = n; this->f_188 = t; return;",
         // the number comes from after that call
         "m_101(this,0); t = (T_45 *)make_1(cls_45); m_91(t,0); n = m_105(0); t->f_161 = n; t->f_160 = 4; this->f_188 = t; return;",
+    ] {
+        let (s, clean) = say(c);
+        assert!(!clean, "{c}\n{s}");
+    }
+}
+
+/// new things whose own constructor got copied in, and structs
+#[test]
+fn more_new_things() {
+    let say = |body: &str| {
+        let d = translate(&format!("void m_12(T_33 *this,int p_4,void *method)\n{{\n  int n;\n  T_42 *t;\n  T_40 s;\n  T_41 *o;\n{body}\n}}\n"), 33, &Fake).unwrap();
+        (d.body.split_whitespace().collect::<Vec<_>>().join(" "), d.odd.is_empty())
+    };
+    for (c, want) in [
+        // Type42(int a) : base(a, 3) { field187 = a; }
+        ("t = (T_42 *)make_1(cls_42); m_104(t,p_4,3,0); t->f_187 = p_4; this->f_162 = t; return;", "field162 = new Type42(param4);"),
+        ("t = (T_42 *)make_1(cls_42); t->f_186 = 5; m_103(t,0); this->f_162 = t; return;", "field162 = new Type42();"),
+        // a float, and it says so. Type40(float)
+        ("m_109(&s,1.5,0); this->f_160 = s.f_160; return;", "= new Type40(1.5f);"),
+        // ghidra only knows that it's an object
+        ("o = (T_41 *)make_1(cls_49); m_91(o,0); *(int *)&o[1].klass = p_4; this->f_162 = o; return;", "type49.field180 = param4;"),
+        ("m_107(&s,p_4,0); this->f_160 = s.f_160; return;", "= new Type40(param4);"),
+        ("s.f_160 = 0; s.f_161 = 0; m_107(&s,p_4,0); this->f_160 = s.f_160; return;", "= new Type40(param4);"),
+    ] {
+        let (s, clean) = say(c);
+        assert!(s.contains(want) && clean && !s.contains("= 0"), "{clean} {s}\n{want}");
+    }
+    for c in [
+        "t = (T_42 *)make_1(cls_42); m_104(t,p_4,4,0); t->f_187 = p_4; this->f_162 = t; return;",
+        "t = (T_42 *)make_1(cls_42); m_104(t,p_4,3,0); this->f_162 = t; return;",
+        "t = (T_42 *)make_1(cls_42); m_103(t,0); this->f_162 = t; return;",
+        "m_107(&n,p_4,0); return;",
     ] {
         let (s, clean) = say(c);
         assert!(!clean, "{c}\n{s}");
