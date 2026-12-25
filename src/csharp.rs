@@ -328,6 +328,16 @@ fn first(x: &mut X) -> &mut X {
     }
 }
 
+/// the other way round
+fn not(c: &X) -> X {
+    match c {
+        X::Un("!", a) => (**a).clone(),
+        X::Bin("==", a, b) => X::Bin("!=", a.clone(), b.clone()),
+        X::Bin("!=", a, b) => X::Bin("==", a.clone(), b.clone()),
+        c => X::Un("!", Box::new(c.clone())),
+    }
+}
+
 /// c can do `(a = b, c == d)` in the middle of something, c# can't. as much as possible gets a line of its own
 fn commas(b: Vec<S>) -> Vec<S> {
     // takes out what runs before it
@@ -396,7 +406,7 @@ fn commas(b: Vec<S>) -> Vec<S> {
                     let mut out_of = false;
                     lists(&mut inside, &mut |b| out_of |= b.contains(&S::Break));
                     let end = if out_of { None } else { b.next_if(stops) };
-                    before.push(S::If(X::Un("!", Box::new(c)), vec![end.unwrap_or(S::Break)], vec![]));
+                    before.push(S::If(not(&c), vec![end.unwrap_or(S::Break)], vec![]));
                     before.append(&mut inside);
                     out.push(S::While(X::Name("true".into()), before));
                 }
@@ -609,6 +619,15 @@ impl Read {
         r
     }
 
+    /// `a, b`: does a, then it's about b
+    fn steps(&mut self) -> Option<X> {
+        let mut x = self.expr(1)?;
+        while self.one(',') {
+            x = X::Bin(",", Box::new(x), Box::new(self.expr(1)?));
+        }
+        Some(x)
+    }
+
     fn line_in(&mut self, out: &mut Vec<S>) -> Option<()> {
         if self.one(';') {
             return Some(());
@@ -619,21 +638,21 @@ impl Read {
         }
         let s = if self.word("if") {
             self.need('(')?;
-            let c = self.expr(1)?;
+            let c = self.steps()?;
             self.need(')')?;
             let yes = self.body()?;
             let no = if self.word("else") { self.body()? } else { vec![] };
             S::If(c, yes, no)
         } else if self.word("while") {
             self.need('(')?;
-            let c = self.expr(1)?;
+            let c = self.steps()?;
             self.need(')')?;
             S::While(c, self.body()?)
         } else if self.word("do") {
             let b = self.body()?;
             self.word("while").then_some(())?;
             self.need('(')?;
-            let c = self.expr(1)?;
+            let c = self.steps()?;
             self.need(')')?;
             self.need(';')?;
             if c == X::Name("true".into()) { S::While(c, b) } else { S::Until(b, c) }
@@ -643,10 +662,7 @@ impl Read {
                 if self.one(end) {
                     return Some(None);
                 }
-                let mut x = self.expr(1)?;
-                while self.one(',') {
-                    x = X::Bin(",", Box::new(x), Box::new(self.expr(1)?));
-                }
+                let x = self.steps()?;
                 self.need(end)?;
                 Some(Some(x))
             };
@@ -654,7 +670,7 @@ impl Read {
             S::For(a, b, c, self.body()?)
         } else if self.word("switch") {
             self.need('(')?;
-            let c = self.expr(1)?;
+            let c = self.steps()?;
             self.need(')')?;
             S::Switch(c, self.body()?)
         } else if self.word("case") {
@@ -665,7 +681,7 @@ impl Read {
             self.need(':')?;
             S::Case(None)
         } else if self.word("return") {
-            let x = if self.peek() == Some(&T::One(';')) { None } else { Some(self.expr(1)?) };
+            let x = if self.peek() == Some(&T::One(';')) { None } else { Some(self.steps()?) };
             self.need(';')?;
             S::Return(x)
         } else if self.word("goto") {

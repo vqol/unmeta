@@ -970,3 +970,11 @@ fn lines(b: &[S]) -> usize {
     lists_ref(b, &mut |_| n += 1);
     n
 }
+
+/// `while (a, b)` does a every round, then asks b
+#[test]
+fn steps_in_a_question() {
+    let say = |body: &str| translate(&format!("int m_5(T_33 *this,int x,void *method)\n{{\n  int k;\n{body}\n}}\n"), 33, &Fake).expect("can't read that").body.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(say("while (k = m_7(this,x,0), k != 0) { m_8(this,k,0); } return x;"), "while (true) { int num = Method7(num2); if (num == 0) { break; } Method8(num); } return num2;");
+    assert_eq!(say("if (k = m_7(this,x,0), k != 0) { m_8(this,k,0); } return x;"), "int num = Method7(num2); if (num != 0) { Method8(num); } return num2;");
+}
