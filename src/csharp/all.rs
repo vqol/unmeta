@@ -281,6 +281,12 @@ impl Run<'_> {
         if let Some(at) = self.far(x) {
             return self.far_field(at, 8);
         }
+        // the second half of what a foreach gives
+        if let X::Dot(a, f) = x {
+            if let Some(half) = name(a).map(|a| format!("{a}.{f}")).filter(|h| f.starts_with('_') && self.vars.contains_key(h)) {
+                return Ok(P::Local(half));
+            }
+        }
         // the things in a List, we know what those are
         if let Some((v, at, _)) = walks::far(self.n, self.kinds, x).filter(|f| f.1 > 0) {
             if let Some((V::A(s, 0), c)) = self.vars.get(&v).and_then(|v| Some((v.clone(), if let V::A(s, 0) = v { *self.items.get(s)? } else { return None }))) {
@@ -671,6 +677,16 @@ impl Run<'_> {
                 }
                 None => V::A(format!("{it} piece {k}"), 0),
             };
+            let old = format!("{v}._");
+            self.vars.retain(|k, _| !k.starts_with(&old));
+            for (at, many, name, l) in &w.parts {
+                let o = *at as i64 - k;
+                if o >= 0 && Some((o + *many as i64) as u32) <= size {
+                    let it = part_of(&it, name);
+                    class(l).map(|c| self.items.insert(it.clone(), c));
+                    self.vars.insert(format!("{v}._{o}_{many}_"), if more { V::A(it, 0) } else { num(0) });
+                }
+            }
             self.vars.insert(v, new);
         }
         Ok(num(more as i64))

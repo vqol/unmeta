@@ -2746,6 +2746,8 @@ fn implied(n: &dyn Names, c: &X, rest: &[S]) -> bool {
             X::Dot(a, _) => a == x,
             // (int)x
             X::Call(f, args) if name(f).is_some_and(|f| f.starts_with("unbox_")) => args.first().map(bare_all) == Some(bare_all(x)),
+            // foreach asks for the first one right away
+            X::Call(f, args) if name(f) == Some(walks::LIST) => args.first().map(bare_all) == Some(bare_all(x)),
             // x.Method(), a static one doesn't care
             X::Call(f, args) => who(n, f, args).is_some_and(|m| !m.fixed) && args.first().is_some_and(|a| *a == **x || matches!(a, X::Cast(k, a) if k.ends_with('*') && *a == *x)),
             _ => false,

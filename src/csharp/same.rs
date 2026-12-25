@@ -80,8 +80,8 @@ impl Names for Fake {
         Some(Method { name: format!("Method{i}"), owner: 30, fixed: false, takes: 1, kinds: vec![], ways: vec![], back: "5".into(), open: false, prop: None, event: None, of: None })
     }
     fn generic(&self, i: u32) -> Option<(Method, u64)> {
-        // 195 to 197 = walking through a list, 295 to 297 through a dictionary
-        if let Some(name) = [(195, "GetEnumerator"), (196, "MoveNext"), (197, "Dispose")].iter().find(|x| x.0 == i || x.0 + 100 == i).map(|x| x.1) {
+        // 195 to 197 = walking through a list, 295 to 297 through a dictionary, 395 through one with two ints
+        if let Some(name) = [(195, "GetEnumerator"), (196, "MoveNext"), (197, "Dispose")].iter().find(|x| x.0 == i || x.0 + 100 == i || x.0 + 200 == i).map(|x| x.1) {
             return Some((Method { name: name.into(), owner: 43, fixed: false, takes: 0, kinds: vec![], ways: vec![], back: "?".into(), open: false, prop: None, event: None, of: None }, i as u64));
         }
         (i == 94).then(|| Some((self.method(94)?, 94)))?
@@ -91,6 +91,7 @@ impl Names for Fake {
         Some(match i / 100 {
             1 => Walk { step, size: 24, at: 16, each: 8, kind: Some("c33".into()), parts: vec![] },
             2 => Walk { step, size: 40, at: 16, each: 16, kind: None, parts: vec![(0, 4, "Key".into(), "5".into()), (8, 8, "Value".into(), "c33".into())] },
+            3 => Walk { step, size: 24, at: 16, each: 8, kind: None, parts: vec![(0, 4, "Key".into(), "5".into()), (4, 4, "Value".into(), "5".into())] },
             _ => return None,
         })
     }
