@@ -274,6 +274,20 @@ impl Run<'_> {
         let f = self.n.field_at(class, at + 16).filter(|f| f.1 == big(k)).ok_or(No::Skip("memory after something"))?;
         Ok(Some(P::In(obj, format!("boxed.f_{}", f.0))))
     }
+    /// c for `c ^ 0xffffffff` and `~c`, when c is a bool
+    fn flipped<'x>(&self, x: &'x X) -> Option<&'x X> {
+        let a = match bare_all(x) {
+            X::Bin("^", a, n) if matches!(&**n, X::Num(n) if n == "0xffffffff" || n == "1") => bare_all(a),
+            X::Un("~", a) => bare_all(a),
+            _ => return None,
+        };
+        let bool = match a {
+            X::Name(n) => self.kinds.get(n).is_some_and(|k| k == "bool"),
+            X::Dot(_, f) => id(f, "f_").and_then(|f| self.n.field(f)).is_some_and(|f| f.1 == "b"),
+            _ => false,
+        };
+        bool.then_some(a)
+    }
     fn place(&mut self, x: &X) -> Result<P, No> {
         if let Some(p) = self.piece(x)? {
             return Ok(p);
@@ -528,6 +542,26 @@ impl Run<'_> {
             // no number in here is that big
             X::Bin(o @ ("==" | "!="), _, b) if name(b) == Some("INFINITY") => num((*o == "!=") as i64),
             X::Call(f, args) if name(f) == Some("NEON_ucvtf") && args.len() == 1 => self.x(&args[0])?,
+            // the other way round, for a yes or no
+            X::Bin("&", a, one) if matches!(&**one, X::Num(n) if n == "1") && self.flipped(a).is_some() => {
+                let a = self.flipped(a).ok_or(No::Skip("what does this do"))?.clone();
+                num(!self.yes(&a)? as i64)
+            }
+            // the highest bit
+            X::Call(f, args) if name(f) == Some("SUB41") && matches!(args.first(), Some(X::Bin(">>", _, n)) if matches!(&**n, X::Num(n) if n == "0x1f")) => {
+                let Some(X::Bin(_, a, _)) = args.first() else { return Err(No::Skip("what does this do")) };
+                let a = self.x(a)?;
+                num(self.less(&a, &num(0))? as i64)
+            }
+            X::Call(f, args) if name(f) == Some("SUB41") && args.len() == 2 => match self.x(&args[0])? {
+                V::A(s, n) if s.is_empty() => num(n & 0xff),
+                // only cuts it off
+                v => v,
+            },
+            X::Call(f, args) if matches!(name(f), Some("SCARRY4" | "SBORROW4")) && args.len() == 2 => match (self.x(&args[0])?, self.x(&args[1])?) {
+                (V::A(x, a), V::A(y, b)) if x.is_empty() && y.is_empty() => num(if name(f) == Some("SCARRY4") { (a as i32).overflowing_add(b as i32).1 } else { (a as i32).overflowing_sub(b as i32).1 } as i64),
+                _ => return Err(No::Skip("does that fit")),
+            },
             X::Bin(o, a, b) => {
                 let (a, b) = (self.x(a)?, self.x(b)?);
                 match *o {

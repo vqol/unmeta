@@ -1064,13 +1064,44 @@ fn read(c: &str) -> Option<Parts> {
     Some((b, kinds, given))
 }
 
+/// the ones c# keeps for itself that a type could be called too
+const WORDS: [&str; 24] = [
+    "base", "bool", "byte", "char", "class", "decimal", "delegate", "double", "enum", "event", "float", "in", "int", "interface", "lock", "long", "object", "params", "sbyte", "short", "string", "switch", "uint", "ulong",
+];
+
+/// a small struct on the stack has room next to it, and then ghidra says it's a list: `T_5 v[2]`. when nobody asks for more than the first one, it's just that
+fn one_thing(b: &mut [S], kinds: &mut HashMap<String, String>) {
+    let all: Vec<String> = kinds.iter().filter(|k| k.1.strip_suffix("[]").is_some_and(|k| id(k, "T_").is_some())).map(|k| k.0.clone()).collect();
+    for v in all {
+        let me = X::Name(v.clone());
+        let first = |x: &X| matches!(x, X::At(a, n) if **a == me && zero(n));
+        let mut other = false;
+        each(b, &mut |x| other |= !first(x) && match x {
+            X::At(a, _) | X::Un(_, a) | X::Post(a, _) | X::Dot(a, _) => **a == me,
+            X::Bin(_, a, b) => **a == me || **b == me,
+            _ => false,
+        });
+        if other {
+            continue;
+        }
+        // `v[0]` is v, and v alone is where it is
+        let new = X::Name(format!("{v}_0"));
+        change(b, &mut |x| if first(x) { *x = new.clone() });
+        change(b, &mut |x| if *x == me { *x = X::Un("&", Box::new(new.clone())) });
+        if let (Some(k), Some(v)) = (kinds.remove(&v), name(&new)) {
+            kinds.insert(v.into(), k.trim_end_matches("[]").into());
+        }
+    }
+}
+
 /// None = this isn't c it can read
 pub fn translate(c: &str, class: u32, n: &dyn Names) -> Option<Done> {
     // nobody wrote a method that long
     if c.len() > 300_000 {
         return None;
     }
-    let (mut b, kinds, given) = read(c)?;
+    let (mut b, mut kinds, given) = read(c)?;
+    one_thing(&mut b, &mut kinds);
     let me = c.split_once('(').and_then(|x| id(x.0.rsplit(|c: char| c.is_whitespace() || c == '*').next()?, "m_"));
     let mut w = Work { n, kinds, odd: BTreeSet::new(), taken: HashSet::new(), class, given, me, refs: HashSet::new(), wants: RefCell::default() };
     #[cfg(test)]
@@ -1078,6 +1109,7 @@ pub fn translate(c: &str, class: u32, n: &dyn Names) -> Option<Done> {
     w.clean(&mut b);
     #[cfg(test)]
     let after = (b.clone(), w.kinds.clone());
+    w.boxed_numbers(&mut b);
     w.find_refs(&b);
     w.in_pieces(&b);
     let (base, starts) = w.constructor(&mut b);
@@ -1171,6 +1203,7 @@ impl Work<'_> {
             }
         });
         self.unread(b);
+        lists(b, &mut |b| b.retain(|s| !set_up(s)));
         self.fits(b);
         change(b, &mut simpler);
         self.loops(b, false);
@@ -2394,6 +2427,7 @@ impl Work<'_> {
                 "var" => "pair".into(),
                 "bool" => "flag".into(),
                 "float" | "double" => "value".into(),
+                "wchar16" => "letter".into(),
                 "STR*" => "text".into(),
                 k if k.starts_with("A_") => "list".into(),
                 k if k.starts_with("T_") => {
@@ -2405,7 +2439,7 @@ impl Work<'_> {
                 k if k.ends_with('*') => "thing".into(),
                 _ => "num".to_string(),
             };
-            let free = (1..).map(|i| if i == 1 { start.clone() } else { format!("{start}{i}") }).find(|n| !self.taken.contains(n)).unwrap();
+            let free = (1..).map(|i| if i == 1 { start.clone() } else { format!("{start}{i}") }).find(|n| !self.taken.contains(n) && !WORDS.contains(&&n[..])).unwrap();
             self.taken.insert(free.clone());
             out.insert(v.clone(), free);
         }
@@ -2600,8 +2634,34 @@ impl Work<'_> {
             "Boolean" => "bool",
             "Single" => "float",
             "Double" => "double",
+            // ghidra's own `char` is a byte
+            "Char" => "wchar16",
             _ => return None,
         })
+    }
+
+    /// an int with something called on it is a struct with one field to il2cpp: `n.m_value = 5; n.ToString()`
+    fn boxed_numbers(&mut self, b: &mut [S]) {
+        let all: Vec<(String, &str)> = self.kinds.iter().filter_map(|(v, k)| Some((v.clone(), self.basic(id(k, "T_")?)?))).collect();
+        for (v, k) in all {
+            let me = X::Name(v.clone());
+            let is = |x: &X| matches!(x, X::Dot(a, f) if **a == me && id(f, "f_").is_some());
+            change(b, &mut |x| match x {
+                X::Bin("=", a, to) if k == "wchar16" && is(a) => if let X::Num(n) = &**to {
+                    if let Some(c) = count(n).and_then(|n| char::from_u32(n as u32)) {
+                        **to = X::Text(match c {
+                            '\'' | '\\' => format!("'\\{c}'"),
+                            '\0' => "'\\0'".into(),
+                            ' '..='~' => format!("'{c}'"),
+                            c => format!("'\\u{:04x}'", c as u32),
+                        });
+                    }
+                },
+                _ => {}
+            });
+            change(b, &mut |x| if is(x) { *x = me.clone() });
+            self.kinds.insert(v, k.into());
+        }
     }
 
     /// a variable, a field or something in an array: what a ref can be to
@@ -3269,6 +3329,19 @@ fn bare(x: &X) -> &X {
 
 /// same thing, but how a person says it
 fn simpler(x: &mut X) {
+    // -5 for 5, a * -2 for a * 2. the lowest number there is has no other side
+    fn minus(x: &X) -> Option<X> {
+        Some(match x {
+            X::Num(n) => {
+                let n = n.strip_prefix('-').map_or_else(|| Some(-(count(n)? as i64)), |n| Some(count(n)? as i64))?;
+                (n != 0 && i32::try_from(n).is_ok() && n != i32::MIN as i64).then(|| X::Num(n.to_string()))?
+            }
+            X::Un("-", a) => (**a).clone(),
+            X::Bin("*", a, n) => X::Bin("*", a.clone(), Box::new(minus(n)?)),
+            X::Name(_) => X::Un("-", Box::new(x.clone())),
+            _ => return None,
+        })
+    }
     let new = match x {
         X::Bin("&", a, m) if matches!(&**a, X::Dot(_, l) if l == "Length") && matches!(&**m, X::Num(n) if n == "0xffffffff") => (**a).clone(),
         // (list.Length & ~1) == 0 is list.Length <= 1
@@ -3285,7 +3358,34 @@ fn simpler(x: &mut X) {
             _ => return,
         },
         // the chip asks "a - b isn't 0, and b isn't more than a". that's a > b
+        // `a - b` is below 0, and that's wrong when it didn't fit: a < b
+        X::Bin(o @ ("==" | "!="), x, y) => match (&**x, &**y) {
+            (X::Bin("<", d, z), X::Call(f, args)) if zero(z) && args.len() == 2 => {
+                let (a, b) = (&args[0], &args[1]);
+                let b = match name(f) {
+                    Some("SBORROW4") => b.clone(),
+                    Some("SCARRY4") => match minus(b) { Some(b) => b, None => return },
+                    _ => return,
+                };
+                let is = match &**d {
+                    X::Bin("-", x, y) => **x == *a && **y == b,
+                    X::Bin("+", x, y) => **x == *a && (minus(y).as_ref() == Some(&b) || minus(&b).as_ref() == Some(&**y)),
+                    _ => false,
+                };
+                if !is {
+                    return;
+                }
+                X::Bin(if *o == "!=" { "<" } else { ">=" }, Box::new(a.clone()), Box::new(b))
+            }
+            _ => return,
+        },
+        // a is 5 or less than 5
+        X::Bin("||", x, y) => match (&**x, &**y) {
+            (X::Bin("==", a, b), X::Bin(o @ ("<" | ">"), c, d)) if a == c && (b == d || minus(b).is_some_and(|b| minus(d) == Some(b))) && quiet(a) && quiet(b) => X::Bin(if *o == "<" { "<=" } else { ">=" }, a.clone(), b.clone()),
+            _ => return,
+        },
         X::Bin("&&", x, y) => match (&**x, &**y) {
+            (X::Bin("!=", a, b), X::Bin(o @ ("<=" | ">="), c, d)) if a == c && b == d && quiet(a) && quiet(b) => X::Bin(if *o == "<=" { "<" } else { ">" }, a.clone(), b.clone()),
             (X::Bin("!=", d, z), X::Bin(o @ ("<=" | ">="), s, l)) if zero(z) => {
                 let (s, l) = if *o == "<=" { (s, l) } else { (l, s) };
                 match &**d {

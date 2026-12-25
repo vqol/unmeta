@@ -12,13 +12,13 @@ public class Hall
     public void add_OnPress(Pressed value)
     {
         Pressed a = this.pressed;
-        Delegate delegate;
+        Delegate delegate2;
         bool flag;
         Pressed pressed;
         Pressed pressed2;
         do {
-            delegate = Delegate.Combine((Delegate)a, (Delegate)value);
-            pressed = (Pressed)delegate;
+            delegate2 = Delegate.Combine((Delegate)a, (Delegate)value);
+            pressed = (Pressed)delegate2;
             pressed2 = Interlocked.CompareExchange(ref this.pressed, pressed, a);
             flag = pressed2 != a;
             a = pressed2;

@@ -908,12 +908,41 @@ impl Work<'_> {
 
     /// a bool that ghidra put in a bigger number: `(v & 1) != 0`
     pub(super) fn bools(&mut self, b: &mut [S]) {
+        // the lowest bit of a yes or no is all of it
+        let yes = |me: &Self, x: &X| -> Option<X> {
+            let is = |x: &X| me.kind(bare_all(x)).is_some_and(|k| k == "bool").then(|| bare_all(x).clone());
+            let one = |x: &X, all: bool| matches!(x, X::Num(n) if count(n) == Some(1) || all && count(n) == Some(0xffffffff));
+            Some(match bare_all(x) {
+                X::Bin("&", a, n) if one(n, false) => match bare_all(a) {
+                    X::Bin("^", a, n) if one(n, true) => not(&is(a)?),
+                    X::Un("~", a) => not(&is(a)?),
+                    a => is(a)?,
+                },
+                X::Bin("^", a, n) if one(n, false) => not(&is(a)?),
+                _ => return None,
+            })
+        };
+        let low = |x: &X| if let X::Call(f, args) = x { if name(f) == Some("SUB41") && args.len() == 2 && zero(&args[1]) { return Some(args[0].clone()) } None } else { None };
+        change(b, &mut |x| {
+            let new = match x {
+                X::Bin(o @ ("==" | "!="), a, z) if zero(z) => yes(self, a).map(|y| if *o == "!=" { y } else { not(&y) }),
+                _ => low(x).and_then(|a| match bare_all(&a) {
+                    // the highest one of a number says if it's below 0
+                    X::Bin(">>", n, i) if matches!(&**i, X::Num(i) if count(i) == Some(31)) && matches!(&**n, X::Cast(k, _) if k == "uint") && self.kind(bare_all(n)).as_deref() == Some("int") => Some(X::Bin("<", Box::new(bare_all(n).clone()), Box::new(X::Num("0".into())))),
+                    x if self.kind(x).as_deref() == Some("bool") => Some(x.clone()),
+                    _ => yes(self, &a),
+                }),
+            };
+            if let Some(new) = new {
+                *x = new;
+            }
+        });
         let mut set: HashMap<String, bool> = HashMap::new();
         let mut asked: HashMap<String, usize> = HashMap::new();
         each(b, &mut |x| match x {
             X::Bin("=", v, to) => if let Some(v) = name(v) {
-                let yes = self.kind(to).is_some_and(|k| k == "bool");
-                *set.entry(v.into()).or_insert(true) &= yes;
+                let fine = self.kind(bare_all(to)).is_some_and(|k| k == "bool") || yes(self, to).is_some() || matches!(&**to, X::Num(n) if count(n).is_some_and(|n| n < 2));
+                *set.entry(v.into()).or_insert(true) &= fine;
             },
             X::Bin("==" | "!=", a, z) if zero(z) => if let X::Bin("&", v, one) = bare(a) {
                 if let (Some(v), X::Num(n)) = (name(bare(v)), &**one) {
@@ -936,13 +965,36 @@ impl Work<'_> {
             }
             let q = asked.get(&v).copied().unwrap_or(0);
             let mut plain = 0;
-            each(b, &mut |x| plain += matches!(x, X::Cast(k, a) if k == "bool" && **a == me) as usize);
+            let mut sure = false;
+            each(b, &mut |x| {
+                let (hit, really) = match x {
+                    X::Cast(k, a) => (k == "bool" && **a == me, true),
+                    X::Bin("==" | "!=", a, z) => (**a == me && (zero(z) || self.kind(z).as_deref() == Some("bool")) || **z == me && self.kind(a).as_deref() == Some("bool"), !zero(z)),
+                    x => (low(x).is_some_and(|a| *bare_all(&a) == me), true),
+                };
+                plain += hit as usize;
+                sure |= hit && really;
+            });
+            // 0 and 1 are numbers too, so somebody has to want a yes or no from it
+            each(b, &mut |x| sure |= matches!(x, X::Bin("=", a, to) if **a == me && !matches!(**to, X::Num(_))));
+            if !sure {
+                continue;
+            }
             if q + plain == 0 || writes + q + plain != uses(b, &me) {
                 continue;
             }
             change(b, &mut |x| {
                 let new = match x {
                     X::Bin(o @ ("==" | "!="), a, z) if zero(z) && matches!(bare(a), X::Bin("&", v, _) if *bare(v) == me) => if *o == "!=" { me.clone() } else { X::Un("!", Box::new(me.clone())) },
+                    X::Bin(o @ ("==" | "!="), a, z) if **a == me && zero(z) => if *o == "!=" { me.clone() } else { not(&me) },
+                    X::Bin("=", a, to) if **a == me => {
+                        let to = match &**to {
+                            X::Num(n) => X::Name(if count(n) == Some(0) { "false" } else { "true" }.into()),
+                            to => yes(self, to).unwrap_or_else(|| bare_all(to).clone()),
+                        };
+                        X::Bin("=", Box::new(me.clone()), Box::new(to))
+                    }
+                    _ if low(x).is_some_and(|a| *bare_all(&a) == me) => me.clone(),
                     X::Cast(k, a) if k == "bool" && (**a == me || matches!(bare(a), X::Bin("&", v, _) if *bare(v) == me)) => me.clone(),
                     _ => return,
                 };

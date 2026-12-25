@@ -82,6 +82,10 @@ impl Names for Fake {
         if i == 107 || i == 109 {
             return Some(Method { name: ".ctor".into(), owner: 40, fixed: false, takes: 1, kinds: vec![if i == 107 { "5" } else { "f" }.into()], ways: vec![None], back: "v".into(), open: false, prop: None, event: None, of: None });
         }
+        // something you can ask an int
+        if i == 98 {
+            return Some(Method { name: "Method98".into(), owner: 48, fixed: false, takes: 0, kinds: vec![], ways: vec![], back: "5".into(), open: false, prop: None, event: None, of: None });
+        }
         // static, takes nothing
         if i == 105 {
             return Some(Method { name: "Method105".into(), owner: 40, fixed: true, takes: 0, kinds: vec![], ways: vec![], back: "5".into(), open: false, prop: None, event: None, of: None });
@@ -180,6 +184,7 @@ impl Names for Fake {
             71 => "RuntimeTypeHandle".into(),
             72 => "Type".into(),
             73 => "RuntimeHelpers".into(),
+            48 => "Int32".into(),
             _ => format!("Type{i}"),
         })
     }
@@ -897,11 +902,11 @@ fn out_of_the_box() {
     let check = |k: u32| format!("if ({class} != *(long *)&cls_{k}->field_0x40) {{ stop_5(); }} ");
     let open = |k: u32, rest: &str| say(&format!("{}{rest}", check(k)));
     for (c, want) in [
-        ((48, "i = (int *)open_9(o); return *i;"), "(int)(Type48)thing"),
+        ((48, "i = (int *)open_9(o); return *i;"), "(int)thing"),
         // a - in here would be somebody else's number
         ((48, "u = (uint *)open_9(o); if (*u < 5) { return 1; } return 2;"), "(uint)num < 5"),
         // one variable, two boxes
-        ((48, "i = (int *)open_9(o); n = *i; if (*(long *)(*(long *)a + 0x40) != *(long *)&cls_48->field_0x40) { stop_5(); } i = (int *)open_9(a); return n + *i;"), "(int)(Type48)type30"),
+        ((48, "i = (int *)open_9(o); n = *i; if (*(long *)(*(long *)a + 0x40) != *(long *)&cls_48->field_0x40) { stop_5(); } i = (int *)open_9(a); return n + *i;"), "(int)type30"),
         // pieces of a struct
         ((49, "i = (int *)open_9(o); n = *(int *)((long)i + 4); return n + *i;"), "field181"),
         ((49, "i = (int *)open_9(o); return i[1];"), "field181"),
@@ -927,7 +932,7 @@ fn out_of_the_box() {
         assert!(!clean, "{c}: {s}");
     }
     let (s, clean) = say("if (o != (void *)0x0 && *(long *)o == cls_48) { i = (int *)open_9(o); return *i; } return 0;");
-    assert!(clean && s.contains("if (thing is Type48)") && s.contains("(int)(Type48)thing"), "{clean} {s}");
+    assert!(clean && s.contains("if (thing is int)") && s.contains("(int)thing"), "{clean} {s}");
     for c in [
         // others can be built on 47, so it's not the same question
         "if (o != (void *)0x0 && *(long *)o == cls_47) { return 1; } return 0;",
@@ -1024,6 +1029,53 @@ fn small_leftovers() {
     assert!(s.contains("INFINITY"), "{s}");
     let s = say("  float f;", "f = (float)NEON_ucvtf((uint)a); this->f_160 = (int)f; return a;");
     assert!(s.0.contains("(float)(uint)num") && s.1 == 0, "{s:?}");
+    // how the chip says "smaller than" with an if there's no room for it
+    for (c, want) in [("a - 7 < 0 != SBORROW4(a,7)", "num < 7"), ("a + 0x8000 < 0 != SCARRY4(a,0x8000)", "num < -32768"), ("a == -2 || a + 2 < 0 != SCARRY4(a,2)", "num <= -2"), ("a + -7 < 0 == SBORROW4(a,7)", "num >= 7")] {
+        let s = say("", &format!("if ({c}) {{ return 5; }} return a;"));
+        assert!(s.0.contains(want) && s.1 == 0, "{s:?} {want}");
+    }
+    let s = say("", "if (a - 7 < 0 != SBORROW4(a,8)) { return 5; } return a;");
+    assert!(s.0.contains("SBORROW") && s.1 > 0, "{s:?}");
+    // a set-up that also left something in a register nobody reads
+    let s = say("  T_33 *p;", "p = this; if ((bRam0001 & 1) == 0) { p = (T_33 *)ready_1(&str_5); bRam0001 = 1; } return a;");
+    assert_eq!(s, ("return num;".into(), 0));
+}
+
+/// a yes or no that spent some time as a number
+#[test]
+fn yes_or_no() {
+    let say = |body: &str| {
+        let d = translate(&format!("bool m_1(T_33 *this,bool c,int a,void *method)\n{{\n  uint n;\n  bool d;\n{body}\n}}\n"), 33, &Fake).unwrap();
+        (d.body.split_whitespace().collect::<Vec<_>>().join(" "), d.odd.len())
+    };
+    for (c, want) in [
+        ("n = c & 1; d = this->f_160 == 4; m_9(this,3,0); if (d != n) { return SUB41(n,0); } return c;", "!= flag"),
+        ("n = (c ^ 0xffffffff) & 1; m_9(this,3,0); return SUB41(n,0);", "!flag"),
+        ("if ((~(uint)c & 1) == 0) { m_9(this,3,0); } return c;", "if (flag)"),
+        ("return SUB41((uint)a >> 0x1f,0);", "return num < 0;"),
+        ("if (a == 4) { n = 0; } else { n = (uint)(a == 9); } m_9(this,3,0); return SUB41(n,0);", "= false;"),
+    ] {
+        let s = say(c);
+        assert!(s.0.contains(want) && s.1 == 0 && !s.0.contains("SUB"), "{s:?} {want}");
+    }
+    // that's a number
+    for c in ["n = a & 1; m_9(this,n,0); return SUB41(n,0);", "n = 1; m_9(this,n,0); return SUB41(a + n,0);"] {
+        assert!(say(c).0.contains("SUB41"), "{c}");
+    }
+}
+
+/// a small struct with room next to it isn't a list
+#[test]
+fn only_one_of_them() {
+    let say = |body: &str| translate(&format!("int m_1(T_33 *this,int a,void *method)\n{{\n  T_40 v [2];\n{body}\n}}\n"), 33, &Fake).unwrap().body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let s = say("v[0].f_160 = a; m_80(v,(void *)0x0); return v[0].f_160;");
+    assert!(!s.contains('[') && s.contains("Type40 ") && s.contains("(ref ") || s.contains("(&"), "{s}");
+    // and one that's really an int
+    let s = translate("int m_1(T_33 *this,int a,void *method)\n{\n  T_48 v [2];\n  int s;\nv[0].f_160 = 0; if (a != 4) { v[0].f_160 = a; } s = m_98(v,(void *)0x0); return s;\n}\n", 33, &Fake).unwrap();
+    let s = s.body.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(s, "int num = 0; if (num2 != 4) { num = num2; } return num.Method98();");
+    let s = say("v[0].f_160 = a; v[1].f_160 = 5; return v[0].f_160;");
+    assert!(s.contains("[1]"), "{s}");
 }
 
 #[test]
