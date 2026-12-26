@@ -205,6 +205,8 @@ checksum fits or all of it reads right, everything else stays locked and it tell
 - **made-up shell apps**, where the real java code is hidden in a file and only a lib knows how to unpack it → byte-exact, 4 ways. also with f-droid's
   own code (8.7 MB) hidden like that. it lets the lib do it in the emulator, then checks the hash every `.dex` has inside. no real one yet
 - **`--readable` on unity** (`script.json`, `dump.cs`) → every address right, on a made-up game. no real one yet
+- **`il2cpp.h`** (comes with `--readable`: what every class looks like inside, so ghidra can show `player->health` instead of a number) → every field where
+  the made-up game's own c has it, 6 versions. the ones from two real games go through ghidra and clang, nobody compared those to a running game
 - **`--source`** → java: a real app of ours, through jadx. c#: a made-up game where we know what the code was, 7 of its 8 methods come back as clean c#
   that does the same, the 8th says it's not done. loops, `new`, properties and constructors come back too, and from lists `Add`, `Clear` and `Count`. metadata
   v24 to v108, besides v106: that one gets less. two real games went through too: 80% and 77% of their methods are all c#, the rest says what's

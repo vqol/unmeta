@@ -10,6 +10,8 @@ use std::sync::OnceLock;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
+mod header;
+
 const NONE: u32 = u32::MAX;
 
 pub struct Linked<'a> {
@@ -714,14 +716,12 @@ impl Linked<'_> {
         if bits & t.by_ref != 0 { format!("{} {name}", way(bits)) } else { name }
     }
 
-    /// same as il2cppdumper's, so the ghidra and ida scripts that come with it can read it
-    pub fn script(&self) -> String {
-        let names: Vec<String> = (0..self.s.rows("typeDefinitions", ["name"]).count() as u32).map(|i| self.type_name(i)).collect();
-        // two classes can end up with the same name in c, the second one gets a number
+    /// what every class is called in c. two can end up with the same one, the second one gets a number
+    fn struct_names(&self) -> Vec<String> {
         let mut used: HashMap<String, u32> = HashMap::new();
         let mut taken: HashSet<String> = HashSet::new();
-        let structs: Vec<String> = names.iter().map(|n| {
-            let n = c_name(n);
+        (0..self.s.rows("typeDefinitions", ["name"]).count() as u32).map(|i| {
+            let n = c_name(&self.type_name(i));
             let mut one = n.clone();
             while !taken.insert(one.clone()) {
                 let k = used.entry(n.clone()).or_default();
@@ -729,7 +729,22 @@ impl Linked<'_> {
                 one = format!("{n}_{k}");
             }
             one
-        }).collect();
+        }).collect()
+    }
+
+    /// where il2cpp's own thing about a class says where the statics are, and if it's set up. it grew twice in v24
+    fn class_places(&self) -> (u32, u32) {
+        match self.s.version {
+            "24.0" => (0xa0, 0xbc),
+            v if v.starts_with("24.1") => (0xb8, 0xd8),
+            _ => (0xb8, 0xe0),
+        }
+    }
+
+    /// same as il2cppdumper's, so the ghidra and ida scripts that come with it can read it
+    pub fn script(&self) -> String {
+        let names: Vec<String> = (0..self.s.rows("typeDefinitions", ["name"]).count() as u32).map(|i| self.type_name(i)).collect();
+        let structs = self.struct_names();
         let mut known: HashMap<u32, Option<(String, char)>> = HashMap::new();
         let mut c_type = |i: u32| known.entry(i).or_insert_with(|| self.c_type(self.type_place(i)?, &structs, 16)).clone();
         let mut out = String::from("{\n  \"ScriptMethod\": [");
@@ -1249,11 +1264,7 @@ impl Linked<'_> {
             }
         }
         // il2cpp's own thing about a class: where it says where the statics are, and if it's set up. it grew twice in v24
-        let (statics, started) = match s.version {
-            "24.0" => (0xa0, 0xbc),
-            v if v.starts_with("24.1") => (0xb8, 0xd8),
-            _ => (0xb8, 0xe0),
-        };
+        let (statics, started) = self.class_places();
         let _ = writeln!(out, "K\t{statics}\t{started}");
         for (at, what) in self.slots() {
             let _ = writeln!(out, "L\t{at}\t{what}");

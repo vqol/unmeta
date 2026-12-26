@@ -1,5 +1,6 @@
 //! end to end: build a real arm64 .so that hides the metadata some way, run unmeta on it, want the exact bytes back.
 //! needs clang, lld and python3. no game files.
+use std::fmt::Write;
 use std::{fs, path::PathBuf, process::Command, sync::OnceLock};
 
 const SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests");
@@ -797,6 +798,8 @@ fn names_for_the_code() {
         }
         assert!(d.join("all/script.json").exists(), "{version}{how}: {said}");
         same_script(&p("all/script.json"), &p("want.json"));
+        fs::write(d.join("alone.c"), "#include \"il2cpp.h\"\n").unwrap();
+        sh("clang", &["--target=aarch64-linux-android24", "-std=c11", "-ffreestanding", "-fsyntax-only", "-Werror", "-I", &p("all"), &p("alone.c")].map(String::from));
         let dump = fs::read_to_string(d.join("all/dump.cs")).unwrap();
         // one of every kind of type
         for line in [" void Method60(", " int Method61(", " string Method62(", " Fake.Space.Type3[] Method63(", " Fake.Space.Type0<int, string> Method64(", " T Method65(", " int* Method66(", " ref int Method67(",
@@ -917,6 +920,69 @@ fn slots_of_every_version() {
         same_script(&p("names/script.json"), &p("want.json"));
         let py = "import json,sys; a=[l.rstrip().split('\\t') for l in open(sys.argv[1])]; a={l[1]: l[2] for l in a if l[0]=='L'}; b=json.load(open(sys.argv[2])); assert a==b, (a, b)";
         sh("python3", &["-c".into(), py.into(), p("feed.txt"), p("slots.json")]);
+    }
+}
+
+/// il2cpp.h against the c structs the made-up game was compiled from: every field has to sit where the compiler put it
+#[test]
+fn a_header_that_matches_the_compiler() {
+    const SAME: &[(&str, &str, &str)] = &[
+        ("Player", "Player", "health speed name target scores"),
+        ("Enemy", "Enemy", "armor hits owner stats x"),
+        ("Stats", "Stats", "str dex wis luck sum"),
+        ("Type4_Spot", "Spot", "x y z"),
+        ("Coin", "Coin", "worth next marks weight"),
+        ("Purse", "Purse", "coins best note full empty"),
+        ("Bag", "Bag", "coins enemies owner left open"),
+        ("Maker", "Maker", "state who owner next left"),
+        ("Counter", "Counter", "thing any size more"),
+        ("Broken", "Broken", "why a b c d"),
+        ("Hall", "Hall", "pressed door key coin any"),
+        ("Ghost", "Ghost", "last any two three four"),
+        ("Tools", "Tools", "pairs first"),
+        ("Type0_int__string_", "Pairs", "first second"),
+    ];
+    for version in ["24.0", "24.4", "27", "31", "39", "106"] {
+        let d = dir(&format!("header{version}"));
+        let p = |n: &str| d.join(n).display().to_string();
+        sh("python3", &[format!("{SRC}/fake/game.py"), p(""), version.into()]);
+        let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).args([p("game.so"), p("game.dat"), p("all"), "--readable".into()]).output().unwrap();
+        assert!(o.status.success(), "{version} {o:?}");
+        let clang = |file: String, strict: &str| {
+            let more = ["--target=aarch64-linux-android24", "-std=c11", "-ffreestanding", "-fsyntax-only", strict, "-I", &p("all"), "-I", &p("")];
+            sh("clang", &more.iter().map(|a| a.to_string()).chain([file]).collect::<Vec<_>>());
+        };
+        // every type script.json takes or points at has to be in there
+        let py = "import json,re,sys; j=json.load(open(sys.argv[1])); h=open(sys.argv[2]).read(); s=' '.join(str(r.get('Signature')) for k,v in j.items() if k!='Addresses' for r in v); \
+            gone=set(re.findall(r'\\b(\\w+(?:_o|_c|_array))(?=\\*| \\w+[,)])', s))-set(re.findall(r'typedef struct (\\w+) ', h)); assert not gone, gone";
+        sh("python3", &["-c".into(), py.into(), p("all/script.json"), p("all/il2cpp.h")]);
+        // int, bool and object have their class looked at like any other
+        let h = fs::read_to_string(d.join("all/il2cpp.h")).unwrap();
+        assert!(h.contains("typedef struct System_Object_c System_Object_c;"), "{version}");
+        // on its own it has to go through without a word
+        fs::write(d.join("alone.c"), "#include \"il2cpp.h\"\n").unwrap();
+        clang(p("alone.c"), "-Werror");
+        let mut c = String::from("#include \"game.c\"\n#include \"il2cpp.h\"\n#define SAME(a, b, c, d) _Static_assert(__builtin_offsetof(a, b) == __builtin_offsetof(c, d), #a \".\" #b);\n");
+        for (ours, theirs, fields) in SAME {
+            for f in fields.split(' ') {
+                // Purse has its parent's fields in front, the c does that with `Coin up`
+                let _ = writeln!(c, "SAME(Fake_Space_{ours}_o, {f}, {theirs}, {f})");
+            }
+        }
+        for f in ["worth", "next", "marks", "weight"] {
+            let _ = writeln!(c, "SAME(Fake_Space_Purse_o, {f}, Coin, {f})");
+        }
+        // names c# makes up, and the ones a <int, string> parent brings along
+        for (ours, theirs) in [("Coin_o, _Rare_k__BackingField", "Coin, rare"), ("Tools_o, _size", "Tools, size"), ("Type0_int__string__o, _items", "Pairs, items"), ("Type0_int__string__o, _version", "Pairs, version")] {
+            let _ = writeln!(c, "SAME(Fake_Space_{ours}, {theirs})");
+        }
+        c += "SAME(Fake_Space_Counter_c, static_fields, Class, statics)\n";
+        c += "SAME(System_Int32_array, m_Items, Ints, items)\n";
+        c += "SAME(System_String_o, chars, String, chars)\n";
+        c += "_Static_assert(__builtin_offsetof(struct Fake_Space_Counter_statics, count) == 0, \"count\");\n";
+        c += "_Static_assert(sizeof(Fake_Space_Stats_o) == sizeof(Stats) && sizeof(Fake_Space_Type4_Spot_o) == sizeof(Spot), \"values\");\n";
+        fs::write(d.join("check.c"), c).unwrap();
+        clang(p("check.c"), "-w");
     }
 }
 

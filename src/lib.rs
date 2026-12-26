@@ -172,6 +172,9 @@ fn save(out: &str, s: &layout::Solved, b: &[u8], so: &[u8], apks: &[memmap2::Mma
                 if READABLE.load(Relaxed) {
                     to.add("script.json", l.script().as_bytes()).map_err(|e| e.to_string())?;
                     to.add("dump.cs", l.dump().as_bytes()).map_err(|e| e.to_string())?;
+                    if let Some(h) = l.header() {
+                        to.add("il2cpp.h", h.as_bytes()).map_err(|e| e.to_string())?;
+                    }
                 }
                 if SOURCE.load(Relaxed) {
                     match source::csharp(so, l, &mut to, step) {
