@@ -1,0 +1,1 @@
+one switch arm skips the second write

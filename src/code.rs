@@ -124,7 +124,7 @@ impl Folder {
             };
             // the listing is made from the .dex files at the end, and this one won't be there anymore
             if crate::READABLE.load(std::sync::atomic::Ordering::Relaxed) {
-                let text = crate::dex::Dex::read(&b).map(|d| d.listing()).unwrap_or_default();
+                let text = crate::dex::Dex::read(&b).map(|d| d.listing(&Default::default())).unwrap_or_default();
                 self.add(&format!("{n}.txt"), text.as_bytes()).map_err(|e| format!("{n}.txt: {e}"))?;
             }
             for (class, text) in &all {
@@ -255,28 +255,52 @@ fn resources(apks: &[impl Deref<Target = [u8]>], to: &mut Folder) -> Result<(), 
     Ok(())
 }
 
-/// after the folder is written, turn every .dex in it into a readable listing right beside it
-pub fn readable(dir: &Path) -> Result<usize, String> {
-    let mut n = 0;
+/// classes.dex, classes2.dex, .. classes10.dex, then whatever else there is. a phone looks in that order too
+fn order(p: &Path) -> (u32, String) {
+    let name = p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    let n = name.strip_prefix("classes").and_then(|n| n.strip_suffix(".dex")).and_then(|n| if n.is_empty() { Some(1) } else { n.parse().ok() });
+    (n.unwrap_or(u32::MAX), name)
+}
+
+/// after the folder is written, turn every .dex in it into a readable listing right beside it. how many, and how many scrambled
+/// texts are in there
+pub fn readable(dir: &Path) -> Result<(usize, usize), String> {
+    let (mut n, mut texts) = (0, 0);
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
+        let mut dexes = vec![];
         for e in fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))? {
             let p = e.map_err(|e| e.to_string())?.path();
             if p.is_dir() {
                 stack.push(p);
             } else if ext(&p.to_string_lossy().to_lowercase()) == "dex" {
-                crate::also(format_args!("listing what's in {}", p.file_name().unwrap_or_default().to_string_lossy()));
-                let b = fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-                if let Some(text) = crate::dex::Dex::read(&b).map(|d| d.listing()) {
-                    let mut out = p.into_os_string();
-                    out.push(".txt");
-                    fs::write(&out, text).map_err(|e| format!("{}: {e}", Path::new(&out).display()))?;
-                    n += 1;
-                }
+                dexes.push(p);
+            }
+        }
+        dexes.sort_by_key(|p| order(p));
+        let all = dexes.iter().map(|p| fs::read(p).map_err(|e| format!("{}: {e}", p.display()))).collect::<Result<Vec<_>, _>>()?;
+        // all the code in a folder is one app. with a part of it missing nobody knows what that part does to the rest
+        let whole = !all.is_empty() && all.iter().all(|b| crate::dex::Dex::read(b).is_some());
+        let app = crate::dalvik::App::new(all);
+        let (hidden, done) = if whole { app.hidden() } else { Default::default() };
+        if whole && !done {
+            println!("--readable: too much code to look at all of it for scrambled texts, there can be more than it says");
+        }
+        texts += hidden.iter().map(|t| t.len()).sum::<usize>();
+        let mut hidden = hidden.into_iter();
+        for p in dexes {
+            crate::also(format_args!("listing what's in {}", p.file_name().unwrap_or_default().to_string_lossy()));
+            let b = fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+            if let Some(d) = crate::dex::Dex::read(&b) {
+                let text = d.listing(&hidden.next().unwrap_or_default());
+                let mut out = p.into_os_string();
+                out.push(".txt");
+                fs::write(&out, text).map_err(|e| format!("{}: {e}", Path::new(&out).display()))?;
+                n += 1;
             }
         }
     }
-    Ok(n)
+    Ok((n, texts))
 }
 
 /// "arm64-v8a" out of lib/arm64-v8a/x.so

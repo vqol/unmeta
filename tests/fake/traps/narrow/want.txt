@@ -1,0 +1,2 @@
+the same bits give byte minus one and char 65535
+65534

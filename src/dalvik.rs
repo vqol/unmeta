@@ -47,6 +47,8 @@ enum How {
 
 type Res<T> = Result<T, String>;
 
+mod hidden;
+
 /// what's in a register. null is 0, dalvik does that too
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum V {
@@ -98,6 +100,27 @@ struct Vm<'a> {
     odd: HashSet<String>,
     /// true = it's all set, false = something in there didn't work
     ready: HashMap<String, bool>,
+    /// classes that are in there more than once
+    twice: HashSet<String>,
+    /// for answers people read: what it looked at on the way. anything that isn't certain is an error then
+    seen: Option<Seen>,
+}
+
+/// what an answer depends on
+#[derive(Default)]
+struct Seen {
+    statics: HashSet<String>,
+    /// fields of things that were there before
+    inner: HashSet<String>,
+    /// those things, and arrays with the fields they came out of
+    shared: HashSet<usize>,
+    arrays: HashMap<usize, HashSet<String>>,
+    /// static fields that got something new, other than from their own class getting ready
+    wrote: HashSet<String>,
+    /// texts that are in the code as they are
+    texts: HashSet<Vec<u16>>,
+    /// something in there can change without us seeing it
+    lost: bool,
 }
 
 impl App {
@@ -340,6 +363,8 @@ pub fn takes(sig: &str) -> Vec<&str> {
 /// what goes on in one method
 struct Frame {
     dex: usize,
+    /// the method's number in there
+    idx: usize,
     regs: Vec<Option<V>>,
     /// what the last call gave back
     last: Option<V>,
@@ -419,14 +444,19 @@ fn fit(kind: u8, n: i64) -> i64 {
 impl<'a> Vm<'a> {
     fn new(dexes: &'a [Vec<u8>]) -> Vm<'a> {
         let dexes: Vec<Dex> = dexes.iter().filter_map(|d| Dex::read(d)).collect();
-        let mut list = HashMap::new();
+        let (mut list, mut twice) = (HashMap::new(), HashSet::new());
         for (i, d) in dexes.iter().enumerate() {
             for at in d.class_defs() {
                 // android takes the first one too
-                list.entry(d.type_name(u32at(d.b, at) as usize)).or_insert((i, at));
+                let name = d.type_name(u32at(d.b, at) as usize);
+                if list.contains_key(&name) {
+                    twice.insert(name);
+                } else {
+                    list.insert(name, (i, at));
+                }
             }
         }
-        Vm { dexes, list, classes: HashMap::new(), heap: vec![], room: 0, steps: 0, statics: HashMap::new(), odd: HashSet::new(), ready: HashMap::new() }
+        Vm { dexes, list, classes: HashMap::new(), heap: vec![], room: 0, steps: 0, statics: HashMap::new(), odd: HashSet::new(), ready: HashMap::new(), twice, seen: None }
     }
 
     /// every method there is: its dex, where its class is, the method
@@ -470,6 +500,54 @@ impl<'a> Vm<'a> {
             }
         }
         out
+    }
+
+    /// something that came out of a field, or out of an array that did
+    fn share(&mut self, v: V, from: &str) {
+        let (Some(s), O(i)) = (&mut self.seen, v) else { return };
+        match &self.heap[i] {
+            Obj::Text(_) => {}
+            Obj::Of(..) => drop(s.shared.insert(i)),
+            Obj::Array(..) => { s.shared.insert(i); s.arrays.entry(i).or_default().insert(from.into()); }
+            Obj::Build(_) | Obj::Hash(..) => s.lost = true,
+        }
+    }
+
+    /// is there only one thing that can be called that?
+    fn clear(&self, names: &[&str]) -> Res<()> {
+        let odd = |n: &&&str| self.twice.contains(**n) || n.contains('\u{fffd}') || (n.starts_with("Ljava/") || n.starts_with("Landroid/util/")) && self.list.contains_key(**n);
+        match names.iter().find(odd) {
+            Some(n) if self.seen.is_some() => Err(format!("{n} could be more than one thing")),
+            _ => Ok(()),
+        }
+    }
+
+    /// can a thing be used as that? only says no when it's sure
+    fn is_a(&mut self, v: V, kind: &str) -> bool {
+        let O(i) = v else { return true };
+        match &self.heap[i] {
+            Obj::Text(_) => matches!(kind, "Ljava/lang/String;" | "Ljava/lang/CharSequence;" | "Ljava/lang/Object;" | "Ljava/lang/Comparable;" | "Ljava/io/Serializable;"),
+            Obj::Array(k, _) => kind == "Ljava/lang/Object;" || kind.strip_prefix('[').is_some_and(|x| if *k == b'L' { x.starts_with(['L', '[']) } else { x.as_bytes() == [*k] }),
+            Obj::Build(_) => !kind.starts_with('[') && kind != "Ljava/lang/String;" && !self.list.contains_key(kind),
+            Obj::Hash(..) => !kind.starts_with('[') && kind != "Ljava/lang/String;",
+            Obj::Of(c, _) => {
+                let mut at = c.clone();
+                for _ in 0..DEPTH {
+                    if at == kind {
+                        return true;
+                    }
+                    let Some(c) = self.class(&at) else { break };
+                    let (dex, def) = (c.dex, c.at);
+                    at = c.parent.clone();
+                    // an interface, or something that isn't ours: could be
+                    let d = &self.dexes[dex];
+                    if u32at(d.b, def + 12) != 0 && self.list.get(kind).is_none_or(|(x, k)| u32at(self.dexes[*x].b, k + 4) & 0x200 != 0) {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
     }
 
     fn make(&mut self, o: Obj) -> Res<V> {
@@ -551,6 +629,7 @@ impl<'a> Vm<'a> {
     fn owner(&mut self, class: &str, field: &str, fixed: bool) -> Res<String> {
         let mut at = class.to_string();
         for _ in 0..DEPTH {
+            self.clear(&[&at, field])?;
             let Some(c) = self.class(&at) else { break };
             match c.fields.get(field) {
                 Some(f) if *f == fixed => return Ok(at),
@@ -563,11 +642,19 @@ impl<'a> Vm<'a> {
 
     /// the numbers and texts its static fields start with, then whatever it does when it's used for the first time
     fn start(&mut self, name: &str, deep: usize) -> Res<()> {
-        if self.ready.contains_key(name) {
-            return Ok(());
+        if let Some(fine) = self.ready.get(name) {
+            return if *fine || self.seen.is_none() { Ok(()) } else { Err(format!("couldn't start {name}")) };
+        }
+        self.clear(&[name])?;
+        if deep > DEPTH {
+            return Err("calls itself too often".into());
         }
         let Some(c) = self.class(name) else { return Ok(()) };
-        let (dex, at, init) = (c.dex, c.at, c.methods.get("<clinit>()V").copied());
+        let (dex, at, init, parent) = (c.dex, c.at, c.methods.get("<clinit>()V").copied(), c.parent.clone());
+        // its parent goes first
+        if parent != name {
+            self.start(&parent, deep + 1)?;
+        }
         self.ready.insert(name.into(), true);
         let (mut fields, d) = (vec![], &self.dexes[dex]);
         d.members(at, &mut |m, idx, flags, _| if !m && flags & STATIC != 0 { fields.push(d.field(idx)) });
@@ -596,12 +683,18 @@ impl<'a> Vm<'a> {
         }
         self.odd.extend(odd);
         for (f, t) in texts {
+            if let Some(s) = &mut self.seen {
+                s.texts.insert(t.clone());
+            }
             let v = self.make(Obj::Text(t))?;
             self.statics.insert(f, v);
         }
         if let Some(c) = init {
-            let fine = self.run(c, vec![], deep + 1).is_ok();
-            self.ready.insert(name.into(), fine);
+            let done = self.run(c, vec![], deep + 1);
+            self.ready.insert(name.into(), done.is_ok());
+            if self.seen.is_some() {
+                done?;
+            }
         }
         Ok(())
     }
@@ -616,8 +709,11 @@ impl<'a> Vm<'a> {
         };
         self.start(&at, deep)?;
         let f = format!("{at}.{name}:{kind}");
-        match self.statics.get(&f) {
-            Some(v) => Ok(*v),
+        if let Some(s) = &mut self.seen {
+            s.statics.insert(f.clone());
+        }
+        match self.statics.get(&f).copied() {
+            Some(v) => { self.share(v, &f); Ok(v) }
             None if self.odd.contains(&f) => Err(format!("can't read what {f} starts with")),
             // nobody put anything in = it's 0. but only when we saw everything that could have
             None if self.ready.get(&at) == Some(&true) => Ok(N(0)),
@@ -636,11 +732,13 @@ impl<'a> Vm<'a> {
             _ => class.into(),
         };
         let me = format!("{name}{sig}");
+        self.clear(&[&at, class, &me])?;
         // a private one can't be replaced, and it doesn't replace anybody's either
         if how == How::Virtual && self.class(class).and_then(|c| c.methods.get(&me)).is_some_and(|m| m.flags & PRIVATE != 0) {
             at = class.into();
         }
         for _ in 0..DEPTH {
+            self.clear(&[&at])?;
             let Some(c) = self.class(&at) else { break };
             if let Some(m) = c.methods.get(&me).copied().filter(|m| how != How::Virtual || m.flags & PRIVATE == 0 || at == class) {
                 if fixed {
@@ -675,6 +773,7 @@ impl<'a> Vm<'a> {
         let a = |i: usize| args.get(i).copied().ok_or_else(String::new);
         let num = |i: usize| match a(i)? { N(n) => Ok(n), _ => Err(String::new()) };
         let words = |s: String| Obj::Text(s.encode_utf16().collect());
+        let strict = self.seen.is_some();
         // utf-8 is what you get without asking
         let charset = |vm: &Vm, v: V| -> Res<&'static str> {
             let n = match v {
@@ -691,15 +790,19 @@ impl<'a> Vm<'a> {
         let read = |b: &[u8], how: &str| -> Res<Vec<u16>> {
             match how {
                 "latin1" => Ok(b.iter().map(|b| *b as u16).collect()),
+                "utf8" if strict => Ok(std::str::from_utf8(b).map_err(|_| "those bytes aren't text")?.encode_utf16().collect()),
                 _ if how == "utf8" || b.is_ascii() => Ok(String::from_utf8_lossy(b).encode_utf16().collect()),
                 _ => Err("those bytes aren't ascii".into()),
             }
         };
-        let write = |t: &[u16], how: &str| -> Vec<u8> {
-            match how {
+        let write = |t: &[u16], how: &str| -> Res<Vec<u8>> {
+            if strict && String::from_utf16(t).map_or(true, |s| how != "utf8" && s.len() != t.len() && s.chars().any(|c| c > '\u{ffff}')) {
+                return Err("half of a letter".into());
+            }
+            Ok(match how {
                 "utf8" => String::from_utf16_lossy(t).into_bytes(),
                 _ => t.iter().map(|c| if *c < if how == "ascii" { 128 } else { 256 } { *c as u8 } else { b'?' }).collect(),
-            }
+            })
         };
         let part = |from: i64, to: i64, len: usize| -> Res<std::ops::Range<usize>> {
             if 0 <= from && from <= to && to <= len as i64 { Ok(from as usize..to as usize) } else { Err("past the end".into()) }
@@ -762,8 +865,8 @@ impl<'a> Vm<'a> {
                     ("hashCode", []) => Ok(N(t.iter().fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(*c as i32)) as i64)),
                     // a StringBuilder is only the same as itself
                     ("equals", _) => Ok(N(match (a(1)?, &self.heap[me]) { (O(i), Obj::Text(t)) => matches!(&self.heap[i], Obj::Text(x) if x == t), (x, _) => x == O(me) } as i64)),
-                    ("getBytes", []) => self.from_bytes(&write(&t, "utf8")),
-                    ("getBytes", [_]) => { let how = charset(self, a(1)?)?; self.from_bytes(&write(&t, how)) }
+                    ("getBytes", []) => self.from_bytes(&write(&t, "utf8")?),
+                    ("getBytes", [_]) => { let how = charset(self, a(1)?)?; self.from_bytes(&write(&t, how)?) }
                     ("toCharArray", []) => self.make(Obj::Array(b'C', t.iter().map(|c| N(*c as i64)).collect())),
                     ("concat", _) => { let x = self.text(a(1)?)?.to_vec(); self.make(Obj::Text([t, x].concat())) }
                     ("substring", ["I"]) => { let r = part(num(1)?, t.len() as i64, t.len())?; self.make(Obj::Text(t[r].to_vec())) }
@@ -801,6 +904,9 @@ impl<'a> Vm<'a> {
                 let to = self.array(a(2)?)?.1;
                 let w = part(num(3)?, num(3)?.saturating_add(n), to.len())?;
                 to[w].copy_from_slice(&from[r]);
+                if let Some(s) = &mut self.seen {
+                    s.lost |= from.iter().any(|v| matches!(v, O(i) if !matches!(self.heap[*i], Obj::Text(_))));
+                }
                 Ok(N(0))
             }
             ("Ljava/util/Arrays;", "copyOf" | "copyOfRange") => {
@@ -808,6 +914,9 @@ impl<'a> Vm<'a> {
                 let (from, to) = if name == "copyOf" { (0, num(1)?) } else { (num(1)?, num(2)?) };
                 if from < 0 || from > x.len() as i64 || to < from || to - from > ROOM as i64 / 16 {
                     return Err("past the end".into());
+                }
+                if let (Some(s), true) = (&mut self.seen, k == b'L') {
+                    s.lost |= x.iter().any(|v| matches!(v, O(i) if !matches!(self.heap[*i], Obj::Text(_))));
                 }
                 let new = (from..to).map(|i| x.get(i as usize).copied().unwrap_or(N(0))).collect();
                 self.make(Obj::Array(k, new))
@@ -873,7 +982,7 @@ impl<'a> Vm<'a> {
     fn run(&mut self, c: Code, args: Vec<V>, deep: usize) -> Res<V> {
         let (b, regs, ins) = body(&self.dexes[c.dex], c.at).ok_or("its code is broken")?;
         self.steps += 20 + regs as u64 / 4;
-        let mut f = Frame { dex: c.dex, regs: vec![None; regs], last: None, pc: 0 };
+        let mut f = Frame { dex: c.dex, idx: c.idx, regs: vec![None; regs], last: None, pc: 0 };
         // the last ones are what it got. a long takes two
         let kinds = self.kinds(c);
         let mut at = regs.checked_sub(ins).ok_or("its code is broken")?;
@@ -958,8 +1067,17 @@ impl<'a> Vm<'a> {
             0x19 => f.set(aa, N(short(1) << 48))?,
             0x1a | 0x1b => {
                 let t = self.dexes[f.dex].strings.get(if op == 0x1a { unit(1) } else { word(1) as u32 as usize }).and_then(|t| units(t)).ok_or("a broken text")?;
+                if let Some(s) = &mut self.seen {
+                    s.texts.insert(t.clone());
+                }
                 let v = self.make(Obj::Text(t))?;
                 f.set(aa, v)?;
+            }
+            0x1f if self.seen.is_some() => {
+                let k = self.dexes[f.dex].type_name(unit(1));
+                if !self.is_a(f.get(aa)?, &k) {
+                    return Err(format!("that's not a {k}"));
+                }
             }
             0x1d..=0x1f => {}
             0x21 => {
@@ -1043,12 +1161,21 @@ impl<'a> Vm<'a> {
             0x44..=0x51 => {
                 let i = usize::try_from(f.num(unit(1) >> 8)?).map_err(|_| "past the end")?;
                 let new = if op > 0x4a { Some(f.get(aa)?) } else { None };
-                let (k, x) = self.array(f.get(unit(1) & 255)?)?;
+                let from = f.get(unit(1) & 255)?;
+                let (k, x) = self.array(from)?;
                 let x = x.get_mut(i).ok_or("past the end")?;
                 match new {
                     Some(N(n)) => *x = N(fit(k, n)),
                     Some(v) => *x = v,
-                    None => { let v = *x; f.set(aa, v)? }
+                    None => {
+                        let v = *x;
+                        f.set(aa, v)?;
+                        if let (O(_), O(a), Some(s)) = (v, from, &self.seen) {
+                            for from in s.arrays.get(&a).cloned().unwrap_or_default() {
+                                self.share(v, &from);
+                            }
+                        }
+                    }
                 }
             }
             0x52..=0x5f => {
@@ -1063,7 +1190,14 @@ impl<'a> Vm<'a> {
                 let Obj::Of(_, all) = &mut self.heap[o] else { return Err("no such field".into()) };
                 match new {
                     Some(v) => drop(all.insert(name, if let N(n) = v { N(fit(k, n)) } else { v })),
-                    None => { let v = all.get(&name).copied().unwrap_or(N(0)); f.set(a, v)? }
+                    None => {
+                        let v = all.get(&name).copied().unwrap_or(N(0));
+                        f.set(a, v)?;
+                        if let Some(s) = self.seen.as_mut().filter(|s| s.shared.contains(&o)) {
+                            s.inner.insert(name.clone());
+                            self.share(v, &name);
+                        }
+                    }
                 }
             }
             0x60..=0x6d => {
@@ -1077,6 +1211,11 @@ impl<'a> Vm<'a> {
                     let v = f.get(aa)?;
                     let c = self.owner(&c, &format!("{n}:{k}"), true)?;
                     self.start(&c, deep)?;
+                    let d = &self.dexes[f.dex];
+                    let own = d.methods.get(f.idx).is_some_and(|m| d.type_name(m.0) == c && d.string(m.2) == "<clinit>");
+                    if let Some(s) = self.seen.as_mut().filter(|_| !own) {
+                        s.wrote.insert(format!("{c}.{n}:{k}"));
+                    }
                     self.statics.insert(format!("{c}.{n}:{k}"), if let N(x) = v { N(fit(if k.starts_with('[') { b'L' } else { kind(k) }, x)) } else { v });
                 }
             }
@@ -1115,7 +1254,7 @@ impl<'a> Vm<'a> {
     /// when that's wrong the file doesn't open, so it can't do harm
     fn sweep(&mut self, c: Code, ids: &HashSet<usize>, out: &mut Vec<(Who, Vec<Val>)>) {
         let Some((b, regs, _)) = body(&self.dexes[c.dex], c.at) else { return };
-        let mut f = Frame { dex: c.dex, regs: vec![None; regs], last: None, pc: 0 };
+        let mut f = Frame { dex: c.dex, idx: c.idx, regs: vec![None; regs], last: None, pc: 0 };
         while f.pc * 2 < b.len() {
             let w = u16at(b, f.pc * 2);
             let (op, aa) = (w & 0xff, w >> 8);

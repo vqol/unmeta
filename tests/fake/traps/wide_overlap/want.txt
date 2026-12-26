@@ -1,0 +1,1 @@
+the new long overwrites the first word of the old pair

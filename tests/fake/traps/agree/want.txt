@@ -1,0 +1,2 @@
+both paths put 321 in the same register
+321

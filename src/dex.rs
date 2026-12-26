@@ -2,6 +2,7 @@
 //! and methods written out by name. not a decompiler, a disassembler. input is hostile, so everything is bounds checked
 
 use crate::elf::u32at;
+use std::collections::HashMap;
 
 pub fn u16at(b: &[u8], o: usize) -> usize {
     b.get(o..o.wrapping_add(2)).map_or(0, |x| u16::from_le_bytes([x[0], x[1]]) as usize)
@@ -103,11 +104,11 @@ impl<'a> Dex<'a> {
         }
     }
 
-    /// the whole file as readable text, one block per class
-    pub fn listing(&self) -> String {
+    /// the whole file as readable text, one block per class. texts = what goes next to an instruction, by (where the code is, which one)
+    pub fn listing(&self, texts: &HashMap<(usize, usize), String>) -> String {
         let mut out = String::new();
         for o in self.class_defs() {
-            self.class(o, &mut out);
+            self.class(o, texts, &mut out);
         }
         out
     }
@@ -139,7 +140,7 @@ impl<'a> Dex<'a> {
         }
     }
 
-    fn class(&self, o: usize, out: &mut String) {
+    fn class(&self, o: usize, texts: &HashMap<(usize, usize), String>, out: &mut String) {
         let class_ty = u32at(self.b, o) as usize;
         let access = u32at(self.b, o + 4);
         let sup = u32at(self.b, o + 8) as usize;
@@ -178,13 +179,13 @@ impl<'a> Dex<'a> {
                     out.push_str(&format!("\n    # {title}\n"));
                 }
                 out.push_str(&format!("\n    .method {}{}\n", flags(acc, false), self.method(idx as usize)));
-                self.code(code, out);
+                self.code(code, texts, out);
                 out.push_str("    .end method\n");
             }
         }
     }
 
-    fn code(&self, off: usize, out: &mut String) {
+    fn code(&self, off: usize, texts: &HashMap<(usize, usize), String>, out: &mut String) {
         if off == 0 || off + 16 > self.b.len() {
             return;
         }
@@ -199,7 +200,8 @@ impl<'a> Dex<'a> {
         while pc * 2 + 2 <= insns.len() {
             let before = pc;
             let line = self.one(insns, &mut pc);
-            out.push_str(&format!("        {before:04x}: {line}\n"));
+            let text = texts.get(&(off, before)).map_or(String::new(), |t| format!("  # = {t:?}"));
+            out.push_str(&format!("        {before:04x}: {line}{text}\n"));
             // a decoder that can't move on would spin forever
             if pc <= before {
                 break;
@@ -547,7 +549,7 @@ mod tests {
         // every truncation of a real dex
         for n in 0..real.len() {
             if let Some(d) = Dex::read(&real[..n]) {
-                let _ = d.listing();
+                let _ = d.listing(&Default::default());
             }
         }
         // a header that claims absurd counts and offsets
@@ -556,7 +558,7 @@ mod tests {
             evil[o..o + 4].copy_from_slice(&0xffff_fff0u32.to_le_bytes());
         }
         if let Some(d) = Dex::read(&evil) {
-            let _ = d.listing();
+            let _ = d.listing(&Default::default());
         }
         // a pseudo-random pile of bytes that happens to start like a dex
         let mut rng = 0x9e3779b97f4a7c15u64;
@@ -567,7 +569,7 @@ mod tests {
             *b = (rng >> 33) as u8;
         }
         if let Some(d) = Dex::read(&junk) {
-            let _ = d.listing();
+            let _ = d.listing(&Default::default());
         }
     }
 
@@ -590,7 +592,7 @@ mod tests {
         let out = Command::new("python3").arg(dir).output().expect("run dex.py");
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let dex = Dex::read(&out.stdout).expect("not a dex");
-        let text = dex.listing();
+        let text = dex.listing(&Default::default());
         assert!(text.contains(".class public Lcom/x/T;"), "{text}");
         assert!(text.contains(".super Ljava/lang/Object;"));
         assert!(text.contains("add-int/2addr v0, v1"), "{text}");

@@ -1,0 +1,2 @@
+only the low five bits of the shift count matter
+2147483647

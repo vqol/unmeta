@@ -122,8 +122,13 @@ fn read_out(path: &std::path::Path) {
         return;
     }
     match code::readable(path) {
-        Ok(0) => println!("--readable: no .dex to list (native .so is the ghidra/ida step, not done here)"),
-        Ok(n) => println!("--readable: wrote a listing for {n} .dex file{}", if n == 1 { "" } else { "s" }),
+        Ok((0, _)) => println!("--readable: no .dex to list (native .so is the ghidra/ida step, not done here)"),
+        Ok((n, texts)) => {
+            println!("--readable: wrote a listing for {n} .dex file{}", if n == 1 { "" } else { "s" });
+            if texts > 0 {
+                println!("--readable: worked out {texts} scrambled text{} the app only makes when it runs. they're next to the calls, after `# =`", if texts == 1 { "" } else { "s" });
+            }
+        }
         Err(e) => eprintln!("--readable: {e}"),
     }
 }
