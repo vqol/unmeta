@@ -3,8 +3,11 @@
 //! nothing in here can reach the real machine: there are no files, no network and no clock
 use crate::{dex::{u16at, uleb, Dex}, elf::u32at};
 use md5::{Digest, Md5};
+use sha1::Sha1;
+use sha2::Sha256;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+use std::time::Instant;
 
 /// what goes in and what comes out
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -124,49 +127,135 @@ impl App {
 
     /// native methods the app's java hands a text or bytes, with those. that's how a lib gets its key from java
     pub fn gives(&self) -> Vec<(Who, Vec<Val>)> {
-        const MOST: usize = 64;
-        let mut out: Vec<(Who, Vec<Val>)> = vec![];
         let mut vm = Vm::new(&self.dexes);
         let mut natives = HashSet::new();
-        let mut tried = 0;
-        for d in &vm.dexes {
-            for at in d.class_defs() {
-                d.members(at, &mut |m, idx, flags, _| if m && flags & NATIVE != 0 {
-                    let sig = d.proto(d.methods.get(idx).map_or(usize::MAX, |m| m.1));
-                    if sig.contains("Ljava/lang/String;") || sig.contains("[B") {
-                        natives.insert(d.method(idx));
-                    }
-                });
+        for (d, _, m) in vm.all() {
+            if m.flags & NATIVE != 0 && hands_text(&d.proto(d.methods.get(m.idx).map_or(usize::MAX, |m| m.1))) {
+                natives.insert(d.method(m.idx));
             }
         }
-        if natives.is_empty() {
-            return out;
+        vm.handed(&natives, (64, 256), STEPS, None)
+    }
+
+    /// texts and bytes the app's code puts together. somebody who hides a key has to make it at some point
+    pub fn makes(&self, stop: Instant) -> Vec<Vec<u8>> {
+        const MOST: usize = 20_000;
+        // lots of methods, so every one gets a bit less than when we know it's needed
+        const EACH: u64 = 200_000;
+        let mut vm = Vm::new(&self.dexes);
+        let mut out = vec![];
+        // the ones that take a key. most apps have one method around those that gets called with it
+        let mut takers: HashSet<String> = HashSet::new();
+        for d in &vm.dexes {
+            takers.extend((0..d.methods.len()).map(|i| d.method(i)).filter(|m| TAKERS.iter().any(|t| m.starts_with(t))));
         }
-        for i in 0..vm.dexes.len() {
-            let ids: HashSet<usize> = (0..vm.dexes[i].methods.len()).filter(|m| natives.contains(&vm.dexes[i].method(*m))).collect();
+        let mut around = HashSet::new();
+        let all = vm.all();
+        for (i, d) in vm.dexes.iter().enumerate() {
+            let ids: HashSet<usize> = (0..d.methods.len()).filter(|m| takers.contains(&d.method(*m))).collect();
             if ids.is_empty() {
                 continue;
             }
-            let mut callers = vec![];
-            for at in vm.dexes[i].class_defs() {
-                vm.dexes[i].members(at, &mut |m, idx, flags, code| if m && code != 0 { callers.push(Code { dex: i, at: code, flags, idx }) });
-            }
-            for code in callers {
-                if out.len() >= MOST || tried >= 4 * MOST {
-                    return out;
-                }
-                if calls(&vm.dexes[i], code.at).iter().any(|m| ids.contains(m)) {
-                    // every one gets a fair go
-                    (vm.steps, vm.room, tried) = (0, 0, tried + 1);
-                    vm.heap.clear();
-                    vm.statics.clear();
-                    vm.ready.clear();
-                    vm.sweep(code, &ids, &mut out);
+            for (_, _, m) in all.iter().filter(|m| m.2.dex == i && m.2.at != 0) {
+                if hands_text(&d.proto(d.methods.get(m.idx).map_or(usize::MAX, |m| m.1))) && calls(d, m.at).iter().any(|c| ids.contains(c)) {
+                    around.insert(d.method(m.idx));
                 }
             }
         }
+        drop(all);
+        takers.extend(around);
+        for ((class, _, _), vals) in vm.handed(&takers, (4096, MOST), EACH, Some(stop)) {
+            if let ("javax/crypto/spec/PBEKeySpec", [pass, Val::Nums(b'B', salt), Val::Num(rounds), ..]) = (&class[..], &vals[..]) {
+                let salt: Vec<u8> = salt.iter().map(|b| *b as u8).collect();
+                if let (Some(pass), 1..=100_000) = (bytes(pass), *rounds) {
+                    out.extend(stretch::<Sha1>(&pass, &salt, *rounds as u32));
+                    out.extend(stretch::<Sha256>(&pass, &salt, *rounds as u32));
+                }
+            }
+            if let [Val::Nums(b'B', b), Val::Num(from), Val::Num(n), ..] = &vals[..] {
+                out.extend(usize::try_from(*from).ok().zip(usize::try_from(*n).ok()).and_then(|(f, n)| Some(b.get(f..f.checked_add(n)?)?.iter().map(|b| *b as u8).collect::<Vec<u8>>())));
+            }
+            out.extend(vals.iter().filter_map(bytes));
+        }
+        // then whatever gives one without asking for anything
+        let mut asks: Vec<(bool, Who)> = vec![];
+        for (d, at, m) in vm.all() {
+            let Some(&(_, proto, name)) = d.methods.get(m.idx) else { continue };
+            let sig = d.proto(proto);
+            if m.at != 0 && m.flags & 8 != 0 && matches!(&sig[..], "()Ljava/lang/String;" | "()[B" | "()[C") {
+                let class = d.type_name(u32at(d.b, at) as usize);
+                asks.push((LIBS.iter().any(|l| class.starts_with(l)), (class, d.string(name).into(), sig)));
+            }
+        }
+        for d in &vm.dexes {
+            for at in d.class_defs() {
+                let class = d.type_name(u32at(d.b, at) as usize);
+                // one without code of its own has nothing that isn't in the file as it is
+                let mut starts = false;
+                d.members(at, &mut |m, idx, _, code| starts |= m && code != 0 && d.methods.get(idx).is_some_and(|m| d.string(m.2) == "<clinit>"));
+                if starts {
+                    d.members(at, &mut |m, idx, flags, _| if let (false, 8.., Some(f)) = (m, flags & 8, d.fields.get(idx)) {
+                        let kind = d.type_name(f.1);
+                        if matches!(&kind[..], "Ljava/lang/String;" | "[B" | "[C") {
+                            asks.push((LIBS.iter().any(|l| class.starts_with(l)), (class.clone(), d.string(f.2).into(), kind)));
+                        }
+                    });
+                }
+            }
+        }
+        // google's own code last, nobody hides a key in there
+        asks.sort_by_key(|a| a.0);
+        for (_, (class, name, sig)) in asks.into_iter().take(MOST) {
+            if Instant::now() > stop {
+                break;
+            }
+            vm.fresh(EACH);
+            let v = if sig.starts_with('(') { vm.invoke(&class, &name, &sig, vec![], true, 0) } else { vm.get_static(&class, &name, &sig, 0) };
+            out.extend(v.and_then(|v| vm.give(v, sig.rsplit(')').next().unwrap_or(&sig))).ok().as_ref().and_then(bytes));
+        }
+        out.retain(|k| (4..=256).contains(&k.len()));
+        out.sort_unstable();
+        out.dedup();
         out
     }
+}
+
+/// java's own things that take a key or how a cipher starts
+const TAKERS: [&str; 6] = ["Ljavax/crypto/spec/SecretKeySpec;.<init>", "Ljavax/crypto/spec/IvParameterSpec;.<init>", "Ljavax/crypto/spec/GCMParameterSpec;.<init>", "Ljavax/crypto/spec/DESKeySpec;.<init>", "Ljavax/crypto/spec/DESedeKeySpec;.<init>", "Ljavax/crypto/spec/PBEKeySpec;.<init>"];
+const LIBS: [&str; 6] = ["Landroid", "Lkotlin", "Ljava", "Lcom/google/", "Lorg/apache/", "Lcom/unity3d/"];
+
+fn hands_text(sig: &str) -> bool {
+    let takes = sig.split(')').next().unwrap_or("");
+    ["Ljava/lang/String;", "[B", "[C"].iter().any(|k| takes.contains(k))
+}
+
+fn bytes(v: &Val) -> Option<Vec<u8>> {
+    match v {
+        Val::Text(t) => Some(String::from_utf16_lossy(t).into_bytes()),
+        Val::Nums(b'B', b) => Some(b.iter().map(|b| *b as u8).collect()),
+        Val::Nums(b'C', b) => Some(String::from_utf16_lossy(&b.iter().map(|b| *b as u16).collect::<Vec<_>>()).into_bytes()),
+        _ => None,
+    }
+}
+
+/// pbkdf2: a password goes through the same hash over and over. 16, 24 and 32 bytes of it
+fn stretch<H: Digest + Clone>(pass: &[u8], salt: &[u8], rounds: u32) -> Vec<Vec<u8>> {
+    let mut key = if pass.len() > 64 { H::digest(pass).to_vec() } else { pass.to_vec() };
+    key.resize(64, 0);
+    let pad = |x: u8| H::new().chain_update(key.iter().map(|b| b ^ x).collect::<Vec<_>>());
+    let (inner, outer) = (pad(0x36), pad(0x5c));
+    let hmac = |b: &[u8]| outer.clone().chain_update(inner.clone().chain_update(b).finalize()).finalize();
+    let mut all = vec![];
+    for n in 1..=2u32 {
+        let mut u = hmac(&[salt, &n.to_be_bytes()].concat());
+        let mut t = u.to_vec();
+        for _ in 1..rounds {
+            u = hmac(&u);
+            t.iter_mut().zip(u.iter()).for_each(|(a, b)| *a ^= b);
+        }
+        all.extend(t);
+    }
+    [16, 24, 32].map(|n| all[..n].to_vec()).into()
 }
 
 /// where the instructions are, and how many registers they use
@@ -312,6 +401,48 @@ impl<'a> Vm<'a> {
             }
         }
         Vm { dexes, list, classes: HashMap::new(), heap: vec![], room: 0, steps: 0, statics: HashMap::new(), ready: HashMap::new() }
+    }
+
+    /// every method there is: its dex, where its class is, the method
+    fn all(&self) -> Vec<(&Dex<'a>, usize, Code)> {
+        let mut out = vec![];
+        for (dex, d) in self.dexes.iter().enumerate() {
+            for at in d.class_defs() {
+                d.members(at, &mut |m, idx, flags, code| if m { out.push((d, at, Code { dex, at: code, flags, idx })) });
+            }
+        }
+        out
+    }
+
+    /// forget what the last one did, and give this one so many steps
+    fn fresh(&mut self, steps: u64) {
+        (self.steps, self.room) = (STEPS - steps, 0);
+        self.heap.clear();
+        self.statics.clear();
+        self.ready.clear();
+    }
+
+    /// who hands what to those. most = (answers, methods to look through)
+    fn handed(&mut self, who: &HashSet<String>, most: (usize, usize), steps: u64, stop: Option<Instant>) -> Vec<(Who, Vec<Val>)> {
+        let (mut out, mut tried) = (vec![], 0);
+        let all: Vec<Code> = if who.is_empty() { vec![] } else { self.all().into_iter().map(|m| m.2).filter(|m| m.at != 0).collect() };
+        for i in (0..self.dexes.len()).filter(|_| !who.is_empty()) {
+            let ids: HashSet<usize> = (0..self.dexes[i].methods.len()).filter(|m| who.contains(&self.dexes[i].method(*m))).collect();
+            if ids.is_empty() {
+                continue;
+            }
+            for code in all.iter().copied().filter(|m| m.dex == i) {
+                if out.len() >= most.0 || tried >= most.1 || stop.is_some_and(|s| Instant::now() > s) {
+                    return out;
+                }
+                if calls(&self.dexes[i], code.at).iter().any(|m| ids.contains(m)) {
+                    tried += 1;
+                    self.fresh(steps);
+                    self.sweep(code, &ids, &mut out);
+                }
+            }
+        }
+        out
     }
 
     fn make(&mut self, o: Obj) -> Res<V> {
@@ -998,6 +1129,15 @@ mod tests {
     }
 
     #[test]
+    fn makes_what_the_app_makes() {
+        let all = App::new(vec![DEX.to_vec()]).makes(Instant::now() + std::time::Duration::from_secs(60));
+        let has = |k: &[u8]| all.iter().any(|a| a == k);
+        assert!(has(b"ninaepbestke_13") && has(b"hidden in base64".map(|b| b ^ 0x5a).as_slice()) && has(b"this one gets asked for"), "{all:?}");
+        // one of the tests in rfc 6070
+        assert_eq!(stretch::<Sha1>(b"password", b"salt", 2)[0], [0xea, 0x6c, 0x01, 0x4d, 0xc7, 0x2d, 0x6f, 0x8c, 0xcd, 0x1e, 0xd9, 0x2a, 0xce, 0x1d, 0x41, 0xf0]);
+    }
+
+    #[test]
     fn takes_things_apart() {
         assert_eq!(takes("(I[BJ[[Ljava/lang/String;Z)V"), ["I", "[B", "J", "[[Ljava/lang/String;", "Z"]);
         assert_eq!(takes("([[[)V"), ["[[["]);
@@ -1018,7 +1158,7 @@ mod tests {
                 b[at] = next(256) as u8;
             }
             let a = App::new(vec![b]);
-            let _ = a.gives();
+            let _ = (a.gives(), a.makes(begin + std::time::Duration::from_secs(60)));
             for (n, s) in [("get", "()Ljava/lang/String;"), ("hidden", "()[B"), ("made", "[B")] {
                 let _ = a.call(KEYS, n, s, &[]);
             }

@@ -86,22 +86,31 @@ pub struct Keys {
     pub raw: Vec<Vec<u8>>,
     /// 8, 16, 24 or 32 bytes
     pub sized: Vec<Vec<u8>>,
-    /// what a cipher can start with, for the ones that need that
+    /// what a cipher can start with, for the ones that need that. all zeros isn't in there
     pub ivs: Vec<Vec<u8>>,
 }
 
 pub fn from_strings<'a>(strings: impl Iterator<Item = &'a [u8]>, arrays: &[&'a [u8]]) -> Keys {
     let raw: HashSet<&[u8]> = strings.filter(|s| (4..=256).contains(&s.len())).chain(arrays.iter().copied()).collect();
     let mut sized: HashSet<Vec<u8>> = HashSet::new();
-    let mut add = |k: &[u8]| if matches!(k.len(), 8 | 16 | 24 | 32) { sized.insert(k.to_vec()); };
+    let mut ivs: HashSet<Vec<u8>> = HashSet::new();
+    let mut add = |k: &[u8], start: bool| if matches!(k.len(), 8 | 16 | 24 | 32) {
+        sized.insert(k.to_vec());
+        if start && k.len() <= 16 && k.iter().any(|b| *b != 0) {
+            ivs.insert(k.to_vec());
+        }
+    };
     for s in &raw {
-        add(s);
+        add(s, true);
+        // java wants the whole start value, so a few odd bytes with zeros behind them never were one. they'd only look like
+        // a second one that fits
+        let text = s.iter().all(|b| (b' '..127).contains(b));
         for n in [8, 16, 24, 32] {
             // too short gets zeros, too long gets cut. nobody uses a whole paragraph though
             if s.len() < n || s.len() < 80 {
                 let mut k = s[..s.len().min(n)].to_vec();
                 k.resize(n, 0);
-                add(&k);
+                add(&k, text || s.len() >= n);
             }
         }
         if s.len() > 128 {
@@ -109,20 +118,20 @@ pub fn from_strings<'a>(strings: impl Iterator<Item = &'a [u8]>, arrays: &[&'a [
         }
         let md5 = Md5::digest(s);
         for h in [hex(&md5, false), hex(&md5, true)] {
-            add(&h);
-            add(&h[..16]);
-            add(&h[8..24]);
+            add(&h, true);
+            add(&h[..16], true);
+            add(&h[8..24], true);
         }
-        add(&md5);
-        add(&Sha1::digest(s)[..16]);
+        add(&md5, true);
+        add(&Sha1::digest(s)[..16], true);
         let sha = Sha256::digest(s);
-        add(&sha);
-        add(&sha[..16]);
+        add(&sha, true);
+        add(&sha[..16], true);
         if let Some(k) = unhex(s) {
-            add(&k);
+            add(&k, true);
         }
         if let Some(k) = unbase64(s) {
-            add(&k);
+            add(&k, true);
         }
     }
     let mut raw: Vec<Vec<u8>> = raw.into_iter().filter(|s| s.len() <= 64).map(|s| s.to_vec()).collect();
@@ -130,5 +139,7 @@ pub fn from_strings<'a>(strings: impl Iterator<Item = &'a [u8]>, arrays: &[&'a [
     // same order every run, or a problem only shows up sometimes
     raw.sort_unstable();
     sized.sort_unstable();
-    Keys { raw, sized, ivs: vec![] }
+    let mut ivs: Vec<Vec<u8>> = ivs.into_iter().collect();
+    ivs.sort_unstable();
+    Keys { raw, sized, ivs }
 }

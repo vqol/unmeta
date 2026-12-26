@@ -61,7 +61,7 @@ fn encrypted_scripts() {
 /// normal apps that hide a file, one for every way we know
 #[test]
 fn any_app() {
-    let kinds = ["ecb", "cbc", "cbc_256", "iv_in_front", "hidden_dex", "array", "gcm", "des", "des3", "rc4", "xor", "in_resources", "in_lib", "ctr", "ctr_iv", "dll", "dll_xor", "lua", "hermes", "key_in_code", "long_key_in_code"];
+    let kinds = ["ecb", "cbc", "cbc_256", "iv_in_front", "hidden_dex", "array", "gcm", "des", "des3", "rc4", "xor", "in_resources", "in_lib", "ctr", "ctr_iv", "dll", "dll_xor", "lua", "hermes", "key_in_code", "long_key_in_code", "java_made", "java_handed", "java_pbkdf2", "java_pbkdf2_256"];
     let bad: Vec<String> = kinds.iter().filter_map(|k| std::panic::catch_unwind(|| exact(&format!("any_{k}"))).err().map(|_| k.to_string())).collect();
     assert!(bad.is_empty(), "{bad:?}");
 }

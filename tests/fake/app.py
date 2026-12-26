@@ -101,9 +101,14 @@ elif kind.startswith('any_'):   # not a game, just an app that hides its files. 
     elif k=='in_lib': b=bytes((i*73+11)&255 for i in range(16)); so=('libthing.so',lib('-DBYTES='+','.join(map(str,b)))); hide('assets/config.json',NICE,aes(NICE,b))
     elif k=='unknown_iv': s=['MySecretKey12345']; files.append(('assets/config.json',aes(NICE,s[0].encode(),b'0123456789abcdeX')))   # the key fits, but the first 16 bytes stay wrong
     elif k=='unknown_iv_text': s=['MySecretKey12345']; files.append(('assets/app.js',aes(b'let a = "hello";\n'*30,s[0].encode(),os.urandom(16))))
+    # those three keys only exist after the app's java code ran, java/Vault.java has it
+    elif k=='java_made': hide('assets/config.json',NICE,aes(NICE,hashlib.md5(b'ninaepbestke_13').digest(),bytes(16)))
+    elif k=='java_handed': t=lambda b,n: bytes((c<<n|c>>8-n)&255 for c in b); hide('assets/config.bin',NICE,aes(NICE,t(b'sixteen letters!',3),t(b'and another one.',5)))
+    elif k in ('java_pbkdf2','java_pbkdf2_256'): hide('assets/config.bin',NICE,aes(NICE,hashlib.pbkdf2_hmac('sha256' if '256' in k else 'sha1',b'ninaepbestke_13',b'pinch of salt',1000,32),bytes(16)))
     elif k=='no_key': files.append(('assets/model.bin',os.urandom(5008)))
     else: sys.exit('no such kind: '+kind)
     files[0]=('classes.dex',dex(WORDS+s,arrays)); files+=extra
+    if k.startswith('java_'): files.append(('classes2.dex',open(here+'/java/classes.dex','rb').read()))
 elif kind.startswith('godot_'):   # an empty project, exported by real godot 3.6, 4.4 and 4.8 with sha256("test") as the key
     v=kind[6:]; z=zipfile.ZipFile(f'{here}/godot/{v}.zip'); files+=[(n,z.read(n)) for n in z.namelist()]
     z=zipfile.ZipFile(f'{here}/godot/want_{v.split("_")[0]}.zip'); want=[(n,z.read(n)) for n in z.namelist() if (v,n)!=('v48','data.json')]   # that one wasn't locked
