@@ -1,7 +1,7 @@
 //! runs a bit of the app's own java code, for when a lib asks java for its key. only knows numbers, texts and arrays, and the
 //! few things of java's own that keys get made with. anything else is an error, it never makes up an answer.
 //! nothing in here can reach the real machine: there are no files, no network and no clock
-use crate::{dex::{u16at, uleb, Dex}, elf::u32at};
+use crate::{dex::{u16at, uleb, Dex}, elf::u32at, smali::units};
 use md5::{Digest, Md5};
 use sha1::Sha1;
 use sha2::Sha256;
@@ -35,6 +35,15 @@ const DEPTH: usize = 64;
 const ROOM: usize = 32 << 20;
 const NATIVE: u32 = 0x100;
 const STATIC: u32 = 8;
+const PRIVATE: u32 = 2;
+
+/// how something gets called. only Virtual ones care what the thing really is
+#[derive(Clone, Copy, PartialEq)]
+enum How {
+    Static,
+    Direct,
+    Virtual,
+}
 
 type Res<T> = Result<T, String>;
 
@@ -72,6 +81,8 @@ struct Class {
     at: usize,
     parent: String,
     methods: HashMap<String, Code>,
+    /// name:kind of its own ones, and if they're static
+    fields: HashMap<String, bool>,
 }
 
 struct Vm<'a> {
@@ -83,6 +94,8 @@ struct Vm<'a> {
     room: usize,
     steps: u64,
     statics: HashMap<String, V>,
+    /// static fields that start with something we can't read
+    odd: HashSet<String>,
     /// true = it's all set, false = something in there didn't work
     ready: HashMap<String, bool>,
 }
@@ -115,7 +128,7 @@ impl App {
         let v = (|| {
             let v = if sig.starts_with('(') {
                 let args = args.iter().map(|a| vm.take(a)).collect::<Res<Vec<_>>>()?;
-                vm.invoke(&class, name, sig, args, true, 0)?
+                vm.invoke(&class, name, sig, args, How::Static, 0)?
             } else {
                 vm.get_static(&class, name, sig, 0)?
             };
@@ -223,7 +236,7 @@ impl App {
                 break;
             }
             vm.fresh(EACH);
-            let v = if sig.starts_with('(') { vm.invoke(&class, &name, &sig, vec![], true, 0) } else { vm.get_static(&class, &name, &sig, 0) };
+            let v = if sig.starts_with('(') { vm.invoke(&class, &name, &sig, vec![], How::Static, 0) } else { vm.get_static(&class, &name, &sig, 0) };
             out.extend(v.and_then(|v| vm.give(v, sig.rsplit(')').next().unwrap_or(&sig))).ok().as_ref().and_then(bytes));
         }
         out.retain(|k| (4..=256).contains(&k.len()));
@@ -413,7 +426,7 @@ impl<'a> Vm<'a> {
                 list.entry(d.type_name(u32at(d.b, at) as usize)).or_insert((i, at));
             }
         }
-        Vm { dexes, list, classes: HashMap::new(), heap: vec![], room: 0, steps: 0, statics: HashMap::new(), ready: HashMap::new() }
+        Vm { dexes, list, classes: HashMap::new(), heap: vec![], room: 0, steps: 0, statics: HashMap::new(), odd: HashSet::new(), ready: HashMap::new() }
     }
 
     /// every method there is: its dex, where its class is, the method
@@ -432,6 +445,7 @@ impl<'a> Vm<'a> {
         (self.steps, self.room) = (STEPS - steps, 0);
         self.heap.clear();
         self.statics.clear();
+        self.odd.clear();
         self.ready.clear();
     }
 
@@ -519,14 +533,32 @@ impl<'a> Vm<'a> {
         if !self.classes.contains_key(name) {
             let &(dex, at) = self.list.get(name)?;
             let d = &self.dexes[dex];
-            let mut methods = HashMap::new();
-            d.members(at, &mut |m, idx, flags, code| if let (true, Some(m)) = (m, d.methods.get(idx)) {
-                methods.insert(d.string(m.2) + &d.proto(m.1), Code { dex, at: code, flags, idx });
+            let (mut methods, mut fields) = (HashMap::new(), HashMap::new());
+            d.members(at, &mut |m, idx, flags, code| if m {
+                if let Some(m) = d.methods.get(idx) {
+                    methods.insert(d.string(m.2) + &d.proto(m.1), Code { dex, at: code, flags, idx });
+                }
+            } else if let Some(f) = d.fields.get(idx) {
+                fields.insert(format!("{}:{}", d.string(f.2), d.type_name(f.1)), flags & STATIC != 0);
             });
             let parent = d.type_name(u32at(d.b, at + 8) as usize);
-            self.classes.insert(name.into(), Class { dex, at, parent, methods });
+            self.classes.insert(name.into(), Class { dex, at, parent, methods, fields });
         }
         self.classes.get(name)
+    }
+
+    /// which class a field really belongs to. a class can use its parent's under its own name, and have one that's called the same
+    fn owner(&mut self, class: &str, field: &str, fixed: bool) -> Res<String> {
+        let mut at = class.to_string();
+        for _ in 0..DEPTH {
+            let Some(c) = self.class(&at) else { break };
+            match c.fields.get(field) {
+                Some(f) if *f == fixed => return Ok(at),
+                Some(_) => break,
+                None => at = c.parent.clone(),
+            }
+        }
+        Err(format!("don't know {class}.{field}"))
     }
 
     /// the numbers and texts its static fields start with, then whatever it does when it's used for the first time
@@ -541,28 +573,30 @@ impl<'a> Vm<'a> {
         d.members(at, &mut |m, idx, flags, _| if !m && flags & STATIC != 0 { fields.push(d.field(idx)) });
         let mut at = u32at(d.b, at + 28) as usize;
         let n = if at == 0 { 0 } else { uleb(d.b, &mut at) as usize };
-        let mut texts = vec![];
+        let (mut texts, mut odd, mut lost) = (vec![], vec![], false);
         for f in fields.into_iter().take(n) {
-            let Some(&head) = d.b.get(at) else { break };
+            // one we can't step over = no idea where the ones after it are
+            let Some(&head) = d.b.get(at).filter(|_| !lost) else { odd.push(f); lost = true; continue };
             let (kind, len) = (head & 31, (head >> 5) as usize + 1);
             at += 1;
             if matches!(kind, 0x1e | 0x1f) {
-                self.statics.insert(f, N((head >> 5) as i64 & 1));
+                self.statics.insert(f, N(if kind == 0x1f { (head >> 5) as i64 & 1 } else { 0 }));
                 continue;
             }
-            let Some(b) = d.b.get(at..at + len).filter(|b| b.len() <= 8 && kind < 0x1c) else { break };
+            let Some(b) = d.b.get(at..at + len).filter(|_| kind < 0x1c) else { odd.push(f); lost = true; continue };
             at += len;
             let raw = b.iter().rev().fold(0u64, |a, b| a << 8 | *b as u64);
             let signed = ((raw << (64 - 8 * len)) as i64) >> (64 - 8 * len);
             match kind {
                 0 | 2 | 4 | 6 => drop(self.statics.insert(f, N(signed))),
                 3 => drop(self.statics.insert(f, N(raw as i64))),
-                0x17 => texts.push((f, d.string(raw as usize))),
-                _ => {}
+                0x17 => match d.strings.get(raw as usize).and_then(|t| units(t)) { Some(t) => texts.push((f, t)), None => odd.push(f) },
+                _ => odd.push(f),
             }
         }
+        self.odd.extend(odd);
         for (f, t) in texts {
-            let v = self.make(Obj::Text(t.encode_utf16().collect()))?;
+            let v = self.make(Obj::Text(t))?;
             self.statics.insert(f, v);
         }
         if let Some(c) = init {
@@ -572,46 +606,46 @@ impl<'a> Vm<'a> {
         Ok(())
     }
 
-    /// d.field() says class.name:kind. a class can also have its parent's
+    /// d.field() says class.name:kind
     fn get_static(&mut self, class: &str, name: &str, kind: &str, deep: usize) -> Res<V> {
-        let mut at = class.to_string();
-        for _ in 0..DEPTH {
-            self.start(&at, deep)?;
-            self.steps += 10;
-            if let Some(v) = self.statics.get(&format!("{at}.{name}:{kind}")) {
-                return Ok(*v);
-            }
-            let Some(c) = self.class(&at) else { break };
-            let (dex, def, parent) = (c.dex, c.at, c.parent.clone());
-            let (mut has, d) = (false, &self.dexes[dex]);
-            d.members(def, &mut |m, idx, _, _| has |= !m && d.field(idx) == format!("{at}.{name}:{kind}"));
-            if has {
-                // nobody put anything in = it's 0. but only when we saw everything that could have
-                return if self.ready.get(&at) == Some(&true) { self.statics.insert(format!("{at}.{name}:{kind}"), N(0)); Ok(N(0)) } else { Err(format!("couldn't start {at}")) };
-            }
-            at = parent;
+        self.steps += 10;
+        let at = match self.owner(class, &format!("{name}:{kind}"), true) {
+            Ok(at) => at,
+            Err(_) if class.starts_with("Ljava/nio/charset/") => return self.make(Obj::Of(name.into(), HashMap::new())),
+            Err(e) => return Err(e),
+        };
+        self.start(&at, deep)?;
+        let f = format!("{at}.{name}:{kind}");
+        match self.statics.get(&f) {
+            Some(v) => Ok(*v),
+            None if self.odd.contains(&f) => Err(format!("can't read what {f} starts with")),
+            // nobody put anything in = it's 0. but only when we saw everything that could have
+            None if self.ready.get(&at) == Some(&true) => Ok(N(0)),
+            None => Err(format!("couldn't start {at}")),
         }
-        if class.starts_with("Ljava/nio/charset/") {
-            return self.make(Obj::Of(name.into(), HashMap::new()));
-        }
-        Err(format!("don't know {class}.{name}"))
     }
 
-    fn invoke(&mut self, class: &str, name: &str, sig: &str, args: Vec<V>, fixed: bool, deep: usize) -> Res<V> {
+    fn invoke(&mut self, class: &str, name: &str, sig: &str, args: Vec<V>, how: How, deep: usize) -> Res<V> {
+        let fixed = how == How::Static;
         if deep > DEPTH {
             return Err("calls itself too often".into());
         }
         // the thing itself knows best what it is
         let mut at = match args.first() {
-            Some(O(i)) if !fixed && name != "<init>" => if let Obj::Of(c, _) = &self.heap[*i] { c.clone() } else { class.into() },
+            Some(O(i)) if how == How::Virtual => if let Obj::Of(c, _) = &self.heap[*i] { c.clone() } else { class.into() },
             _ => class.into(),
         };
-        if fixed {
-            self.start(&at, deep)?;
+        let me = format!("{name}{sig}");
+        // a private one can't be replaced, and it doesn't replace anybody's either
+        if how == How::Virtual && self.class(class).and_then(|c| c.methods.get(&me)).is_some_and(|m| m.flags & PRIVATE != 0) {
+            at = class.into();
         }
         for _ in 0..DEPTH {
             let Some(c) = self.class(&at) else { break };
-            if let Some(m) = c.methods.get(&format!("{name}{sig}")).copied() {
+            if let Some(m) = c.methods.get(&me).copied().filter(|m| how != How::Virtual || m.flags & PRIVATE == 0 || at == class) {
+                if fixed {
+                    self.start(&at, deep)?;
+                }
                 if m.at == 0 {
                     return Err(format!("{at}.{name} is native"));
                 }
@@ -619,6 +653,9 @@ impl<'a> Vm<'a> {
                     return Err(format!("{at}.{name} gets called the wrong way"));
                 }
                 return self.run(m, args, deep + 1);
+            }
+            if name == "<init>" {
+                return Err(format!("don't know {at}.{me}"));
             }
             at = c.parent.clone();
         }
@@ -716,14 +753,15 @@ impl<'a> Vm<'a> {
                 let t = self.text(O(me)).map_err(|_| String::new())?.to_vec();
                 match (name, &takes(sig)[..]) {
                     ("toString" | "intern" | "trim", []) => {
-                        let t = if name == "trim" { String::from_utf16_lossy(&t).trim_matches(|c| c <= ' ').encode_utf16().collect() } else { t };
+                        let t = if name == "trim" { let from = t.iter().position(|c| *c > 32).unwrap_or(t.len()); t[from..t.iter().rposition(|c| *c > 32).map_or(from, |i| i + 1)].to_vec() } else { t };
                         self.make(Obj::Text(t))
                     }
                     ("length", []) => Ok(N(t.len() as i64)),
                     ("isEmpty", []) => Ok(N(t.is_empty() as i64)),
                     ("charAt", _) => usize::try_from(num(1)?).ok().and_then(|i| t.get(i)).map(|c| N(*c as i64)).ok_or_else(|| "past the end".into()),
                     ("hashCode", []) => Ok(N(t.iter().fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(*c as i32)) as i64)),
-                    ("equals", _) => Ok(N(self.text(a(1)?).is_ok_and(|x| x == t) as i64)),
+                    // a StringBuilder is only the same as itself
+                    ("equals", _) => Ok(N(match (a(1)?, &self.heap[me]) { (O(i), Obj::Text(t)) => matches!(&self.heap[i], Obj::Text(x) if x == t), (x, _) => x == O(me) } as i64)),
                     ("getBytes", []) => self.from_bytes(&write(&t, "utf8")),
                     ("getBytes", [_]) => { let how = charset(self, a(1)?)?; self.from_bytes(&write(&t, how)) }
                     ("toCharArray", []) => self.make(Obj::Array(b'C', t.iter().map(|c| N(*c as i64)).collect())),
@@ -751,8 +789,13 @@ impl<'a> Vm<'a> {
             }
             ("Ljava/lang/Integer;", "toHexString") => { let n = num(0)? as i32; self.make(words(format!("{n:x}"))) }
             ("Ljava/lang/Integer;" | "Ljava/lang/Long;", "toString") if args.len() == 1 && sig.starts_with(['(']) && !takes(sig).is_empty() => { let n = num(0)?; self.make(words(n.to_string())) }
+            // other alphabets have digits too
+            ("Ljava/lang/Character;", "digit") if num(0)? > 127 => Err("only knows that for ascii".into()),
             ("Ljava/lang/Character;", "digit") => Ok(N(u32::try_from(num(0)?).ok().and_then(char::from_u32).filter(|c| c.is_ascii()).zip(u32::try_from(num(1)?).ok().filter(|b| (2..=36).contains(b))).and_then(|(c, b)| c.to_digit(b)).map_or(-1, |d| d as i64))),
             ("Ljava/lang/System;", "arraycopy") => {
+                if self.array(a(0)?)?.0 != self.array(a(2)?)?.0 {
+                    return Err("not the same kind of array".into());
+                }
                 let (from, n) = (self.array(a(0)?)?.1.clone(), num(4)?);
                 let r = part(num(1)?, num(1)?.saturating_add(n), from.len())?;
                 let to = self.array(a(2)?)?.1;
@@ -771,12 +814,15 @@ impl<'a> Vm<'a> {
             }
             // both throw away what's not base64. flags only matter for making it
             ("Landroid/util/Base64;", "decode") => {
-                if args.len() != 2 || num(1)? & 8 != 0 {
+                if args.len() != 2 {
                     return Err(String::new());
                 }
+                let other = if num(1)? & 8 != 0 { b"+/" } else { b"-_" };
                 let b = if sig.starts_with("([B") { self.bytes(a(0)?)? } else { String::from_utf16_lossy(self.text(a(0)?)?).into_bytes() };
                 let b: Vec<u8> = b.into_iter().filter(|c| !c.is_ascii_whitespace()).collect();
-                let out = crate::keys::unbase64(&b).ok_or("that's not base64")?;
+                // android skips the letters of the other kind, and doesn't like half of an ending
+                let end = b.iter().filter(|c| **c == b'=').count();
+                let out = crate::keys::unbase64(&b).filter(|_| !b.iter().any(|c| other.contains(c)) && (end == 0 || b.len() % 4 == 0)).ok_or("that's not base64")?;
                 self.from_bytes(&out)
             }
             ("Ljava/security/MessageDigest;", "getInstance") if args.len() == 1 => {
@@ -911,8 +957,8 @@ impl<'a> Vm<'a> {
             0x18 => f.set(aa, N((0..4).fold(0u64, |v, i| v | (unit(i + 1) as u64) << (16 * i)) as i64))?,
             0x19 => f.set(aa, N(short(1) << 48))?,
             0x1a | 0x1b => {
-                let t = self.dexes[f.dex].string(if op == 0x1a { unit(1) } else { word(1) as u32 as usize });
-                let v = self.make(Obj::Text(t.encode_utf16().collect()))?;
+                let t = self.dexes[f.dex].strings.get(if op == 0x1a { unit(1) } else { word(1) as u32 as usize }).and_then(|t| units(t)).ok_or("a broken text")?;
+                let v = self.make(Obj::Text(t))?;
                 f.set(aa, v)?;
             }
             0x1d..=0x1f => {}
@@ -975,6 +1021,12 @@ impl<'a> Vm<'a> {
             0x31 => { let v = f.num(unit(1) & 255)?.cmp(&f.num(unit(1) >> 8)?) as i64; f.set(aa, N(v))? }
             0x32..=0x3d => {
                 let (x, y, by) = if op < 0x38 { (f.get(a)?, f.get(bb)?, short(1)) } else { (f.get(aa)?, N(0), short(1)) };
+                // the same text can be the same thing or two of them, that's up to java
+                if let (O(i), O(j)) = (x, y) {
+                    if i != j && matches!((&self.heap[i], &self.heap[j]), (Obj::Text(a), Obj::Text(b)) if a == b) {
+                        return Err("are those two the same text or only look like it?".into());
+                    }
+                }
                 let yes = match ((op - 0x32) % 6, x, y) {
                     (0, ..) => x == y,
                     (1, ..) => x != y,
@@ -1000,8 +1052,12 @@ impl<'a> Vm<'a> {
                 }
             }
             0x52..=0x5f => {
-                let name = self.dexes[f.dex].field(unit(1)).split_once('.').ok_or("no such field")?.1.to_string();
-                let k = kind(name.rsplit(':').next().unwrap_or("").to_string());
+                let d = &self.dexes[f.dex];
+                let &(c, k, n) = d.fields.get(unit(1)).ok_or("no such field")?;
+                let (c, k, n) = (d.type_name(c), d.type_name(k), d.string(n));
+                let name = format!("{n}:{k}");
+                let name = self.owner(&c, &name, false)? + "." + &name;
+                let k = if k.starts_with('[') { b'L' } else { kind(k) };
                 let new = if op > 0x58 { Some(f.get(a)?) } else { None };
                 let O(o) = f.get(bb)? else { return Err("null has no fields".into()) };
                 let Obj::Of(_, all) = &mut self.heap[o] else { return Err("no such field".into()) };
@@ -1019,6 +1075,7 @@ impl<'a> Vm<'a> {
                     f.set(aa, v)?;
                 } else {
                     let v = f.get(aa)?;
+                    let c = self.owner(&c, &format!("{n}:{k}"), true)?;
                     self.start(&c, deep)?;
                     self.statics.insert(format!("{c}.{n}:{k}"), if let N(x) = v { N(fit(if k.starts_with('[') { b'L' } else { kind(k) }, x)) } else { v });
                 }
@@ -1030,7 +1087,7 @@ impl<'a> Vm<'a> {
                 let v = match op {
                     // the parent's one, not its own again
                     0x6f | 0x75 => return Err(format!("super.{name}")),
-                    _ => self.invoke(&c, &name, &sig, args, matches!(op, 0x71 | 0x77), deep)?,
+                    _ => self.invoke(&c, &name, &sig, args, match op { 0x71 | 0x77 => How::Static, 0x70 | 0x76 => How::Direct, _ => How::Virtual }, deep)?,
                 };
                 f.last = Some(v);
             }
@@ -1122,6 +1179,7 @@ pub fn text_method(name: &str, sig: &str, args: &[Val]) -> Res<Val> {
 mod tests {
     use super::*;
     const DEX: &[u8] = include_bytes!("../tests/fake/java/classes.dex");
+    const HIDDEN: &[u8] = include_bytes!("../tests/fake/java/hidden.dex");
     const KEYS: &str = "com/fake/my_app/Keys";
     fn text(s: &str) -> Val {
         Val::Text(s.encode_utf16().collect())
@@ -1155,6 +1213,167 @@ mod tests {
         assert_eq!(takes("(I[BJ[[Ljava/lang/String;Z)V"), ["I", "[B", "J", "[[Ljava/lang/String;", "Z"]);
         assert_eq!(takes("([[[)V"), ["[[["]);
         assert!(takes("nonsense").is_empty() && takes("()V").is_empty());
+    }
+
+    /// one class per piece of smali. only for what javac wouldn't make
+    fn smali(classes: &[&str]) -> App {
+        let files: Vec<(String, String)> = classes.iter().enumerate().map(|(i, c)| (format!("{i}.smali"), c.to_string())).collect();
+        App::new(vec![crate::asm::read(&files, 35).unwrap()])
+    }
+
+    #[test]
+    fn texts_stay_as_they_are() {
+        // a zero, half of an emoji and a whole one. utf-8 has no way to write the second one
+        let a = smali(&[r#".class LA;
+.super Ljava/lang/Object;
+.field static s:Ljava/lang/String; = "a\u0000\ud83d-\ud83c\udfae"
+.method static code()Ljava/lang/String;
+    .registers 1
+    const-string v0, " a\u0000\ud83d-\ud83c\udfae"
+    invoke-virtual {v0}, Ljava/lang/String;->trim()Ljava/lang/String;
+    move-result-object v0
+    return-object v0
+.end method
+"#]);
+        let want = Val::Text(vec![97, 0, 0xd83d, 45, 0xd83c, 0xdfae]);
+        assert_eq!(a.field("A", "s", "Ljava/lang/String;"), Ok(want.clone()));
+        assert_eq!(a.call("A", "code", "()Ljava/lang/String;", &[]), Ok(want));
+    }
+
+    #[test]
+    fn says_so_when_it_cant_read_a_start_value() {
+        let a = App::new(vec![HIDDEN.to_vec()]);
+        assert!(a.field("com/fake/my_app/Odd", "f", "F").is_err());
+        // whatever comes after one it doesn't know still counts
+        let a = smali(&[".class LA;\n.super Ljava/lang/Object;\n.field static a:D = 1.5\n.field static b:I = 7\n.field static c:I\n"]);
+        assert!(a.field("A", "a", "D").is_err());
+        assert_eq!((a.field("A", "b", "I"), a.field("A", "c", "I")), (Ok(Val::Num(7)), Ok(Val::Num(0))));
+    }
+
+    const PARENT: &str = r#".class LP;
+.super Ljava/lang/Object;
+.field private a:I
+.field static n:I = 5
+.method constructor <init>()V
+    .registers 2
+    invoke-direct {p0}, Ljava/lang/Object;-><init>()V
+    const/4 v0, 3
+    iput v0, p0, LP;->a:I
+    return-void
+.end method
+.method private who()I
+    .registers 2
+    iget v0, p0, LP;->a:I
+    return v0
+.end method
+.method ask()I
+    .registers 2
+    invoke-direct {p0}, LP;->who()I
+    move-result v0
+    return v0
+.end method
+"#;
+    const CHILD: &str = r#".class LC;
+.super LP;
+.field private a:I
+.method constructor <init>()V
+    .registers 2
+    invoke-direct {p0}, LP;-><init>()V
+    const/4 v0, 4
+    iput v0, p0, LC;->a:I
+    return-void
+.end method
+.method private who()I
+    .registers 2
+    const/16 v0, 99
+    return v0
+.end method
+.method static parents()I
+    .registers 1
+    new-instance v0, LC;
+    invoke-direct {v0}, LC;-><init>()V
+    invoke-virtual {v0}, LC;->ask()I
+    move-result v0
+    return v0
+.end method
+.method static shared()I
+    .registers 1
+    const/4 v0, 6
+    sput v0, LC;->n:I
+    sget v0, LP;->n:I
+    return v0
+.end method
+"#;
+
+    #[test]
+    fn a_parent_keeps_its_own_things() {
+        // both have a private field `a` and a private method `who`. 99 = the child's method, 4 = the child's field
+        let a = smali(&[PARENT, CHILD]);
+        assert_eq!(a.call("C", "parents", "()I", &[]), Ok(Val::Num(3)));
+        // a static one is the same one, whichever name somebody uses for it
+        assert_eq!(a.call("C", "shared", "()I", &[]), Ok(Val::Num(6)));
+    }
+
+    #[test]
+    fn same_as_a_phone() {
+        let run = |name: &str, sig: &str, args: &[Val]| text_method(name, sig, args);
+        assert_eq!(run("trim", "()Ljava/lang/String;", &[Val::Text(vec![32, 0xd800, 1])]), Ok(Val::Text(vec![0xd800])));
+        let a = smali(&[r#".class LA;
+.super Ljava/lang/Object;
+.method static builder()Z
+    .registers 3
+    const-string v0, "abc"
+    new-instance v1, Ljava/lang/StringBuilder;
+    invoke-direct {v1, v0}, Ljava/lang/StringBuilder;-><init>(Ljava/lang/String;)V
+    invoke-virtual {v0, v1}, Ljava/lang/String;->equals(Ljava/lang/Object;)Z
+    move-result v0
+    return v0
+.end method
+.method static same()Z
+    .registers 2
+    const-string v0, "abc"
+    const-string v1, "abc"
+    if-ne v0, v1, :no
+    const/4 v0, 1
+    return v0
+    :no
+    const/4 v0, 0
+    return v0
+.end method
+.method static digit(I)I
+    .registers 2
+    const/16 v0, 10
+    invoke-static {p0, v0}, Ljava/lang/Character;->digit(CI)I
+    move-result p0
+    return p0
+.end method
+.method static decode(Ljava/lang/String;I)[B
+    .registers 2
+    invoke-static {p0, p1}, Landroid/util/Base64;->decode(Ljava/lang/String;I)[B
+    move-result-object p0
+    return-object p0
+.end method
+.method static copy()V
+    .registers 4
+    const/4 v0, 1
+    new-array v1, v0, [I
+    new-array v2, v0, [B
+    const/4 v3, 0
+    invoke-static {v1, v3, v2, v3, v0}, Ljava/lang/System;->arraycopy(Ljava/lang/Object;ILjava/lang/Object;II)V
+    return-void
+.end method
+"#]);
+        assert_eq!(a.call("A", "builder", "()Z", &[]), Ok(Val::Num(0)));
+        // java keeps one of each text in the code, others can be the same one or not. so: no idea
+        assert!(a.call("A", "same", "()Z", &[]).is_err());
+        assert_eq!(a.call("A", "digit", "(I)I", &[Val::Num(0x37)]), Ok(Val::Num(7)));
+        assert!(a.call("A", "digit", "(I)I", &[Val::Num(0x663)]).is_err());
+        assert!(a.call("A", "copy", "()V", &[]).unwrap_err().contains("kind"));
+        let decode = |s: &str, flags: i64| a.call("A", "decode", "(Ljava/lang/String;I)[B", &[text(s), Val::Num(flags)]);
+        assert_eq!(decode("-_8=", 8), Ok(Val::Nums(b'B', vec![-5, -1])));
+        assert_eq!(decode("+/8", 0), Ok(Val::Nums(b'B', vec![-5, -1])));
+        // the normal one skips those two, that's not the same as knowing them
+        assert!(decode("-_8=", 0).is_err() && decode("+/8=", 8).is_err() && decode("+/8==", 0).is_err());
     }
 
     #[test]
