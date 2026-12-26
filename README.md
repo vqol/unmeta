@@ -62,9 +62,9 @@ is missing, nothing else needs that. run the same line again to update, the app 
 
 | 🔍 look | 🔓 unlock | 📂 read |
 |---|---|---|
-| says what an app is made with and which files are locked | finds the way in by itself, and checks every file before it says it's done | folders, tabs, search, code colors, raw bytes, pictures, 3d models you can turn and sounds you can play. save it all when you're happy |
+| says what an app is made with and which files are locked | finds the way in by itself, and checks every file before it says it's done | folders, tabs, search, code colors, raw bytes, pictures, 3d models you can turn and sounds you can play. change a file right in there or in your own code editor. save it all when you're happy |
 
-there's a **phone app** too. `android/build.sh` makes an app that lists what you've got installed. tap one, it unlocks it right there and you can look through the files. no root. tried on a virtual phone with fake apps so far.
+there's a **phone app** too. `android/build.sh` makes an app that lists what you've got installed. tap one, it unlocks it right there and you can look through the files. no root. so far it's been tried on a virtual phone, with fake apps and one real one.
 
 > [!NOTE]
 > **the phone app is limited.** it unlocks and shows files, but phones are slower, so stubborn apps can run out of time there. real source code (`--source`) is only in the desktop one. pictures, models and sounds are off til you turn them on in settings. big or tricky app? use the desktop one.
