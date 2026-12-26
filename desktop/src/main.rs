@@ -3,6 +3,7 @@
 //! goes wrong in there can't take the window down with it
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod edit;
 mod engine;
 mod fonts;
 mod inside;
@@ -181,6 +182,8 @@ struct App {
     /// where it got saved
     saved: Option<PathBuf>,
     saving: Option<save::Saving>,
+    /// open this in that editor, when it's saved
+    editor: Option<(edit::Editor, String)>,
     /// waiting for an answer: save it first or throw it away?
     asking: Option<Then>,
     /// comes right after the saving. true = also when nothing got saved
@@ -269,6 +272,7 @@ impl App {
             out: temp::home().join("code"),
             size: 0,
             viewer: None,
+            editor: None,
             coming: None,
             any_locked: true,
             newest: Newest::default(),
@@ -336,7 +340,7 @@ impl App {
         let _ = std::fs::remove_dir_all(self.spare());
         let _ = std::fs::remove_dir_all(self.spare().with_extension("part"));
         self.size = 0;
-        (self.viewer, self.coming) = (None, None);
+        (self.viewer, self.coming, self.editor) = (None, None, None);
         let _ = std::fs::remove_dir_all(&self.out);
         let _ = std::fs::remove_dir_all(self.out.with_extension("part"));
     }
@@ -382,6 +386,11 @@ impl App {
         }
     }
 
+    /// the folder that counts: where it got saved, or ours til then
+    fn place(&self) -> PathBuf {
+        self.saved.clone().filter(|p| p.is_dir()).unwrap_or(self.out.clone())
+    }
+
     fn save(&mut self, ctx: &egui::Context) {
         let base = Path::new(&self.name()).file_stem().map_or("app".into(), |n| n.to_string_lossy().into_owned());
         self.note.clear();
@@ -396,18 +405,24 @@ impl App {
             return;
         }
         fonts::need(ctx, at.as_os_str().as_encoded_bytes());
-        self.saved = None;
-        self.saving = Some(save::Saving::start(self.out.clone(), at, format!("{base} code"), ctx.clone()));
+        if self.viewer.as_mut().is_some_and(|v| !v.save(ctx)) {
+            self.note = "Something you changed couldn't be saved, look at the open files".into();
+            return;
+        }
+        self.saving = Some(save::Saving::start(self.place(), at, format!("{base} code"), ctx.clone()));
     }
 
     fn lose(&self) -> Option<Lose> {
-        loses(self.engine.as_ref().map(|e| e.state(self.unlocking)), self.saving.is_some(), self.saved.is_some() && self.again.is_none())
+        loses(self.engine.as_ref().map(|e| e.state(self.unlocking)), self.saving.is_some(), self.saved.is_some() && self.again.is_none() && self.viewer.as_ref().is_none_or(|v| v.saved()))
     }
 
     /// does it, or asks first when something would be gone
     fn leave(&mut self, then: Then, ctx: &egui::Context) {
         if self.after.is_some() {
             return; // it's already going to do something, and says so
+        }
+        if let Some(v) = &mut self.viewer {
+            v.save(ctx);
         }
         if self.lose().is_some() {
             self.asking = Some(then);
@@ -513,9 +528,19 @@ impl App {
     fn saved(&mut self, ctx: &egui::Context) {
         let Some(end) = self.saving.as_ref().and_then(|s| s.now().end) else { return };
         self.saving = None;
+        let (editor, done) = (self.editor.take(), matches!(end, Ok(Some(_))));
         self.note = match end {
             Ok(Some(to)) => {
-                let say = format!("Saved to {}", to.display());
+                let mut say = format!("Saved to {}", to.display());
+                if let Some(v) = &mut self.viewer {
+                    v.held = false;
+                    v.moved(to.clone());
+                    v.save(ctx); // what got typed while it copied
+                    if let Some((e, file)) = editor {
+                        v.outside = true;
+                        say = e.open(&to, &to.join(file)).map_or_else(|e| e, |_| say);
+                    }
+                }
                 self.saved = Some(to);
                 say
             }
@@ -523,7 +548,7 @@ impl App {
             Err(e) => format!("Couldn't save it: {e}"),
         };
         if let Some((then, anyway)) = self.after.take() {
-            if anyway || self.saved.is_some() {
+            if anyway || done && self.lose().is_none() {
                 self.go(then, ctx);
             } else {
                 self.page = Page::App; // it says why there
@@ -679,8 +704,9 @@ impl App {
     fn done(&mut self, ui: &mut Ui, run: &engine::Run) {
         let (l, ctx) = (self.look, ui.ctx().clone());
         if self.viewer.is_none() {
+            let place = self.place();
             let rx = self.coming.get_or_insert_with(|| {
-                let ((tx, rx), out, got, code, ctx) = (channel(), self.out.clone(), run.got.clone(), run.code(), ctx.clone());
+                let ((tx, rx), out, got, code, ctx) = (channel(), place, run.got.clone(), run.code(), ctx.clone());
                 std::thread::spawn(move || {
                     let (all, bad) = files_in(&out).map_or_else(|e| (vec![], format!("Couldn't list the files: {e}")), |a| (a, String::new()));
                     all.iter().for_each(|f| fonts::need(&ctx, f.0.as_bytes()));
@@ -703,6 +729,7 @@ impl App {
         let Some(mut v) = self.viewer.take() else { return };
         self.remember(run, engine::State::Done);
         let (head, sub) = run.words(engine::State::Done, self.any_locked, self.size);
+        let mut save = false;
         egui::Frame::new().inner_margin(egui::Margin::symmetric(4, 0)).show(ui, |ui| ui.horizontal(|ui| {
             ui.set_height(48.0);
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -714,8 +741,8 @@ impl App {
                     let now = s.now();
                     self.note = format!("Saving, {} of {}", engine::size(now.done), engine::size(now.all));
                     l.bar(ui, now.done as f32 / now.all.max(1) as f32, 120.0);
-                } else if l.push(ui, Some(icon::SAVE), "Save folder…", "", true, 0.0).clicked() {
-                    self.save(&ctx);
+                } else {
+                    save = l.push(ui, Some(icon::SAVE), "Save folder…", "", true, 0.0).clicked();
                 }
                 if l.quiet(ui, "Log").clicked() {
                     v.log(self.log_text(), &ctx);
@@ -786,8 +813,33 @@ impl App {
         } else if gone {
             self.again = None;
         }
+        v.held = self.saving.is_some();
         v.show(ui, l);
+        let wants = v.wants.take();
         self.viewer = Some(v);
+        if let Some((e, file)) = wants {
+            // the folder in here is gone when this closes, so another program only gets the saved one
+            match self.saved.clone().filter(|p| p.is_dir()) {
+                Some(p) => {
+                    if let Some(v) = &mut self.viewer {
+                        v.save(&ctx);
+                        v.outside = true;
+                    }
+                    self.note = e.open(&p, &p.join(&file)).map_or_else(|e| e, |_| format!("Opened in {}", e.name));
+                }
+                None if self.saving.is_some() => self.editor = Some((e, file)),
+                None => {
+                    self.editor = Some((e, file));
+                    save = true;
+                }
+            }
+        }
+        if save {
+            self.save(&ctx);
+            if self.saving.is_none() {
+                self.editor = None; // changed their mind
+            }
+        }
     }
 
     fn spare(&self) -> PathBuf {
@@ -808,8 +860,8 @@ impl App {
     }
 
     /// puts what came out of that where it belongs
-    fn tried_again(&mut self) {
-        if self.saving.is_some() {
+    fn tried_again(&mut self, ctx: &egui::Context) {
+        if self.saving.is_some() || self.viewer.as_mut().is_some_and(|v| self.again.is_some() && !v.save(ctx)) {
             return; // or half of it would be in what's getting saved
         }
         let Some(e) = self.again.as_ref().filter(|e| e.state(true) != engine::State::Working) else { return };
@@ -818,12 +870,13 @@ impl App {
         if let Some(e) = &self.engine {
             e.log().extend(["".to_string(), "only the c# again:".into()].into_iter().chain(log));
         }
-        let (from, to) = (self.spare().join("source/csharp"), self.out.join("source/csharp"));
-        let moved = from.is_dir() && std::fs::create_dir_all(self.out.join("source")).and_then(|_| std::fs::rename(&from, &to)).is_ok();
+        let (from, at) = (self.spare().join("source/csharp"), self.place().join("source"));
+        // copied, where it got saved can be another disk
+        let moved = from.is_dir() && !at.join("csharp").exists() && std::fs::create_dir_all(&at).is_ok() && matches!(save::copy(&from, &at, "csharp", &mut |_, _| true), Ok(Some(_)));
         let _ = std::fs::remove_dir_all(self.spare());
         if moved {
-            // the list of files gets made again with those in it, and it isn't what got saved anymore
-            (self.viewer, self.missing, self.saved) = (None, None, None);
+            // the list of files gets made again with those in it
+            (self.viewer, self.missing) = (None, None);
             self.note = "The C# code is there now".into();
         } else if let (Some(old), Some(v)) = (&mut self.missing, &self.viewer) {
             let failed = run.words(engine::State::Failed, true, 0).1;
@@ -1166,6 +1219,9 @@ impl eframe::App for App {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
         }
+        if let Some(v) = &mut self.viewer {
+            v.save(&egui::Context::default());
+        }
         self.clean();
         self.phone.clean(true);
         temp::done();
@@ -1183,7 +1239,7 @@ impl eframe::App for App {
         self.look = Look::new(dark, self.set.accent);
         self.look.apply(ctx);
         self.saved(ctx);
-        self.tried_again();
+        self.tried_again(ctx);
         if ctx.input(|i| i.viewport().close_requested()) && !self.sure && (self.after.is_some() || self.lose().is_some()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             // it can be closed from the taskbar too, nobody would see the question then

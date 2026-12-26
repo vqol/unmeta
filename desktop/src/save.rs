@@ -53,7 +53,7 @@ fn names<'a>(at: &'a Path, base: &'a str) -> impl Iterator<Item = PathBuf> + 'a 
 }
 
 /// say gets how far it is and says if it should go on
-fn copy(from: &Path, at: &Path, base: &str, say: &mut dyn FnMut(u64, u64) -> bool) -> Result<Option<PathBuf>, String> {
+pub fn copy(from: &Path, at: &Path, base: &str, say: &mut dyn FnMut(u64, u64) -> bool) -> Result<Option<PathBuf>, String> {
     let full = || format!("no free name for \"{base}\" in {}", at.display());
     // whoever makes the folder has it, so two at once can't end up in the same one
     let mut part = None;

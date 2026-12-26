@@ -1,4 +1,5 @@
-//! the files that came out, like a code editor: a tree on the left, open files in tabs on the right. only for reading
+//! the files that came out, like a code editor: a tree on the left, open files in tabs on the right. changing one is in `edit.rs`
+use crate::edit::{self, Edit, Editor, LINE};
 use crate::engine::{size, Code};
 use crate::look::{icon, mix, Look};
 use crate::model::{Beside, Model};
@@ -8,8 +9,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 /// more than this of one file doesn't get loaded
 const MOST: u64 = 64 << 20;
@@ -19,7 +20,6 @@ const TABS: usize = 12;
 const LOG: &str = "unmeta.log";
 /// how much further in a folder's files are. java goes deep, so not much
 const STEP: f32 = 12.0;
-const LINE: f32 = 20.0;
 /// a file bigger than this only gets searched when enter gets pressed, or every letter typed would hang
 const QUICK: usize = 4 << 20;
 /// how long to wait for something before saying that it takes a bit
@@ -52,6 +52,15 @@ pub struct Viewer {
     show_it: bool,
     /// put the cursor in the search for files
     search: bool,
+    /// the code editors on this computer
+    editors: Arc<OnceLock<Vec<Editor>>>,
+    /// open this file in that one. whoever has the viewer does it, the folder has to be saved first
+    pub wants: Option<(Editor, String)>,
+    /// the folder's getting copied right now, so nothing in it can change
+    pub held: bool,
+    /// files can change because they're open somewhere else too
+    pub outside: bool,
+    looked: Instant,
 }
 
 #[derive(Default)]
@@ -84,6 +93,9 @@ struct Doc {
     missed: bool,
     /// where all of the matches start
     hits: Vec<usize>,
+    edit: Option<Edit>,
+    /// when it got changed last, when it was read
+    stamp: Option<SystemTime>,
 }
 
 enum Kind {
@@ -394,6 +406,18 @@ fn hex(b: &[u8], row: usize) -> String {
     format!("{h} {t}")
 }
 
+fn color(i: Ink, l: Look) -> Color32 {
+    match i {
+        Ink::Plain => l.ink,
+        Ink::Word => l.accent_text(),
+        Ink::Text => if l.dark { Color32::from_rgb(0x9a, 0xd5, 0xa0) } else { Color32::from_rgb(0x2b, 0x73, 0x2f) },
+        Ink::Number => if l.dark { Color32::from_rgb(0xe8, 0xb0, 0x6c) } else { Color32::from_rgb(0x9a, 0x55, 0x00) },
+        Ink::Note => l.dim,
+        Ink::Name => if l.dark { Color32::from_rgb(0x74, 0xd4, 0xe4) } else { Color32::from_rgb(0x00, 0x6d, 0x80) },
+        Ink::Call => if l.dark { Color32::from_rgb(0xb5, 0xac, 0xff) } else { Color32::from_rgb(0x57, 0x42, 0xc4) },
+    }
+}
+
 impl Doc {
     fn new(name: &str, bytes: Vec<u8>, total: u64, ctx: &egui::Context, beside: Beside) -> Doc {
         // width and height come first in a png. a tiny file can claim to be huge
@@ -414,7 +438,7 @@ impl Doc {
 
     /// for as long as it's still being read
     fn empty(name: &str, total: u64) -> Doc {
-        Doc { name: name.into(), bytes: vec![], total, kind: Kind::Coming, model: None, sound: None, raw: false, hit: None, jump: None, missed: false, hits: vec![] }
+        Doc { name: name.into(), bytes: vec![], total, kind: Kind::Coming, model: None, sound: None, raw: false, hit: None, jump: None, missed: false, hits: vec![], edit: None, stamp: None }
     }
 
     fn row_at(&self, at: usize) -> usize {
@@ -477,7 +501,23 @@ impl Doc {
         }
     }
 
-    fn show(&mut self, ui: &mut Ui, l: Look) {
+    /// true = the file got changed
+    fn show(&mut self, ui: &mut Ui, l: Look, at: &std::path::Path) -> bool {
+        let ext = self.name.rsplit('.').next().unwrap_or("").to_lowercase();
+        if let Some(e) = &mut self.edit {
+            // the search goes by rows, a long line has more than one of those
+            let line = |row: usize| match &self.kind {
+                Kind::Text(rows, _) => rows[..=row.min(rows.len().saturating_sub(1))].iter().rev().find(|r| r.1 > 0).map_or(0, |r| r.1 - 1),
+                _ => 0,
+            };
+            let hit = self.hit.map(|h| match &self.kind { Kind::Text(rows, _) => rows.partition_point(|r| r.0 <= h.0).saturating_sub(1), _ => 0 });
+            return e.show(ui, l, at, self.jump.take().map(line), hit.map(line), &|s| paint(s, &ext).into_iter().map(|(to, i)| (to, color(i, l))).collect());
+        }
+        self.read(ui, l, &ext);
+        false
+    }
+
+    fn read(&mut self, ui: &mut Ui, l: Look, ext: &str) {
         if let (Some(Ok(m)), false) = (&mut self.model, self.raw) {
             return m.show(ui, l);
         }
@@ -519,16 +559,6 @@ impl Doc {
         if let Some(row) = self.jump.take() {
             area = area.vertical_scroll_offset((row as f32 * LINE - ui.available_height() / 2.0).max(0.0));
         }
-        let ext = self.name.rsplit('.').next().unwrap_or("").to_lowercase();
-        let color = |i: Ink| match i {
-            Ink::Plain => l.ink,
-            Ink::Word => l.accent_text(),
-            Ink::Text => if l.dark { Color32::from_rgb(0x9a, 0xd5, 0xa0) } else { Color32::from_rgb(0x2b, 0x73, 0x2f) },
-            Ink::Number => if l.dark { Color32::from_rgb(0xe8, 0xb0, 0x6c) } else { Color32::from_rgb(0x9a, 0x55, 0x00) },
-            Ink::Note => l.dim,
-            Ink::Name => if l.dark { Color32::from_rgb(0x74, 0xd4, 0xe4) } else { Color32::from_rgb(0x00, 0x6d, 0x80) },
-            Ink::Call => if l.dark { Color32::from_rgb(0xb5, 0xac, 0xff) } else { Color32::from_rgb(0x57, 0x42, 0xc4) },
-        };
         area.show_rows(ui, LINE, n, |ui, range| {
             ui.set_min_width(left + wide as f32 * letter + 24.0);
             for row in range {
@@ -541,7 +571,7 @@ impl Doc {
                             let end = rows.get(row + 1).map_or(self.bytes.len(), |r| r.0);
                             let s = String::from_utf8_lossy(&self.bytes[at..end]);
                             let s = s.trim_end_matches(['\n', '\r']).to_string();
-                            let p = paint(&s, &ext);
+                            let p = paint(&s, ext);
                             (if line == 0 { String::new() } else { line.to_string() }, at, s, p)
                         }
                         _ => {
@@ -564,7 +594,7 @@ impl Doc {
                     let mut job = egui::text::LayoutJob::default();
                     let mut from = 0;
                     for (to, ink) in paint {
-                        let mut f = egui::TextFormat::simple(font.clone(), color(ink));
+                        let mut f = egui::TextFormat::simple(font.clone(), color(ink, l));
                         // only when the letters are where the bytes are, a broken one takes more room than it did in the file
                         if let (Kind::Text(..), Some((a, b)), false) = (&self.kind, self.hit, text.contains('\u{fffd}')) {
                             let cut = |x: usize| x.saturating_sub(start).clamp(from, to);
@@ -592,7 +622,9 @@ impl Viewer {
     pub fn new(root: PathBuf, all: Vec<(String, u64)>, got: &[String], code: Code, ctx: &egui::Context) -> Viewer {
         // "global-metadata.dat v31" is just the file
         let got: HashSet<String> = got.iter().map(|g| if g.starts_with("global-metadata.dat v") { "global-metadata.dat".into() } else { g.clone() }).collect();
-        let mut v = Viewer { root, got, tree: tree(all.iter().enumerate().map(|(i, f)| (i, &f.0[..]))), all: Arc::new(all), best: vec![], code, main: None, go: None, shown: 0, coming: vec![], open: HashSet::new(), filter: String::new(), rows: vec![], tabs: vec![], on: 0, find: String::new(), show_it: false, search: false };
+        let mut v = Viewer { root, got, tree: tree(all.iter().enumerate().map(|(i, f)| (i, &f.0[..]))), all: Arc::new(all), best: vec![], code, main: None, go: None, shown: 0, coming: vec![], open: HashSet::new(), filter: String::new(), rows: vec![], tabs: vec![], on: 0, find: String::new(), show_it: false, search: false, editors: Arc::default(), wants: None, held: false, outside: false, looked: Instant::now() };
+        let editors = v.editors.clone();
+        std::thread::spawn(move || editors.set(edit::known()));
         // start with something worth looking at
         v.main = own_code(&v.all, code, &|i| {
             let mut s = String::new();
@@ -662,8 +694,13 @@ impl Viewer {
             self.on = on;
             return;
         }
+        self.load(name.clone(), total, ctx, self.reader(name, total));
+    }
+
+    fn reader(&self, name: String, total: u64) -> impl FnOnce(&egui::Context) -> Doc + Send + 'static {
         let (root, all) = (self.root.clone(), self.all.clone());
-        self.load(name.clone(), total, ctx, move |ctx| {
+        move |ctx| {
+            let stamp = changed(&root.join(&name));
             let read = |name: &str| {
                 let mut b = vec![];
                 std::fs::File::open(root.join(name)).and_then(|f| f.take(MOST).read_to_end(&mut b)).map(|_| b)
@@ -674,16 +711,79 @@ impl Viewer {
                 read(name).ok().filter(|b| b.len() as u64 == *total)
             };
             match read(&name) {
-                Ok(b) => Doc::new(&name, b, total, ctx, &near),
+                Ok(b) => Doc { stamp, ..Doc::new(&name, b, total, ctx, &near) },
                 Err(e) => Doc::new(&name, format!("couldn't open it: {e}").into_bytes(), 0, ctx, &|_| None),
             }
+        }
+    }
+
+    /// what's in this tab isn't what's in the file anymore. the old one stays til the new one's there
+    fn again(&mut self, i: usize, ctx: &egui::Context) {
+        let name = self.tabs[i].name.clone();
+        let Ok(m) = std::fs::metadata(self.root.join(&name)) else { return };
+        if let Some(f) = Arc::make_mut(&mut self.all).iter_mut().find(|f| f.0 == name) {
+            f.1 = m.len();
+        }
+        let ((tx, rx), read, ctx) = (channel(), self.reader(name.clone(), m.len()), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(read(&ctx));
+            ctx.request_repaint();
         });
+        self.coming.retain(|c| c.0 != name);
+        self.coming.push((name, rx));
+    }
+
+    /// writes down everything that got typed. false = something couldn't be
+    pub fn save(&mut self, ctx: &egui::Context) -> bool {
+        if !self.held {
+            for i in 0..self.tabs.len() {
+                let at = self.root.join(&self.tabs[i].name);
+                if self.tabs[i].edit.as_mut().is_some_and(|e| e.save(&at)) {
+                    self.again(i, ctx);
+                }
+            }
+        }
+        self.saved()
+    }
+
+    pub fn saved(&self) -> bool {
+        !self.tabs.iter().any(|t| t.edit.as_ref().is_some_and(Edit::changed))
+    }
+
+    /// there's a copy of everything over there now, and from here on that's the one that counts
+    pub fn moved(&mut self, to: PathBuf) {
+        self.root = to;
+        for t in &mut self.tabs {
+            t.stamp = changed(&self.root.join(&t.name));
+        }
+    }
+
+    /// did another program change what's open? only looks once a second
+    fn follow(&mut self, ctx: &egui::Context) {
+        if !self.outside || self.looked.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.looked = Instant::now();
+        ctx.request_repaint_after(Duration::from_secs(1));
+        for i in 0..self.tabs.len() {
+            let t = &self.tabs[i];
+            if t.stamp.is_some() && t.edit.as_ref().is_none_or(|e| !e.changed()) && !self.coming.iter().any(|c| c.0 == t.name) {
+                let now = changed(&self.root.join(&t.name));
+                if now.is_some() && now != t.stamp {
+                    self.again(i, ctx);
+                }
+            }
+        }
     }
 
     /// in a new tab. a big one takes seconds, so that's on a thread
     fn load(&mut self, name: String, total: u64, ctx: &egui::Context, read: impl FnOnce(&egui::Context) -> Doc + Send + 'static) {
-        if self.tabs.len() == TABS {
-            self.tabs.remove(0);
+        if self.tabs.len() >= TABS {
+            self.save(ctx);
+            // never one that couldn't be saved
+            if let Some(i) = self.tabs.iter().position(|t| !t.edit.as_ref().is_some_and(Edit::changed)) {
+                self.tabs.remove(i);
+            }
         }
         self.tabs.push(Doc::empty(&name, total));
         self.on = self.tabs.len() - 1;
@@ -703,7 +803,15 @@ impl Viewer {
         for (name, rx) in std::mem::take(&mut self.coming).into_iter().rev() {
             let Some(t) = self.tabs.iter_mut().find(|t| t.name == name) else { continue };
             match rx.recv_timeout(std::mem::take(&mut left)) {
-                Ok(d) => *t = d,
+                Ok(mut d) => {
+                    // still the same tab, so it stays where it was
+                    d.raw = t.raw;
+                    d.edit = t.edit.take();
+                    if let Some(e) = &mut d.edit {
+                        e.follow(&d.bytes);
+                    }
+                    *t = d;
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => self.coming.push((name, rx)),
                 // the thread's gone without an answer
                 Err(_) => (t.kind, t.model) = (Kind::Hex, Some(Err("something in it broke the viewer".into()))),
@@ -720,12 +828,22 @@ impl Viewer {
 
     pub fn show(&mut self, ui: &mut Ui, l: Look) {
         self.arrived(Duration::ZERO);
+        self.follow(ui.ctx());
+        for i in 0..if self.held { 0 } else { self.tabs.len() } {
+            let at = self.root.join(&self.tabs[i].name);
+            if self.tabs[i].edit.as_mut().is_some_and(|e| e.tick(&at, ui.ctx())) {
+                self.again(i, ui.ctx());
+            }
+        }
         let ctrl = |ui: &Ui, k| ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, k));
         if ctrl(ui, egui::Key::P) {
             self.search = true;
         }
+        if ctrl(ui, egui::Key::S) {
+            self.save(ui.ctx());
+        }
         if ctrl(ui, egui::Key::W) && !self.tabs.is_empty() {
-            self.close(self.on);
+            self.shut(self.on, ui.ctx());
         }
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab)) && !self.tabs.is_empty() {
             self.on = (self.on + 1) % self.tabs.len();
@@ -735,6 +853,16 @@ impl Viewer {
         egui::TopBottomPanel::bottom("about").exact_height(26.0).show_separator_line(false).frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 0))).show_inside(ui, |ui| self.about(ui, l));
         egui::SidePanel::left("tree").resizable(true).default_width(290.0).width_range(170.0..=(wide * 0.5).max(180.0)).show_separator_line(false).frame(pane(l.card).inner_margin(egui::Margin { left: 8, right: 8, top: 8, bottom: 0 })).show_inside(ui, |ui| self.list(ui, l));
         egui::CentralPanel::default().frame(pane(l.code).outer_margin(egui::Margin { left: 8, ..Default::default() })).show_inside(ui, |ui| self.page(ui, l));
+    }
+
+    /// saves it first. it stays open when that doesn't work
+    fn shut(&mut self, i: usize, ctx: &egui::Context) {
+        self.save(ctx);
+        if self.tabs[i].edit.as_ref().is_some_and(Edit::changed) {
+            self.on = i;
+        } else {
+            self.close(i);
+        }
     }
 
     fn close(&mut self, i: usize) {
@@ -756,7 +884,7 @@ impl Viewer {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(l.text(&format!("{}  ·  {big}", t.kind()), 12.0).color(l.dim));
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                if self.unlocked(&t.name) {
+                if self.unlocked(&t.name) && t.edit.is_none() {
                     let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
                     l.icon(ui, r.center(), icon::UNLOCKED, 13.0, l.good);
                     ui.label(l.text("Was locked, opened and checked", 12.0).color(l.good));
@@ -1011,7 +1139,7 @@ impl Viewer {
             });
         });
         if let Some(i) = close {
-            self.close(i);
+            self.shut(i, ui.ctx());
         }
         // only the one that's open makes noise
         for (_, t) in self.tabs.iter().enumerate().filter(|(i, _)| *i != self.on) {
@@ -1024,12 +1152,24 @@ impl Viewer {
         }
         let song = t.sound.is_some();
         let solid = matches!(t.model, Some(Ok(_)));
-        let (picture, name) = (matches!(t.kind, Kind::Image(_)) || (solid || song) && !t.raw, t.name.clone());
+        let editing = t.edit.is_some();
+        let (picture, name) = (!editing && (matches!(t.kind, Kind::Image(_)) || (solid || song) && !t.raw), t.name.clone());
         egui::Frame::new().inner_margin(egui::Margin::symmetric(12, 0)).show(ui, |ui| ui.horizontal(|ui| {
             ui.set_height(38.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if solid || song {
+                if editing {
+                    if l.quiet(ui, "Done").clicked() && (self.save(ui.ctx()) || !self.tabs[self.on].edit.as_ref().unwrap().changed()) {
+                        self.tabs[self.on].edit = None;
+                    }
+                    if let Some(e) = &self.tabs[self.on].edit {
+                        let (say, ok) = e.say(self.held);
+                        ui.add(egui::Label::new(l.text(&say, 12.5).color(if ok { l.good } else { l.bad })).truncate()).on_hover_text(&say);
+                    }
+                } else if name != LOG && !matches!(self.tabs[self.on].kind, Kind::Coming) {
+                    self.edit(ui, l);
+                }
+                if (solid || song) && !editing {
                     let t = &mut self.tabs[self.on];
                     if l.quiet(ui, if t.raw && song { "Listen to it" } else if t.raw { "See it in 3d" } else { "See what's in the file" }).clicked() {
                         t.raw = !t.raw;
@@ -1093,8 +1233,47 @@ impl Viewer {
                 });
             });
         }));
-        self.tabs[self.on].show(ui, l);
+        let at = self.root.join(&name);
+        if self.tabs[self.on].show(ui, l, &at) {
+            self.again(self.on, ui.ctx());
+        }
     }
+
+    /// the button, and what it can be opened with
+    fn edit(&mut self, ui: &mut Ui, l: Look) {
+        let b = l.quiet(ui, "Edit");
+        let t = &mut self.tabs[self.on];
+        let can = edit::can(&t.bytes, t.bytes.len() as u64 == t.total && t.stamp.is_some());
+        egui::Popup::menu(&b).show(|ui| {
+            ui.set_width(250.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.add_enabled_ui(can.is_ok(), |ui| if l.row(ui, "Built-in", false).clicked() {
+                (t.edit, t.raw) = (Some(Edit::new(&t.bytes)), true);
+                ui.close();
+            });
+            let note = |ui: &mut Ui, s: &str| ui.horizontal_wrapped(|ui| {
+                ui.add_space(12.0);
+                ui.label(l.text(s, 12.0).color(l.dim));
+            });
+            note(ui, can.err().unwrap_or("Right here, saves by itself"));
+            let known = self.editors.get().map_or(&[][..], |e| e);
+            if !known.is_empty() {
+                ui.add_space(4.0);
+                ui.separator();
+                for e in known {
+                    if l.row(ui, e.name, false).clicked() {
+                        self.wants = Some((e.clone(), t.name.clone()));
+                        ui.close();
+                    }
+                }
+            }
+            note(ui, if known.is_empty() { "Found no code editors on this computer" } else { "They open the folder where you saved it" });
+        });
+    }
+}
+
+fn changed(f: &std::path::Path) -> Option<SystemTime> {
+    std::fs::metadata(f).ok()?.modified().ok()
 }
 
 /// a picture for what kind of file it is
@@ -1227,6 +1406,63 @@ mod tests {
         v.arrived(Duration::from_secs(5));
         assert_eq!(v.tabs[1].bytes, b"done");
         assert!(v.coming.is_empty() && v.tabs.len() == 3);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn what_got_typed_ends_up_in_the_right_folder() {
+        let d = std::env::temp_dir().join(format!("unmeta-test-{}-typed", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (ours, theirs) = (d.join("ours"), d.join("theirs"));
+        let names: Vec<String> = (0..TABS + 1).map(|i| format!("{i}.txt")).collect();
+        for at in [&ours, &theirs] {
+            std::fs::create_dir_all(at).unwrap();
+            names.iter().for_each(|n| std::fs::write(at.join(n), "old").unwrap());
+        }
+        let ctx = egui::Context::default();
+        let mut v = Viewer::new(ours.clone(), names.iter().map(|n| (n.clone(), 3)).collect(), &[], Code::Other, &ctx);
+        let wait = |v: &mut Viewer| while !v.coming.is_empty() { v.arrived(Duration::from_millis(20)) };
+        let start = |v: &mut Viewer, i: usize, s: &str| {
+            let mut e = Edit::new(&v.tabs[i].bytes);
+            edit::typed(&mut e, s);
+            v.tabs[i].edit = Some(e);
+        };
+        let says = |at: &PathBuf, n: &str| std::fs::read_to_string(at.join(n)).unwrap();
+        v.open(0, &ctx);
+        wait(&mut v);
+        start(&mut v, 0, "longer");
+        assert!(!v.saved() && v.save(&ctx) && v.saved() && says(&ours, "0.txt") == "longer");
+        wait(&mut v);
+        // the rest of the viewer knows too: how big it is, and it's still being edited
+        assert!(v.tabs[0].bytes == b"longer" && v.all[0].1 == 6 && v.tabs[0].edit.is_some());
+        std::fs::write(theirs.join("0.txt"), "longer").unwrap(); // what the copying did
+        v.held = true;
+        start(&mut v, 0, "while it copied");
+        assert!(!v.save(&ctx) && says(&ours, "0.txt") == "longer");
+        v.held = false;
+        v.moved(theirs.clone());
+        assert!(v.save(&ctx) && says(&theirs, "0.txt") == "while it copied" && says(&ours, "0.txt") == "longer");
+        wait(&mut v);
+        // one more than fit: the oldest goes, but what was typed in it is in the file
+        start(&mut v, 0, "the last words");
+        (1..=TABS).for_each(|i| v.open(i, &ctx));
+        assert!(v.tabs.len() == TABS && v.tabs[0].name == "1.txt" && says(&theirs, "0.txt") == "the last words");
+        wait(&mut v);
+        // one that can't be saved never goes
+        start(&mut v, 0, "mine");
+        std::fs::write(theirs.join("1.txt"), "somebody else").unwrap();
+        v.shut(0, &ctx);
+        v.open(0, &ctx);
+        assert!(v.tabs.len() == TABS && v.tabs[0].name == "1.txt" && !v.saved() && says(&theirs, "1.txt") == "somebody else");
+        // another program changed one that's only open
+        wait(&mut v);
+        v.outside = true;
+        let i = v.tabs.iter().position(|t| t.name == "3.txt").unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        std::fs::write(theirs.join("3.txt"), "from outside").unwrap();
+        v.follow(&ctx);
+        wait(&mut v);
+        assert_eq!(v.tabs[i].bytes, b"from outside");
         std::fs::remove_dir_all(d).unwrap();
     }
 
