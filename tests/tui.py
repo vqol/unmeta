@@ -5,9 +5,17 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from screen import Screen
 
 EXE, APK, SLOW, TMP = [os.path.abspath(p) for p in sys.argv[1:5]]
+TMP = os.path.realpath(TMP)  # the app resolves /tmp to /private/tmp on mac
 SHOTS = os.path.abspath(sys.argv[5]) if len(sys.argv) > 5 else None
 if SHOTS: os.makedirs(SHOTS, exist_ok=True)
 ESC = "\x1b"
+
+# keep the test log off the mac's real clipboard
+if sys.platform == "darwin":
+    with open(f"{TMP}/pbcopy", "w") as f:
+        f.write('#!/bin/sh\ncat > "$HOME/.clipboard"\n')
+    os.chmod(f.name, 0o755)
+    os.environ["PATH"] = TMP + os.pathsep + os.environ["PATH"]
 
 
 RUNS = []
@@ -96,7 +104,8 @@ class Run:
         self.look(0.2)
         on = self.s.modes - {25, 7}
         assert not on and {25, 7} <= self.s.modes, f"{self.home}: still on: {on}, {self.s.modes}"
-        assert termios.tcgetattr(self.theirs) == self.before, f"{self.home}: the terminal's settings changed"
+        # on mac the slave stops answering when the session leader exits. the master still sees the same settings
+        assert termios.tcgetattr(self.ours if sys.platform == "darwin" else self.theirs) == self.before, f"{self.home}: the terminal's settings changed"
 
     def ends(self, code):
         end = time.time() + 10
@@ -109,7 +118,27 @@ class Run:
         os.close(self.ours), os.close(self.theirs)
 
 
+# mac has no /proc. remember the engine so we can still check it after the terminal exits
+engines = set()
+
+
 def children():
+    if sys.platform == "darwin":
+        import ctypes
+        proc = ctypes.CDLL("/usr/lib/libproc.dylib")
+        ids = (ctypes.c_int * 64)()
+        for r in RUNS:
+            if r.over is None:
+                n = proc.proc_listchildpids(r.pid, ids, ctypes.sizeof(ids))
+                assert 0 <= n < len(ids), n
+                engines.update(ids[:n])
+        for pid in engines.copy():
+            try:
+                if os.getsid(pid) in (r.pid for r in RUNS): continue
+            except ProcessLookupError: pass
+            engines.remove(pid)
+        return engines
+
     out = []
     for p in filter(str.isdigit, os.listdir("/proc")) if os.path.isdir("/proc") else []:
         try:
@@ -144,6 +173,8 @@ log = open(f"{r.home}/made up-log.txt").read()
 assert log.startswith("unmeta ") and "-v -t 3" in log.split("\n")[0] and "ok, " in log and r.home not in log, log
 r.type("c")
 r.wait("copied") if any(map(shutil.which, ("pbcopy", "clip.exe"))) else r.wait("asked the terminal to copy")
+if sys.platform == "darwin":
+    assert open(f"{r.home}/.clipboard", "rb").read() == log.encode()
 import base64
 if not any(map(shutil.which, ("pbcopy", "clip.exe"))):
     c = next(c for c in r.s.codes if c.startswith(ESC + "]52;"))
@@ -187,9 +218,9 @@ def busy():
     r.type("\r")
     r.wait("step 3 of", "decrypt")
     r.look(4)
+    assert children()
 r = Run("stop", 120, 32, apk=SLOW)
 busy()
-assert children()
 r.shot("7-working")
 r.type("l")
 r.wait("could be the loader", "hide the log")
@@ -209,7 +240,6 @@ for name, apk in (("closed", APK), ("closed-busy", SLOW)):
     r = Run(name, apk=apk)
     if apk == SLOW:
         busy()
-        assert children()
     else: r.wait("from a phone")
     os.close(r.ours), os.close(r.theirs)
     end = time.time() + 2

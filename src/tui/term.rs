@@ -80,8 +80,9 @@ pub fn signal() -> i32 {
 #[cfg(unix)]
 fn watch() {
     std::thread::spawn(|| loop {
-        // it always says when the other end is gone, whatever we ask for
-        let mut p = libc::pollfd { fd: 0, events: 0, revents: 0 };
+        // mac only reports a hangup if we ask about input too. leave the actual reads to crossterm
+        let events = if cfg!(target_os = "macos") { libc::POLLIN } else { 0 };
+        let mut p = libc::pollfd { fd: 0, events, revents: 0 };
         let n = unsafe { libc::poll(&mut p, 1, -1) };
         if n > 0 && p.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
             leave();
