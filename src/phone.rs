@@ -289,7 +289,9 @@ fn note(uc: &Unicorn<State>, name: &[u8]) -> Option<Vec<u8>> {
     use std::fmt::Write;
     match (own, name) {
         (Some("maps" | "smaps"), _) => {
-            let mut line = |from: u64, to: u64, what: &str, off: u64, name: &str| drop(writeln!(out, "{from:x}-{to:x} {what} {off:08x} fe:01 {:<26} {name}", if name.starts_with('/') { 4711 } else { 0 }));
+            let mut line = |from: u64, to: u64, what: &str, off: u64, name: &str| {
+                let _ = writeln!(out, "{from:x}-{to:x} {what} {off:08x} fe:01 {:<26} {name}", if name.starts_with('/') { 4711 } else { 0 });
+            };
             for (i, (name, from, to, what)) in uc.get_data().spots.iter().enumerate() {
                 let first = uc.get_data().spots[..=i].iter().find(|s| s.0 == *name).map_or(*from, |s| s.1);
                 line(*from, *to, what, from - first, &app(name));
