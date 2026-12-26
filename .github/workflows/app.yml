@@ -1,0 +1,56 @@
+# uses our own phone app on a virtual phone, the way a person does
+name: app
+on:
+  push:
+    paths: [android/**, tests/app_on_phone.py, .github/workflows/app.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: app-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  app:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      IMAGE: system-images;android-34;default;x86_64
+      ANDROID_AVD_HOME: /home/runner/avd
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-app
+      - run: sudo apt-get update && sudo apt-get install -y clang lld cmake
+      - run: cargo build --release --locked
+      # virtual phones on this kind of computer can't run the program real ones get, so it's built for theirs
+      - run: |
+          export ANDROID_ARCH=x86_64 ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$(ls "$ANDROID_HOME/ndk" | sort -V | tail -1)"
+          export BUILD_TOOLS="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          export ANDROID_JAR="$ANDROID_HOME/platforms/android-36/android.jar"
+          rustup target add x86_64-linux-android
+          android/build.sh "$RUNNER_TEMP/unmeta.apk"
+      # without this one the phone is way too slow
+      - run: sudo chmod 666 /dev/kvm
+      - run: |
+          export PATH="$PATH:$ANDROID_HOME/cmdline-tools/latest/bin"
+          mkdir -p "$ANDROID_AVD_HOME"
+          yes | sdkmanager --install emulator platform-tools "$IMAGE" > /dev/null
+          echo no | avdmanager create avd -n phone -k "$IMAGE" -d pixel_5
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+      - run: |
+          "$ANDROID_HOME/emulator/emulator" -avd phone -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 4096 > "$RUNNER_TEMP/phone.log" 2>&1 & phone=$!
+          for i in $(seq 150); do
+            [ "$(adb shell getprop sys.boot_completed 2> /dev/null)" = 1 ] && break
+            kill -0 $phone && [ $i != 150 ] || { tail -50 "$RUNNER_TEMP/phone.log"; exit 1; }
+            sleep 2
+          done
+          python3 tests/app_on_phone.py target/release/unmeta "$RUNNER_TEMP/unmeta.apk" "$RUNNER_TEMP/app"
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: screens
+          path: ${{ runner.temp }}/app/*.png
