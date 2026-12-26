@@ -30,6 +30,8 @@ pub struct Elf {
     pub exec: Vec<(u64, u64)>,
     /// same for the parts it can write to
     pub write: Vec<(u64, u64)>,
+    /// dynamic tables and areas made read-only after relocation
+    pub linker: Vec<(u64, u64)>,
     /// one or more, the game is always first
     pub libs: Vec<Lib>,
 }
@@ -57,6 +59,7 @@ type Reloc = (u64, u64, u64);
 const RELATIVE: u64 = 1027;
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
+const PT_GNU_RELRO: u32 = 0x6474_e552;
 const PT_EH_FRAME: u32 = 0x6474_e550;
 
 impl Part {
@@ -159,7 +162,7 @@ impl Elf {
 
     /// several libs that use each other, one behind the other in the same image. only the first one has to be fine
     pub fn link(files: &[(&str, &[u8])]) -> Result<Elf, String> {
-        let mut out = Elf { image: vec![], funcs: vec![], imports: vec![], init: vec![], exec: vec![], write: vec![], libs: vec![] };
+        let mut out = Elf { image: vec![], funcs: vec![], imports: vec![], init: vec![], exec: vec![], write: vec![], linker: vec![], libs: vec![] };
         let (mut parts, mut end) = (vec![], 0u64);
         for (i, (name, b)) in files.iter().enumerate() {
             let p = match Part::read(b) {
@@ -276,6 +279,11 @@ impl Elf {
         self.init.extend(init.into_iter().rev());
         self.exec.extend(exec.iter().map(|x| (base + x.0, base + x.1)));
         self.write.extend(write.iter().map(|x| (base + x.0, base + x.1)));
+        for &(kind, _, _, va, _, size) in &ph {
+            if matches!(kind, PT_DYNAMIC | PT_GNU_RELRO) && size != 0 && va < image.len() as u64 {
+                self.linker.push((base + va, base + va.saturating_add(size).min(image.len() as u64)));
+            }
+        }
         self.image.resize(base as usize, 0);
         self.image.append(&mut image);
         Ok(())

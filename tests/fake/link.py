@@ -58,7 +58,9 @@ if how == 'late': c.append('__attribute__((constructor)) static void fill(void) 
 src = '\n'.join(c)
 if how == 'late': src = re.sub(r'(struct module mod\d = \{"[^"]*", )(\d+)', lambda m: m[1] + str(int(m[2]) ^ 0x5555), src)
 open(out + '/game.c', 'w').write(src)
-subprocess.check_call('clang --target=aarch64-linux-android24 -fuse-ld=lld -shared -nostdlib -fPIC -ffreestanding -fno-builtin -funwind-tables -w -Wl,--eh-frame-hdr'.split() + get('flags', 'cc', '-O1').split() + ['-o', out + '/game.so', out + '/game.c'])
+# the android relocation tag looks like method 8. keep it in writable memory even on older linkers
+extra = ['-Wl,--pack-dyn-relocs=android,-z,norelro'] if ver == '27' and not how else []
+subprocess.check_call('clang --target=aarch64-linux-android24 -fuse-ld=lld -shared -nostdlib -fPIC -ffreestanding -fno-builtin -funwind-tables -w -Wl,--eh-frame-hdr'.split() + get('flags', 'cc', '-O1').split() + extra + ['-o', out + '/game.so', out + '/game.c'])
 at = {l.split()[2]: int(l.split()[0], 16) for l in subprocess.run(['nm', '-D', '--defined-only', out + '/game.so'], capture_output=True, text=True, check=True).stdout.splitlines()}
 # there are two kinds of 106 and the file doesn't say which, so only the classes the code looks up by name get one there
 if 'slots' in O: json.dump({str(at[n]): label for n, label in O['slots'] if label and V != 106} | {str(at[n] + more): label for n, more, label in O.get('basics', [])}, open(out + '/slots.json', 'w'))

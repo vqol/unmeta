@@ -1841,6 +1841,11 @@ impl Linked<'_> {
             v => (v > 106) as u64,
         };
         // the game writes the real thing over it later, so it can't be anywhere else
+        // writable while loading doesn't mean writable afterwards. even the dynamic tag
+        // DT_ANDROID_RELA looks exactly like a reference to method 8, including without relro
+        let mut linker = self.e.linker.clone();
+        linker.sort_unstable();
+        let mut linker = linker.as_slice();
         let mut parts = self.e.write.clone();
         parts.sort_unstable();
         // a broken lib can say the same part a thousand times
@@ -1848,8 +1853,14 @@ impl Linked<'_> {
         parts.into_iter().flat_map(|(from, to)| {
             let from = from.max(done);
             done = done.max(to);
-            (from.next_multiple_of(8)..to.min(self.b.len() as u64)).step_by(8)
+            (from.next_multiple_of(8)..to.min(self.b.len() as u64).saturating_sub(7)).step_by(8)
         }).filter_map(|at| {
+            while linker.first().is_some_and(|&(_, end)| end <= at) {
+                linker = &linker[1..];
+            }
+            if linker.first().is_some_and(|&(start, _)| start < at + 8) {
+                return None;
+            }
             let v = u64at(self.b, at as usize);
             let kind = (v >> 29) + if v >> 29 > 1 { gone } else { 0 };
             (v & 1 == 1 && (1..=6).contains(&kind)).then_some((at, kind as u32, (v as u32 & 0x1fff_ffff) >> 1))
