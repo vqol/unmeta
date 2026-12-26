@@ -119,12 +119,19 @@ struct Unzip {
 /// (name, what it exports)
 type Libs = Arc<[(String, HashMap<String, u64>)]>;
 
+/// (lib, start, end, r-xp or so)
+pub type Spots = Arc<[(String, u64, u64, &'static str)]>;
+
 pub struct State {
     imports: Vec<String>,
     /// which one of those is BACK
     back_at: u64,
     /// every lib in here
     pub libs: Libs,
+    /// where they are, for a game that looks itself up
+    pub spots: Spots,
+    /// made-up text files that are open, and how far it read
+    pub notes: Vec<(Vec<u8>, usize)>,
     funcs: HashSet<u64>,
     pub meta: Arc<[u8]>,
     /// what the app's java half is up to
@@ -663,7 +670,13 @@ fn import(uc: &mut Unicorn<State>, addr: u64) {
         "dlsym" | "dlvsym" => find_symbol(uc, a, &String::from_utf8_lossy(&read_cstr(uc, b))),
         // a thread can quit from anywhere
         BACK | "pthread_exit" => return back(uc),
-        _ => file_import(uc, &name, [a, b, c, d]).or_else(|| zlib_import(uc, &name, [a, b, c, d])).or_else(|| crate::phone::import(uc, &name, [a, b, c])).unwrap_or(0),
+        // calls it for every lib, but only the game's own has something in it
+        "dl_iterate_phdr" => {
+            let info = crate::phone::about_the_game(uc);
+            let _ = uc.reg_write(R::X1, 64).and_then(|_| uc.reg_write(R::X2, b));
+            return call(uc, a, info);
+        }
+        _ => crate::phone::notes(uc, &name, [a, b, c, d]).or_else(|| file_import(uc, &name, [a, b, c, d])).or_else(|| zlib_import(uc, &name, [a, b, c, d])).or_else(|| crate::phone::import(uc, &name, [a, b, c])).unwrap_or(0),
     };
     if uc.get_data().scouting && uc.get_data().asked.is_some() {
         let _ = uc.emu_stop();
@@ -781,6 +794,26 @@ fn write_stat(uc: &mut Unicorn<State>, at: u64, len: u64) -> u64 {
     0
 }
 
+/// every lib in pieces: code, data, and the rest
+fn spots(e: &Elf) -> Spots {
+    let mut out = vec![];
+    for l in &e.libs {
+        let (mut at, end) = (l.spot.0, page(l.spot.1));
+        let kind = |at: u64| {
+            let is = |v: &[(u64, u64)]| v.iter().any(|p| (p.0 & !0xfff..page(p.1)).contains(&at));
+            if is(&e.exec) { "r-xp" } else if is(&e.write) { "rw-p" } else { "r--p" }
+        };
+        while at < end {
+            let (from, what) = (at, kind(at));
+            while at < end && kind(at) == what {
+                at += 4096;
+            }
+            out.push((l.name.clone(), LOAD_BASE + from, LOAD_BASE + at, what));
+        }
+    }
+    out.into()
+}
+
 /// what to do differently on a run
 #[derive(Clone, Copy)]
 pub struct How {
@@ -812,6 +845,7 @@ pub struct Start<'a> {
     copies: Vec<Copy>,
     files: Vec<u64>,
     libs: Libs,
+    spots: Spots,
     sizes: HashMap<u64, u64>,
     ticks: u64,
     java: Java,
@@ -827,6 +861,8 @@ fn machine<'a>(e: &Elf, meta: Arc<[u8]>, java: Java) -> Result<Unicorn<'a, State
         imports: e.imports.iter().cloned().chain([BACK.to_string()]).collect(),
         back_at: e.imports.len() as u64,
         libs: Arc::new([]),
+        spots: Arc::new([]),
+        notes: vec![],
         funcs: e.funcs.iter().map(|f| f.0 + LOAD_BASE).collect(),
         meta: meta.clone(),
         java,
@@ -893,7 +929,8 @@ fn set_args(uc: &mut Unicorn<State>, args: &[u64]) {
 impl<'a> Emu<'a> {
     pub fn new(e: &'a Elf, meta: &[u8], app: Arc<App>) -> Result<Emu<'a>, String> {
         let libs = e.libs.iter().map(|l| (l.name.clone(), l.exports.clone())).collect();
-        let mut start = Start { e, meta: meta.into(), saved: HashMap::new(), heap: HEAP, imports: vec![], libs, sizes: HashMap::new(), ticks: 0, copies: vec![], files: vec![], java: Java::new(app) };
+        let spots = spots(e);
+        let mut start = Start { e, spots, meta: meta.into(), saved: HashMap::new(), heap: HEAP, imports: vec![], libs, sizes: HashMap::new(), ticks: 0, copies: vec![], files: vec![], java: Java::new(app) };
         let (mut scout, regs) = start.scout()?;
         scout.get_data_mut().booting = true;
         start.boot(&mut scout, &regs)?;
@@ -944,6 +981,7 @@ impl<'a> Emu<'a> {
         s.unzips.clear();
         s.back.clear();
         s.files.clone_from(&self.start.files);
+        s.notes.clear();
         let heap = s.heap;
         s.sizes.retain(|at, _| *at < heap); // constructors' buffers are still there
         s.blocks = 0;
@@ -1106,6 +1144,7 @@ impl<'a> Start<'a> {
         })
         .map_err(er)?;
         uc.get_data_mut().libs = self.libs.clone();
+        uc.get_data_mut().spots = self.spots.clone();
         uc.get_data_mut().scouting = true;
         let regs = uc.context_init().map_err(er)?;
         Ok((uc, regs))
@@ -1162,6 +1201,7 @@ impl<'a> Start<'a> {
         s.heap = self.heap;
         // constructors can hold on to addresses they looked up
         s.libs = self.libs.clone();
+        s.spots = self.spots.clone();
         s.imports = self.imports.clone();
         s.ticks = self.ticks;
         s.sizes = self.sizes.clone();

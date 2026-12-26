@@ -1,6 +1,6 @@
 //! small android funcs a loader asks on its way to the file: put a name together, what phone is this, what time is it.
 //! every answer is made up here, nothing comes from the real machine. so it's also the same every time
-use crate::emu::{put, read_cstr, read_int, State};
+use crate::emu::{alloc, put, read_cstr, read_int, State};
 use unicorn_engine::{RegisterARM64 as R, Unicorn};
 
 const PAGE: u64 = 4096;
@@ -271,4 +271,231 @@ pub fn import(uc: &mut Unicorn<State>, name: &str, [a, b, c]: [u64; 3]) -> Optio
         }
         _ => return None,
     })
+}
+
+/// numbers for the made-up text files, far from the ones for the metadata
+const NOTES: u64 = 0x4000_0000;
+const FAIL: u64 = u64::MAX;
+
+fn app(lib: &str) -> String {
+    format!("/data/app/~~aGVsbG8gdGhlcmU==/com.game.app-aGVsbG8gd29ybGQ==/lib/arm64/{lib}")
+}
+
+/// text files every phone has. a game reads them to find itself in memory, or to see if somebody's watching. nobody is
+fn note(uc: &Unicorn<State>, name: &[u8]) -> Option<Vec<u8>> {
+    let name = std::str::from_utf8(name).ok()?;
+    let own = name.strip_prefix("/proc/self/").or_else(|| name.strip_prefix("/proc/4321/")).or_else(|| name.strip_prefix("/proc/self/task/4321/"));
+    let mut out = String::new();
+    use std::fmt::Write;
+    match (own, name) {
+        (Some("maps" | "smaps"), _) => {
+            let mut line = |from: u64, to: u64, what: &str, off: u64, name: &str| drop(writeln!(out, "{from:x}-{to:x} {what} {off:08x} fe:01 {:<26} {name}", if name.starts_with('/') { 4711 } else { 0 }));
+            for (i, (name, from, to, what)) in uc.get_data().spots.iter().enumerate() {
+                let first = uc.get_data().spots[..=i].iter().find(|s| s.0 == *name).map_or(*from, |s| s.1);
+                line(*from, *to, what, from - first, &app(name));
+            }
+            let own = uc.get_data().spots.len() as u64;
+            // where the made-up funcs are. as far as the game knows, that's android's libc
+            line(crate::elf::IMPORT_BASE, crate::elf::IMPORT_BASE + 0x1000 * (own + 1), "r-xp", 0, "/apex/com.android.runtime/lib64/bionic/libc.so");
+        }
+        (Some("status"), _) => out += "Name:\tcom.game.app\nUmask:\t0077\nState:\tR (running)\nTgid:\t4321\nNgid:\t0\nPid:\t4321\nPPid:\t800\nTracerPid:\t0\nUid:\t10123\t10123\t10123\t10123\nGid:\t10123\t10123\t10123\t10123\nThreads:\t24\nSeccomp:\t2\n",
+        (Some("cmdline"), _) => out += "com.game.app\0",
+        (Some("comm"), _) => out += "com.game.app\n",
+        (Some("wchan"), _) => out += "0",
+        (_, "/proc/cpuinfo") => {
+            for i in 0..8 {
+                let _ = write!(out, "processor\t: {i}\nBogoMIPS\t: 38.40\nFeatures\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x1\nCPU part\t: 0xd0d\nCPU revision\t: 0\n\n");
+            }
+            out += "Hardware\t: qcom\n";
+        }
+        _ => return None,
+    }
+    Some(out.into_bytes())
+}
+
+/// everything you can do with those files. None = it's about another one
+pub fn notes(uc: &mut Unicorn<State>, name: &str, [a, b, c, d]: [u64; 4]) -> Option<u64> {
+    let path = match name {
+        "open" | "open64" | "__open_2" | "fopen" | "fopen64" | "access" | "stat" | "lstat" => a,
+        "openat" | "openat64" | "__openat_2" | "faccessat" => b,
+        "readlink" | "readlinkat" => {
+            let (at, to, n) = if name == "readlink" { (a, b, c) } else { (b, c, d) };
+            let what = read_cstr(uc, at);
+            if what != b"/proc/self/exe" && what != b"/proc/4321/exe" {
+                return Some(FAIL);
+            }
+            let v = &b"/system/bin/app_process64"[..];
+            put(uc, to, &v[..v.len().min(n as usize)]);
+            return Some(v.len().min(n as usize) as u64);
+        }
+        "dladdr" => {
+            let hit = uc.get_data().spots.iter().find(|s| (s.1..s.2).contains(&a)).map(|s| s.0.clone())?;
+            let base = uc.get_data().spots.iter().find(|s| s.0 == hit)?.1;
+            let at = text(uc, &app(&hit));
+            put(uc, b, &[at, base, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+            return Some(1);
+        }
+        "sscanf" | "__isoc99_sscanf" | "vsscanf" => {
+            let args = if name.starts_with('v') { Args::list(uc, c) } else { Args::here(uc, 2) };
+            let (s, f) = (read_cstr(uc, a), read_cstr(uc, b));
+            return Some(scan(uc, &s, &f, args));
+        }
+        _ => {
+            // the file is the last thing for some of these
+            let f = match name {
+                "fgets" | "__fgets_chk" | "getline" => c,
+                "fread" | "__fread_chk" => d,
+                "read" | "__read_chk" | "fgetc" | "getc" | "feof" | "fclose" | "close" | "fileno" | "rewind" => a,
+                _ => return None,
+            };
+            let i = usize::try_from((f & 0xffff_ffff).checked_sub(NOTES)?).ok()?;
+            let (all, pos) = uc.get_data_mut().notes.get_mut(i)?;
+            let left = &all[(*pos).min(all.len())..];
+            let line = |most: usize| left.iter().position(|b| *b == b'\n').map_or(left.len(), |n| n + 1).min(most);
+            let n = match name {
+                "feof" => return Some(left.is_empty() as u64),
+                "fileno" => return Some(a),
+                "rewind" => { *pos = 0; return Some(0) }
+                "fclose" | "close" => return Some(0),
+                "fgetc" | "getc" => left.len().min(1),
+                "fgets" | "__fgets_chk" => line((b as u32 as usize).saturating_sub(1)),
+                "getline" => line(left.len()),
+                "read" | "__read_chk" => left.len().min(c as usize),
+                _ => left.len().min(b.saturating_mul(c) as usize),
+            };
+            let mut got = left[..n].to_vec();
+            *pos += n;
+            return Some(match name {
+                "fgetc" | "getc" => got.first().map_or(FAIL, |b| *b as u64),
+                "read" | "__read_chk" => { put(uc, b, &got); n as u64 }
+                "fread" | "__fread_chk" => { put(uc, a, &got); (n as u64).checked_div(b)? }
+                _ if n == 0 => if name == "getline" { FAIL } else { 0 },
+                "getline" => {
+                    got.push(0);
+                    let at = alloc(uc, got.len() as u64, 16);
+                    put(uc, at, &got);
+                    put(uc, a, &at.to_le_bytes());
+                    put(uc, b, &(got.len() as u64).to_le_bytes());
+                    n as u64
+                }
+                _ => { got.push(0); put(uc, a, &got); a }
+            });
+        }
+    };
+    let n = read_cstr(uc, path);
+    let v = note(uc, &n)?;
+    if !name.contains("open") {
+        return if name.contains("access") { Some(0) } else { None };
+    }
+    let all = &mut uc.get_data_mut().notes;
+    // one that never closes anything starts over at the first one
+    if all.len() >= 256 {
+        all.clear();
+    }
+    all.push((v, 0));
+    Some(NOTES + all.len() as u64 - 1)
+}
+
+fn text(uc: &mut Unicorn<State>, s: &str) -> u64 {
+    let at = alloc(uc, s.len() as u64 + 1, 16);
+    put(uc, at, s.as_bytes());
+    at
+}
+
+/// what dl_iterate_phdr says about a lib: where, its name, its program headers and how many
+pub fn about_the_game(uc: &mut Unicorn<State>) -> u64 {
+    let Some((name, base, ..)) = uc.get_data().spots.first().cloned() else { return 0 };
+    let name = text(uc, &app(&name));
+    let (ph, n) = (read_int(uc, base + 32, 8), read_int(uc, base + 56, 2));
+    let at = alloc(uc, 64, 16);
+    put(uc, at, &[base, name, base.wrapping_add(ph), n].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    at
+}
+
+/// sscanf. gives back how many it found
+fn scan(uc: &mut Unicorn<State>, s: &[u8], f: &[u8], mut args: Args) -> u64 {
+    let (mut i, mut k, mut found) = (0, 0, 0);
+    let skip = |i: &mut usize| while s.get(*i).is_some_and(|c| c.is_ascii_whitespace()) { *i += 1 };
+    while let Some(&c) = f.get(k) {
+        k += 1;
+        if c.is_ascii_whitespace() {
+            skip(&mut i);
+            continue;
+        }
+        if c != b'%' {
+            if s.get(i) != Some(&c) {
+                return found;
+            }
+            i += 1;
+            continue;
+        }
+        let keep = f.get(k) != Some(&b'*');
+        k += !keep as usize;
+        let mut most = 0usize;
+        while let Some(d) = f.get(k).filter(|c| c.is_ascii_digit()) {
+            most = most.saturating_mul(10).saturating_add((d - b'0') as usize);
+            k += 1;
+        }
+        let most = if most == 0 { usize::MAX } else { most };
+        let mut size = 4;
+        while let Some(c) = f.get(k).filter(|c| b"lhjzt".contains(c)) {
+            size = if *c == b'h' { size / 2 } else { 8 };
+            k += 1;
+        }
+        let Some(&kind) = f.get(k) else { return found };
+        k += 1;
+        if !matches!(kind, b'c' | b'[' | b'n' | b'%') {
+            skip(&mut i);
+        }
+        let left = &s[i.min(s.len())..];
+        let left = &left[..left.len().min(most)];
+        let run = |fits: &dyn Fn(u8) -> bool| left.iter().position(|c| !fits(*c)).unwrap_or(left.len());
+        let mut out = match kind {
+            b'n' => {
+                let at = args.next(uc, false);
+                put(uc, at, &(i as u64).to_le_bytes()[..size]);
+                continue;
+            }
+            b's' => left[..run(&|c| !c.is_ascii_whitespace())].to_vec(),
+            b'c' => left[..left.len().min(if most == usize::MAX { 1 } else { most })].to_vec(),
+            b'[' => {
+                let not = f.get(k) == Some(&b'^');
+                k += not as usize;
+                // a ] right at the start is one of the letters
+                let Some(end) = f.get(k + 1..).and_then(|r| r.iter().position(|c| *c == b']')) else { return found };
+                let set = &f[k..k + 1 + end];
+                k += end + 2;
+                let has = |c: u8| set.contains(&c) || set.windows(3).any(|w| w[1] == b'-' && (w[0]..=w[2]).contains(&c));
+                left[..run(&|c| has(c) != not)].to_vec()
+            }
+            b'd' | b'u' | b'x' | b'X' | b'p' | b'i' | b'o' => {
+                let base = match kind { b'd' | b'u' => 10, b'o' => 8, b'i' => 0, _ => 16 };
+                let (v, n) = number(left, base);
+                if n == 0 {
+                    return found;
+                }
+                i += n;
+                if keep {
+                    let at = args.next(uc, false);
+                    put(uc, at, &v.to_le_bytes()[..if kind == b'p' { 8 } else { size.max(1) }]);
+                    found += 1;
+                }
+                continue;
+            }
+            _ => return found,
+        };
+        if out.is_empty() {
+            return found;
+        }
+        i += out.len();
+        if keep {
+            if kind != b'c' {
+                out.push(0);
+            }
+            let at = args.next(uc, false);
+            put(uc, at, &out);
+            found += 1;
+        }
+    }
+    found
 }

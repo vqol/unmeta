@@ -38,6 +38,8 @@ pub struct Elf {
 pub struct Lib {
     pub name: String,
     pub exports: HashMap<String, u64>,
+    /// (start, end) in the image
+    pub spot: (u64, u64),
 }
 
 /// a lib that's laid out like in memory, but not connected to anything yet
@@ -169,7 +171,7 @@ impl Elf {
                 }
                 Ok(p) => p,
             };
-            out.libs.push(Lib { name: name.to_string(), exports: p.exports(end) });
+            out.libs.push(Lib { name: name.to_string(), exports: p.exports(end), spot: (end, end + p.image.len() as u64) });
             let base = end;
             // some libs count on 64 KB steps
             end = (end + p.image.len() as u64 + 0xffff) & !0xffff;

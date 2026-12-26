@@ -106,6 +106,10 @@ loader! {
     puts_the_name_together: "phone" "-DFORMAT";
     checks_the_phone: "phone" "-DCHECKS";
     small_libc_things: "phone" "-DMISC";
+    finds_itself_in_the_maps: "self" "-DMAPS";
+    reads_the_maps_in_one_go: "self" "-DREAD";
+    asks_where_it_is: "self" "-DDLADDR";
+    looks_through_all_libs: "self" "-DPHDR";
     normal_relocs: "pointer";
     relr_relocs: "pointer" "-Wl,--pack-dyn-relocs=relr";
     android_packed_relocs: "pointer" "-Wl,--pack-dyn-relocs=android";
