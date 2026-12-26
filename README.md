@@ -173,7 +173,8 @@ hand-written decryptor per game. for those unmeta doesn't crack anything, it let
 <summary><b>everything else</b></summary>
 <br>
 
-an app that can read its own files has the key in it somewhere. so unmeta first runs the
+an app that can read its own files has the key in it somewhere. so unmeta first lets the app's
+own libs open it (in the same emulator as above), then runs the
 bits of its java code that make keys, then it tries every string in there, every string its libraries put together (in the
 same emulator), then every run of bytes that could be one. a file only counts when its
 checksum fits or all of it reads right, everything else stays locked and it tells you how many.
@@ -201,6 +202,8 @@ checksum fits or all of it reads right, everything else stays locked and it tell
 - **real godot exports** (3.6, 4.4, 4.8, desktop packs and android apks of an empty project) → byte-exact
 - **made-up normal apps**, 5 ciphers and a bunch of places to hide the key → byte-exact. also when the key only exists after the app's own java
   code made it, and that one's found in seconds after hiding it in f-droid and antennapod too. no real one yet
+- **made-up shell apps**, where the real java code is hidden in a file and only a lib knows how to unpack it → byte-exact, 4 ways. also with f-droid's
+  own code (8.7 MB) hidden like that. it lets the lib do it in the emulator, then checks the hash every `.dex` has inside. no real one yet
 - **`--readable` on unity** (`script.json`, `dump.cs`) → every address right, on a made-up game. no real one yet
 - **`--source`** → java: a real app of ours, through jadx. c#: a made-up game where we know what the code was, 7 of its 8 methods come back as clean c#
   that does the same, the 8th says it's not done. loops, `new`, properties and constructors come back too, and from lists `Add`, `Clear` and `Count`. metadata
