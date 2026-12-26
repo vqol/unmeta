@@ -79,7 +79,7 @@ elif kind.startswith('any_'):   # not a game, just an app that hides its files. 
     elif k=='cbc': s=['Zq8#kP2m!vR5tY7w',IV.decode()]; hide('assets/config.enc',NICE,aes(NICE,s[0].encode(),IV))
     elif k=='cbc_256': s=['abcdefghijklmnopqrstuvwxyz012345']; hide('assets/config.json',NICE,aes(NICE,s[0].encode(),s[0][:16].encode()))
     elif k=='iv_in_front': s=['00112233445566778899aabbccddeeff']; r=os.urandom(16); hide('res/raw/data.bin',NICE,r+aes(NICE,bytes.fromhex(s[0]),r))
-    elif k=='hidden_dex': s=['some password']; d=dex(WORDS+['the real app']); hide('assets/core.dat',d,aes(d,hashlib.md5(s[0].encode()).digest(),bytes(16)))
+    elif k=='hidden_dex': s=['some password']; d=dex(WORDS+['the real app']); files.append(('assets/core.dat',aes(d,hashlib.md5(s[0].encode()).digest(),bytes(16)))); want.append(('assets/core.dat.dex',d))
     elif k=='array': arrays=[bytes((i*73+11)&255 for i in range(16)),IV]; hide('assets/logo.png',PNG,aes(PNG,arrays[0],arrays[1]))
     elif k=='gcm': s=['correct horse']; hide('assets/config.bin',NICE,gcm(NICE,hashlib.sha256(s[0].encode()).digest(),os.urandom(12)))
     elif k=='ctr': s=['Zq8#kP2m!vR5tY7w']; r=os.urandom(15)+b'\xff'; hide('assets/config.bin',NICE,r+ctr(NICE,s[0].encode(),r))
@@ -105,10 +105,23 @@ elif kind.startswith('any_'):   # not a game, just an app that hides its files. 
     elif k=='java_made': hide('assets/config.json',NICE,aes(NICE,hashlib.md5(b'ninaepbestke_13').digest(),bytes(16)))
     elif k=='java_handed': t=lambda b,n: bytes((c<<n|c>>8-n)&255 for c in b); hide('assets/config.bin',NICE,aes(NICE,t(b'sixteen letters!',3),t(b'and another one.',5)))
     elif k in ('java_pbkdf2','java_pbkdf2_256'): hide('assets/config.bin',NICE,aes(NICE,hashlib.pbkdf2_hmac('sha256' if '256' in k else 'sha1',b'ninaepbestke_13',b'pinch of salt',1000,32),bytes(16)))
+    elif k.startswith('packed_'):   # tests/loaders/packer.c has the way back
+        way=k[7:]; real=[dex(WORDS+['the real app']+[f'line {i}' for i in range(400)]),dex(WORDS+['more of it'])]
+        if way=='name':
+            with zipfile.ZipFile(D+'/real.jar','w',zipfile.ZIP_DEFLATED) as z: z.writestr('classes.dex',real[0]); z.writestr('a.txt','hello '*50)
+            real=[open(D+'/real.jar','rb').read()]
+        if way=='bytes': real=real[:1]
+        b=b''.join(real); n=len(b); o=bytearray(); st=0x1d2c3b4a^n; last=0
+        for i,c in enumerate(b): st=(st*1103515245+12345+last)&M; last=((c^(i*13&255))+(st>>16))&255; o.append(last)
+        if way=='broken': o[n//2]^=1; way='context'
+        files.append(('assets/core.bin',bytes(o))); e='zip' if way=='name' else 'dex'
+        if k!='packed_broken': want+=[('assets/core.bin.'+(f'{i+1}.' if i else '')+e,r) for i,r in enumerate(real)]
+        libc=D+'/libc.so'; subprocess.run([*'clang --target=aarch64-linux-android24 -fuse-ld=lld -shared -nostdlib -fPIC -ffreestanding -fno-builtin -w -Wl,-soname,libc.so'.split(),'-o',libc,f'{here}/../loaders/libc.c'],check=True)
+        so=('libthing.so',lib('-D'+way.upper(),f'-DSIZE={n}',libc,src='../loaders/packer.c'))
     elif k=='no_key': files.append(('assets/model.bin',os.urandom(5008)))
     else: sys.exit('no such kind: '+kind)
     files[0]=('classes.dex',dex(WORDS+s,arrays)); files+=extra
-    if k.startswith('java_'): files.append(('classes2.dex',open(here+'/java/classes.dex','rb').read()))
+    if k.startswith(('java_','packed_')): files.append(('classes2.dex',open(here+'/java/classes.dex','rb').read()))
 elif kind.startswith('godot_'):   # an empty project, exported by real godot 3.6, 4.4 and 4.8 with sha256("test") as the key
     v=kind[6:]; z=zipfile.ZipFile(f'{here}/godot/{v}.zip'); files+=[(n,z.read(n)) for n in z.namelist()]
     z=zipfile.ZipFile(f'{here}/godot/want_{v.split("_")[0]}.zip'); want=[(n,z.read(n)) for n in z.namelist() if (v,n)!=('v48','data.json')]   # that one wasn't locked

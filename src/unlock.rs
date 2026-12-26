@@ -6,7 +6,7 @@ use crate::code::{self, Folder};
 use crate::dalvik::App;
 use crate::apk::{as_named, each, ext, is_text, META};
 use crate::godot::{self, Blob, Pack};
-use crate::cipher::{Cipher, Mode, Sample};
+use crate::cipher::{Cipher, Mode, Sample, Starts};
 use crate::keys::{self, unbase64};
 use crate::proof::familiar;
 use crate::threads::workers;
@@ -34,6 +34,8 @@ pub enum Key {
     Godot([u8; 32]),
     /// aes and so on. coded = it's base64 on the outside
     Plain { cipher: Cipher, coded: bool },
+    /// one of the app's own libs opened it. what it was called, and what was in there
+    Ran { name: String, files: Vec<Vec<u8>> },
 }
 
 impl Key {
@@ -42,6 +44,7 @@ impl Key {
         match self {
             Key::Xxtea { key, tag } if tag.is_empty() => format!("xxtea, key \"{}\"", nice(key)),
             Key::Plain { cipher, coded } => format!("{}{}", cipher.name(), if *coded { ", base64 on top" } else { "" }),
+            Key::Ran { name, files } => format!("the app's own lib unpacks {name}, {} in there", if files.len() == 1 { "1 file".into() } else { format!("{} files", files.len()) }),
             Key::Godot(key) => format!("godot, key {}", key.iter().map(|b| format!("{b:02x}")).collect::<String>()),
             Key::Xxtea { key, tag } => format!("xxtea, key \"{}\", files start with \"{}\"", nice(key), nice(tag)),
         }
@@ -57,8 +60,11 @@ impl Key {
                 let raw = if *coded { Cow::Owned(unbase64(b.trim_ascii())?) } else { Cow::Borrowed(b) };
                 let b = cipher.open(name, &raw)?;
                 let b = if b.starts_with(&[0x1f, 0x8b, 8]) && ext(name) != "gz" { gunzip(&b)? } else { b };
-                Some((HIDDEN.iter().find_map(|e| name.strip_suffix(e)).unwrap_or(name).into(), b))
+                let name = HIDDEN.iter().find_map(|e| name.strip_suffix(e)).unwrap_or(name);
+                // or nobody who wants its code finds it
+                Some((if b.starts_with(b"dex\n") { ran_name(name, &b, 0) } else { name.into() }, b))
             }
+            Key::Ran { name: n, files } => files.first().filter(|_| n == name).map(|f| (ran_name(name, f, 0), f.clone())),
             // comes with an md5 of what's inside
             Key::Godot(key) => {
                 let b = Blob::read(b, b.len())?.0.open(key)?;
@@ -66,6 +72,13 @@ impl Key {
             }
         }
     }
+}
+
+/// what's in there says what it is, the app only called it something like core.bin
+fn ran_name(name: &str, b: &[u8], i: usize) -> String {
+    let e = if b.starts_with(b"dex") { "dex" } else { "zip" };
+    let name = if ext(name) == e { &name[..name.len() - e.len() - 1] } else { name };
+    if i == 0 { format!("{name}.{e}") } else { format!("{name}.{}.{e}", i + 1) }
 }
 
 /// unzip it if it's squashed, then see if it's what the name says
@@ -280,7 +293,7 @@ pub fn rest(apks: &[impl Deref<Target = [u8]>], s: &crate::layout::Solved, to: &
     code.push(Code { name: "constants.so".into(), bytes: s.constants().to_vec() });
     // the metadata's done, don't keep anybody waiting for files that might not even be encrypted
     let stop = if samples.keys().any(|k| sure(k)) { stop } else { stop.min(Instant::now() + Duration::from_secs(30)) };
-    let keys = find_keys(&samples, &code, stop, verbose);
+    let keys = find_keys(&samples, &code, vec![], stop, verbose);
     let n = if keys.is_empty() { 0 } else { write_all(apks, &[], &keys, &mut |n, b| to.add(n, b), locked)? };
     Ok((n, locked - n))
 }
@@ -363,7 +376,9 @@ pub fn run(apks: &[impl Deref<Target = [u8]>], out: &Path, skip: bool, verbose: 
         have.extend(v);
         have.truncate(SAMPLES);
     }
-    let keys = find_keys(&samples, &code, Instant::now() + Duration::from_secs(crate::max_time()), verbose);
+    let stop = Instant::now() + Duration::from_secs(crate::max_time());
+    let ran = run_libs(apks, &code, Instant::now() + Duration::from_secs(crate::max_time()) / 3)?;
+    let keys = find_keys(&samples, &code, ran, stop, verbose);
     if keys.is_empty() && folder && !samples.keys().any(|k| sure(k)) {
         println!("{locked} file{} only {} encrypted, no key in the app opens {}", if locked == 1 { "" } else { "s" }, if locked == 1 { "looks" } else { "look" }, if locked == 1 { "it" } else { "them" });
         let mut to = Folder::new(out)?;
@@ -408,8 +423,63 @@ pub fn run(apks: &[impl Deref<Target = [u8]>], out: &Path, skip: bool, verbose: 
     }
 }
 
-fn find_keys(samples: &Samples, code: &[Code], stop: Instant, verbose: bool) -> Vec<Key> {
-    let mut found: Vec<Key> = vec![];
+/// some apps hide most of their java code, and a lib unpacks it when they start. so let it
+fn run_libs(apks: &[impl Deref<Target = [u8]>], code: &[Code], stop: Instant) -> Result<Vec<Key>, String> {
+    const MOST: usize = 16;
+    let libs: Vec<(&str, Elf)> = code.iter().filter(|c| ext(&c.name) == "so").filter_map(|c| Some((&c.name[..], Elf::load(&c.bytes).ok()?)))
+        .filter(|l| l.1.libs.iter().any(|l| l.exports.keys().any(|k| k == "JNI_OnLoad" || k.starts_with("Java_")))).collect();
+    if libs.is_empty() {
+        return Ok(vec![]);
+    }
+    // the ones the app talks about first
+    let named: HashSet<&[u8]> = code.iter().flat_map(|c| match ext(&c.name) {
+        "dex" => keys::dex_strings(&c.bytes),
+        "so" => keys::c_strings(&c.bytes),
+        _ => vec![],
+    }).filter_map(|s| s.rsplit(|c| *c == b'/').next()).collect();
+    let mut list: Vec<(bool, std::cmp::Reverse<usize>, String)> = vec![];
+    each(apks, &mut |n, size, head| {
+        if locked_kind(n, size, head).is_some_and(|k| k != GODOT) {
+            list.push((n.rsplit('/').next().is_none_or(|n| !named.contains(n.as_bytes())), std::cmp::Reverse(size), n.into()));
+        }
+        false
+    }, &mut |_, _| Ok(()))?;
+    // the name can be hidden too. then it's the biggest ones, all that code has to be somewhere
+    list.sort_unstable();
+    let most = list.iter().filter(|f| !f.0).count().clamp(4, MOST);
+    let want: Vec<String> = list.into_iter().take(most).map(|f| f.2).collect();
+    let mut files: Vec<(String, Vec<u8>)> = vec![];
+    each(apks, &mut |n, _, _| want.iter().any(|w| w == n), &mut |n, b| {
+        if !files.iter().any(|f| f.0 == n) {
+            files.push((n.into(), b));
+        }
+        Ok(())
+    })?;
+    files.sort_by_key(|f| want.iter().position(|w| *w == f.0));
+    if files.is_empty() {
+        return Ok(vec![]);
+    }
+    let app = std::sync::Arc::new(App::new(code.iter().filter(|c| ext(&c.name) == "dex").map(|c| c.bytes.clone()).collect()));
+    let mut found = vec![];
+    for (i, (name, b)) in files.iter().enumerate() {
+        for (k, (lib, e)) in libs.iter().enumerate() {
+            crate::at(2, 0.0, format_args!("letting {} open {} of {}", lib.rsplit('/').next().unwrap_or(lib), i * libs.len() + k + 1, files.len() * libs.len()));
+            if Instant::now() > stop {
+                return Ok(found);
+            }
+            let got = Emu::unpack(e, b, name, app.clone(), stop).unwrap_or_default();
+            if !got.is_empty() {
+                let k = Key::Ran { name: name.clone(), files: got };
+                println!("found it: {}", k.name());
+                found.push(k);
+                break;
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn find_keys(samples: &Samples, code: &[Code], mut found: Vec<Key>, stop: Instant, verbose: bool) -> Vec<Key> {
     if let Some(v) = samples.get(GODOT) {
         let keys = byte_keys(code);
         println!("trying {} possible godot keys", keys.len());
@@ -529,6 +599,7 @@ fn any_opens(found: &[Key], v: &[(String, Vec<u8>)]) -> bool {
 
 /// tries keys with every normal cipher on every kind of file
 fn plain_keys(samples: &Samples, all: &keys::Keys, stop: Instant, part: (f32, f32), verbose: bool) -> Vec<Key> {
+    let starts = Starts::new(&all.ivs);
     let mut found: Vec<Key> = vec![];
     for (name, b) in samples.iter().filter(|(k, _)| *k != GODOT).flat_map(|x| x.1) {
         if any_opens(&found, &[(name.clone(), b.clone())]) || Instant::now() > stop {
@@ -542,7 +613,7 @@ fn plain_keys(samples: &Samples, all: &keys::Keys, stop: Instant, part: (f32, f3
         let single: Vec<Vec<u8>> = (1..=255u8).map(|x| vec![x]).collect();
         let hit = hunt(&single, stop, (part.0, 0.0), &|k| s.try_raw(k).filter(|c| c.mode == Mode::Xor).map(done))
             .or_else(|| hunt(&all.raw, stop, (part.0, part.1 * 0.2), &|k| s.try_raw(k).map(done)))
-            .or_else(|| hunt(&all.sized, stop, (part.0 + part.1 * 0.2, part.1 * 0.8), &|k| s.try_sized(k, &all.ivs).map(done)));
+            .or_else(|| hunt(&all.sized, stop, (part.0 + part.1 * 0.2, part.1 * 0.8), &|k| s.try_sized(k, &starts).map(done)));
         if let Some(k) = hit {
             println!("found it: {}", k.name());
             if verbose {
@@ -589,11 +660,13 @@ fn plain_scripts(packs: &[Pack], to: &mut Folder) -> Result<(), String> {
 /// how many it could open
 fn write_all(apks: &[impl Deref<Target = [u8]>], packs: &[Pack], keys: &[Key], put: &mut dyn FnMut(&str, &[u8]) -> std::io::Result<()>, locked: usize) -> Result<usize, String> {
     let mut n = 0;
+    let put = std::cell::RefCell::new(put);
+    let more = |name: &str, b: &[u8]| (put.borrow_mut())(name, b).map_err(|e| format!("{name:?}: {e}"));
     let mut put = |name: &str, b: &[u8]| {
         crate::at(3, n as f32 / locked as f32, format_args!("file {} of {locked}", (n + 1).min(locked)));
         crate::tell(format_args!("got {} {}", b.len(), name.escape_debug()));
         n += 1;
-        put(name, b).map_err(|e| format!("{name:?}: {e}"))
+        more(name, b)
     };
     let mut real = HashMap::new();
     let godot = keys.iter().find_map(|k| if let Key::Godot(k) = k { Some(k) } else { None });
@@ -617,6 +690,14 @@ fn write_all(apks: &[impl Deref<Target = [u8]>], packs: &[Pack], keys: &[Key], p
         Some((n, b)) => put(n.rsplit('/').next().and_then(|f| real.get(f)).or(n.strip_prefix("assets/").and_then(|f| real.get(f))).unwrap_or(&n), &b),
         None => Ok(()),
     })?;
+    // one locked file can have more than one in it
+    for k in keys {
+        if let Key::Ran { name, files } = k {
+            for (i, b) in files.iter().enumerate().skip(1) {
+                more(&ran_name(name, b, i), b)?;
+            }
+        }
+    }
     Ok(n)
 }
 

@@ -22,6 +22,20 @@ pub fn starts_ok(b: &[u8]) -> bool {
         || b.iter().all(|c| *c >= 32 && *c != 127 || b"\t\r\n".contains(c))
 }
 
+/// a .dex or .zip that starts here, with who knows what behind it. every checksum in there has to fit
+pub fn whole(b: &[u8]) -> Option<&[u8]> {
+    let f = match b.get(..4)? {
+        b"dex\n" => b.get(..u32at(b, 32) as usize).filter(|f| f.len() >= 112)?,
+        b"PK\x03\x04" => {
+            let end = b.windows(4).position(|w| w == b"PK\x05\x06")?;
+            let more = b.get(end + 20..end + 22)?;
+            b.get(..end + 22 + u16::from_le_bytes([more[0], more[1]]) as usize).filter(|f| crate::apk::zip_all_whole(f))?
+        }
+        _ => return None,
+    };
+    (f.starts_with(b"PK") || checks_out(f)).then_some(f)
+}
+
 /// formats that carry their own proof, or as good as
 fn checks_out(b: &[u8]) -> bool {
     let len = |at: usize| u32at(b, at) as usize;

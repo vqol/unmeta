@@ -121,6 +121,41 @@ fn rc4(b: &[u8], key: &[u8]) -> Vec<u8> {
     }).collect()
 }
 
+/// everything a cipher could start with. a big app has a million, and lots of keys have to look at all of them, so they're
+/// also in here as plain numbers right next to each other
+pub struct Starts<'a> {
+    all: &'a [Vec<u8>],
+    long: Vec<(u128, u32)>,
+    short: Vec<(u64, u32)>,
+}
+
+impl Starts<'_> {
+    pub fn new(all: &[Vec<u8>]) -> Starts<'_> {
+        let nth = |i: usize| i as u32;
+        Starts {
+            all,
+            long: all.iter().enumerate().filter_map(|(i, b)| Some((u128::from_le_bytes(b[..].try_into().ok()?), nth(i)))).collect(),
+            short: all.iter().enumerate().filter_map(|(i, b)| Some((u64::from_le_bytes(b[..].try_into().ok()?), nth(i)))).collect(),
+        }
+    }
+
+    /// the ones that could make this block the start of a file. quick and rough: all of it normal letters, or it starts odd
+    /// enough to be one of the known ones
+    fn that_fit<'b>(&'b self, first: &[u8]) -> impl Iterator<Item = &'b [u8]> {
+        let odd = |x: u32| matches!(x.to_le_bytes(), [0x89 | 0xff | 0x7f | 0xc6 | 0x1f | 0x1b | 0, ..] | [b'P', b'K', 3, _] | [b'M', b'Z', 0x90, _] | [b'S' | b'R' | b'O' | b'd', ..]);
+        const HIGH: u128 = 0x8080_8080_8080_8080_8080_8080_8080_8080;
+        let mut hits = vec![];
+        if let Ok(f) = <[u8; 16]>::try_from(first) {
+            let f = u128::from_le_bytes(f);
+            hits.extend(self.long.iter().filter(|(iv, _)| (f ^ iv) & HIGH == 0 || odd((f ^ iv) as u32)).map(|x| x.1));
+        } else if let Ok(f) = <[u8; 8]>::try_from(first) {
+            let f = u64::from_le_bytes(f);
+            hits.extend(self.short.iter().filter(|(iv, _)| (f ^ iv) & HIGH as u64 == 0 || odd((f ^ iv) as u32)).map(|x| x.1));
+        }
+        hits.into_iter().map(|i| &self.all[i as usize][..])
+    }
+}
+
 /// a whole number of blocks, and more than one so there's something to check
 fn blocks(b: &[u8], size: usize) -> bool {
     b.len() >= size * 2 && b.len().is_multiple_of(size)
@@ -183,7 +218,7 @@ pub struct Sample<'a> {
 
 impl Sample<'_> {
     /// tries one key in every way it could be used. ivs = everything in the app that could be a start value
-    pub fn try_sized(&self, key: &[u8], ivs: &[Vec<u8>]) -> Option<Cipher> {
+    pub fn try_sized(&self, key: &[u8], ivs: &Starts) -> Option<Cipher> {
         let b = self.b;
         for c in Block::all(key) {
             let n = c.size();
@@ -204,13 +239,26 @@ impl Sample<'_> {
                     if let Some(k) = works(Mode::Cbc(Iv::Front)) {
                         return Some(k);
                     }
-                    let fit = ivs.iter().filter(|iv| iv.len() == n).filter(|iv| {
-                        let mut x = first.clone();
-                        xor(&mut x, iv);
-                        starts_ok(&x)
+                    // only the first block hangs on the start value. so when text fits there, the rest gets looked at once and
+                    // not again for the thousands of others that make text too
+                    let control = |c: &u8| *c < 32 && !b"\t\r\n\x0c".contains(c);
+                    let text = std::cell::OnceCell::new();
+                    let rest_is_text = || {
+                        let end = b.len() - n;
+                        (n..end).step_by(n).all(|i| {
+                            let mut x = [0u8; 16];
+                            x[..n].copy_from_slice(&b[i..i + n]);
+                            c.decrypt(&mut x[..n]);
+                            xor(&mut x[..n], &b[i - n..i]);
+                            !x[..n].iter().any(control)
+                        })
+                    };
+                    let fit = ivs.that_fit(&first).filter(|iv| {
+                        let x: Vec<u8> = first.iter().zip(*iv).map(|(a, b)| a ^ b).collect();
+                        starts_ok(&x) && (x.iter().any(control) || x.starts_with(b"RIFF") || *text.get_or_init(rest_is_text))
                     });
                     // two that both look fine = no way to know which one it is
-                    let mut good = fit.filter_map(|iv| works(Mode::Cbc(Iv::Is(iv.clone()))));
+                    let mut good = fit.filter_map(|iv| works(Mode::Cbc(Iv::Is(iv.to_vec()))));
                     if let Some(k) = good.next() {
                         return good.next().is_none().then_some(k);
                     }
@@ -234,7 +282,7 @@ impl Sample<'_> {
                         return Some(k);
                     }
                 }
-                let few = if ivs.len() > MANY_IVS { &ivs[..1] } else { ivs };
+                let few = if ivs.all.len() > MANY_IVS { &ivs.all[..1] } else { &ivs.all[..] };
                 for iv in few.iter().map(|iv| &iv[..]).chain([&key[..16]]).filter(|iv| iv.len() == 16 && fits(iv, b)) {
                     if let Some(k) = works(Mode::Ctr(Iv::Is(iv.to_vec()))) {
                         return Some(k);

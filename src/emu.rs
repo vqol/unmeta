@@ -37,6 +37,8 @@ const KEY_BLOCKS: u64 = 3000;
 /// and for a getter to touch the file, it might make its key first. every byte it reads gets it 1000 more
 const GETTER_BLOCKS: u64 = 20_000;
 /// same but shared by all constructors, big games have hundreds
+/// microseconds one func gets to unpack something
+const UNPACK: u64 = 20_000_000;
 const INIT_BLOCKS: u64 = 20_000_000;
 
 /// microseconds to let one decrypt attempt run. scales with file size (a bigger file takes longer to decrypt, and on a
@@ -134,6 +136,8 @@ pub struct State {
     pub notes: Vec<(Vec<u8>, usize)>,
     funcs: HashSet<u64>,
     pub meta: Arc<[u8]>,
+    /// not a game, `meta` is one of the app's own locked files and this is what it's called
+    wants: Option<Arc<str>>,
     /// what the app's java half is up to
     pub java: Java,
     heap: u64,
@@ -274,8 +278,16 @@ impl State {
         }
     }
 
+    /// is it about the one file that exists in here?
+    fn wanted(&self, name: &[u8]) -> bool {
+        match &self.wants {
+            Some(w) => name.rsplit(|c| *c == b'/').next() == w.rsplit('/').next().map(str::as_bytes),
+            None => looks_like_metadata_name(name),
+        }
+    }
+
     pub fn open(&mut self, name: &[u8]) -> Option<u64> {
-        if self.booting || !looks_like_metadata_name(name) {
+        if self.booting && self.wants.is_none() || !self.wanted(name) {
             return None;
         }
         self.asked.get_or_insert_with(|| String::from_utf8_lossy(name).into());
@@ -762,7 +774,8 @@ fn file_import(uc: &mut Unicorn<State>, name: &str, [a, b, c, d]: [u64; 4]) -> O
             write_stat(uc, b, len)
         }
         "stat" | "stat64" | "lstat" | "access" => {
-            if !looks_like_metadata_name(&read_cstr(uc, a)) {
+            let n = read_cstr(uc, a);
+            if !uc.get_data().wanted(&n) {
                 return Some(FAIL);
             }
             if name == "access" { 0 } else { write_stat(uc, b, len) }
@@ -837,6 +850,7 @@ pub struct Emu<'a> {
 pub struct Start<'a> {
     e: &'a Elf,
     meta: Arc<[u8]>,
+    wants: Option<Arc<str>>,
     /// pages the constructors changed, on top of image + metadata + zeros
     saved: HashMap<u64, Vec<u8>>,
     heap: u64,
@@ -865,6 +879,7 @@ fn machine<'a>(e: &Elf, meta: Arc<[u8]>, java: Java) -> Result<Unicorn<'a, State
         notes: vec![],
         funcs: e.funcs.iter().map(|f| f.0 + LOAD_BASE).collect(),
         meta: meta.clone(),
+        wants: None,
         java,
         heap: HEAP,
         asked: None,
@@ -928,9 +943,13 @@ fn set_args(uc: &mut Unicorn<State>, args: &[u64]) {
 
 impl<'a> Emu<'a> {
     pub fn new(e: &'a Elf, meta: &[u8], app: Arc<App>) -> Result<Emu<'a>, String> {
+        Self::with(e, meta, app, None)
+    }
+
+    fn with(e: &'a Elf, meta: &[u8], app: Arc<App>, wants: Option<Arc<str>>) -> Result<Emu<'a>, String> {
         let libs = e.libs.iter().map(|l| (l.name.clone(), l.exports.clone())).collect();
         let spots = spots(e);
-        let mut start = Start { e, spots, meta: meta.into(), saved: HashMap::new(), heap: HEAP, imports: vec![], libs, sizes: HashMap::new(), ticks: 0, copies: vec![], files: vec![], java: Java::new(app) };
+        let mut start = Start { e, wants, spots, meta: meta.into(), saved: HashMap::new(), heap: HEAP, imports: vec![], libs, sizes: HashMap::new(), ticks: 0, copies: vec![], files: vec![], java: Java::new(app) };
         let (mut scout, regs) = start.scout()?;
         scout.get_data_mut().booting = true;
         start.boot(&mut scout, &regs)?;
@@ -938,6 +957,59 @@ impl<'a> Emu<'a> {
         let mut m = Emu { scout, regs, start: Arc::new(start) };
         m.rewind()?;
         Ok(m)
+    }
+
+    /// lets one of the app's libs open one of the app's own files, and gives back every whole .dex, .jar or .zip that's in
+    /// memory after. those carry checksums, so nobody has to know how it was locked
+    pub fn unpack(e: &'a Elf, file: &[u8], name: &str, app: Arc<App>, stop: Instant) -> Result<Vec<Vec<u8>>, String> {
+        let mut m = Self::with(e, file, app, Some(name.into()))?;
+        let mut got = m.whole_files();
+        // most do it right when they get loaded. the others wait til java calls them, and some need more than one call
+        for fresh in [true, false] {
+            m.rewind()?;
+            let all = java::natives(&mut m.scout, LOAD_BASE);
+            for (at, class, sig) in all.into_iter().take(64) {
+                if !got.is_empty() || Instant::now() > stop {
+                    return Ok(got);
+                }
+                if fresh {
+                    m.rewind()?;
+                } else {
+                    m.scout.context_restore(&m.regs).map_err(er)?;
+                }
+                let args = java::with_the_file(&mut m.scout, &class, &sig, name);
+                set_args(&mut m.scout, &args);
+                let left = stop.saturating_duration_since(Instant::now()).as_micros() as u64;
+                m.scout.get_data_mut().blocks = 0;
+                let _ = m.scout.emu_start(at, DONE, UNPACK.min(left.max(1)), 0);
+                got = m.whole_files();
+            }
+        }
+        Ok(got)
+    }
+
+    fn whole_files(&self) -> Vec<Vec<u8>> {
+        let (uc, e, file) = (&self.scout, self.start.e, &self.start.meta);
+        let mut out: Vec<Vec<u8>> = vec![];
+        for (at, n) in [(HEAP, uc.get_data().heap - HEAP), (META, file.len() as u64), (LOAD_BASE, e.image.len() as u64)] {
+            let Ok(b) = uc.mem_read_as_vec(at, n as usize) else { continue };
+            let (mut i, mut tries) = (0, 0);
+            while i + 64 < b.len() && tries < 256 {
+                i += 1;
+                if !matches!(&b[i - 1..i + 3], b"dex\n" | b"PK\x03\x04") {
+                    continue;
+                }
+                tries += 1;
+                let Some(f) = crate::proof::whole(&b[i - 1..]) else { continue };
+                i += f.len() - 1;
+                // it was lying around like that before anything ran
+                let known = |b: &[u8]| b.windows(64).any(|w| w == &f[..64]);
+                if out.len() < 256 && !out.iter().any(|o| o == f) && !known(&e.image) && !known(file) {
+                    out.push(f.to_vec());
+                }
+            }
+        }
+        out
     }
 
     /// what other emulators need to do the same as this one
@@ -1143,9 +1215,11 @@ impl<'a> Start<'a> {
             true
         })
         .map_err(er)?;
+        uc.get_data_mut().wants = self.wants.clone();
         uc.get_data_mut().libs = self.libs.clone();
         uc.get_data_mut().spots = self.spots.clone();
-        uc.get_data_mut().scouting = true;
+        // for a game it's enough to know who asks. here it has to go on til it's unpacked
+        uc.get_data_mut().scouting = self.wants.is_none();
         let regs = uc.context_init().map_err(er)?;
         Ok((uc, regs))
     }
@@ -1168,7 +1242,7 @@ impl<'a> Start<'a> {
                     break;
                 }
                 set_args(uc, &args);
-                let _ = uc.emu_start(at, DONE, 5_000_000, 0);
+                let _ = uc.emu_start(at, DONE, if self.wants.is_some() { UNPACK } else { 5_000_000 }, 0);
                 uc.context_restore(regs).map_err(er)?;
             }
         }

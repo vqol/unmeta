@@ -248,6 +248,12 @@ pub fn zip_is_whole(b: &[u8]) -> bool {
     list.iter().filter(|e| e.size > 0).min_by_key(|e| e.size).is_some_and(|e| unpack(e, &mut 0).is_ok_and(|x| crc32(&x) == e.crc))
 }
 
+/// same, but every file in it
+pub fn zip_all_whole(b: &[u8]) -> bool {
+    let (list, mut total) = (entries(b).unwrap_or_default(), 0);
+    !list.is_empty() && list.iter().all(|e| unpack(e, &mut total).is_ok_and(|x| crc32(&x) == e.crc))
+}
+
 pub fn is_il2cpp(apks: &[impl std::ops::Deref<Target = [u8]>]) -> Result<bool, String> {
     let mut hit = false;
     each(apks, &mut |n, _, _| { hit |= n.ends_with("/libil2cpp.so") || n.ends_with(META); false }, &mut |_, _| Ok(()))?;

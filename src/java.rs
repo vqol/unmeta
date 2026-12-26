@@ -150,6 +150,52 @@ pub fn told(uc: &mut Unicorn<State>, base: u64) -> Vec<(u64, Vec<u64>)> {
     }).collect()
 }
 
+/// every method the app's java has in one of its libs: where, whose it is, what it takes. the ones that sound like they take a file first
+pub fn natives(uc: &mut Unicorn<State>, base: u64) -> Vec<(u64, String, String)> {
+    let (libs, app) = (uc.get_data().libs.clone(), uc.get_data().java.app.clone());
+    let mut all: Vec<_> = app.natives().into_iter().filter_map(|(class, name, sig)| {
+        let j = &uc.get_data().java;
+        let at = j.natives.iter().rev().find(|n| n.0 == class && n.1 == format!("{name}{sig}")).map(|n| n.2);
+        let at = at.or_else(|| libs.iter().find_map(|l| l.1.get(&exported(&class, &name))).map(|a| base.wrapping_add(*a)))?;
+        Some((at, class, sig))
+    }).collect();
+    all.sort_by_key(|n| !["[B", "Landroid/content/", "Ljava/lang/String;", "Ljava/nio/ByteBuffer;"].iter().any(|k| n.2.contains(k)));
+    all
+}
+
+/// what such a method gets: the file when it takes bytes, its name when it takes a text
+pub fn with_the_file(uc: &mut Unicorn<State>, class: &str, sig: &str, name: &str) -> Vec<u64> {
+    let file = uc.get_data().meta.clone();
+    let len = file.len() as u64;
+    let me = uc.get_data_mut().java.add(Class(class.into()));
+    let kinds = takes(sig);
+    let bytes = kinds.iter().any(|k| *k == "[B" || k.contains("ByteBuffer"));
+    let mut all = vec![ENV, me];
+    for k in kinds {
+        let v = match k {
+            "[B" => {
+                let h = array(uc, b'B', len);
+                if let Some(&Array { at, .. }) = uc.get_data().java.get(h) {
+                    put(uc, at, &file);
+                }
+                h
+            }
+            "Ljava/nio/ByteBuffer;" => {
+                let at = alloc(uc, len, 16);
+                put(uc, at, &file);
+                uc.get_data_mut().java.add(Buffer(at, len))
+            }
+            "Ljava/lang/String;" => uc.get_data_mut().java.add(Text(name.strip_prefix("assets/").unwrap_or(name).encode_utf16().collect())),
+            "I" | "J" if bytes => len,
+            k if k.starts_with(['L', '[']) => uc.get_data_mut().java.add(Other(ANY.into())),
+            _ => 0,
+        };
+        all.push(v);
+    }
+    all.truncate(8);
+    all
+}
+
 /// java calls those itself, so they don't get the same as everybody else. gives back what goes in
 pub fn called_by_java(uc: &mut Unicorn<State>, at: u64, base: u64) -> Option<Vec<u64>> {
     let s = uc.get_data_mut();

@@ -137,6 +137,19 @@ impl App {
         vm.handed(&natives, (64, 256), STEPS, None)
     }
 
+    /// every method whose code is in a lib
+    pub fn natives(&self) -> Vec<Who> {
+        let vm = Vm::new(&self.dexes);
+        let mut out = vec![];
+        for (d, at, m) in vm.all().into_iter().filter(|m| m.2.flags & NATIVE != 0) {
+            if let Some(&(_, proto, name)) = d.methods.get(m.idx) {
+                let class = d.type_name(u32at(d.b, at) as usize);
+                out.push((class.trim_start_matches('L').trim_end_matches(';').to_string(), d.string(name).into(), d.proto(proto)));
+            }
+        }
+        out
+    }
+
     /// texts and bytes the app's code puts together. somebody who hides a key has to make it at some point
     pub fn makes(&self, stop: Instant) -> Vec<Vec<u8>> {
         const MOST: usize = 20_000;

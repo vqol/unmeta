@@ -66,6 +66,17 @@ fn any_app() {
     assert!(bad.is_empty(), "{bad:?}");
 }
 
+/// the real code is hidden in a file, and only the app's own lib knows how to open it
+#[test]
+fn code_that_a_lib_unpacks() {
+    for kind in ["loaded", "context", "bytes", "name"] {
+        exact(&format!("any_packed_{kind}"));
+    }
+    // one wrong byte and the checksum doesn't fit anymore
+    let said = unlock(&fake("any_packed_broken")).unwrap_err();
+    assert!(said.contains("error: 1 file is locked"), "{said}");
+}
+
 /// most of the file comes out right with any iv. most isn't good enough
 #[test]
 fn right_key_but_no_iv() {
