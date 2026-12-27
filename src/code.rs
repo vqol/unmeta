@@ -106,10 +106,25 @@ impl Folder {
             }
         }
         dexes.sort();
+        // the listings are made from the .dex files, and those won't be there anymore. all of them before the first one goes
+        let read = crate::READABLE.load(std::sync::atomic::Ordering::Relaxed);
+        let mut texts = HashMap::new();
+        if read {
+            let mut dirs: Vec<&str> = dexes.iter().map(|n| n.rfind('/').map_or("", |i| &n[..i])).collect();
+            dirs.dedup();
+            for d in dirs {
+                texts.extend(scrambled(&self.part.join(d))?);
+            }
+            worked_out(&texts);
+        }
         for n in &dexes {
             crate::also(format_args!("writing the smali of {n}"));
             let from = self.part.join(n);
             let b = fs::read(&from).map_err(|e| format!("{n}: {e}"))?;
+            if let Some(d) = crate::dex::Dex::read(&b).filter(|_| read) {
+                let text = d.listing(&texts.remove(&from).unwrap_or_default());
+                self.add(&format!("{n}.txt"), text.as_bytes()).map_err(|e| format!("{n}.txt: {e}"))?;
+            }
             let dir = smali_dir(n);
             let all = match crate::smali::write(&b) {
                 Ok(all) if !self.part.join(&dir).exists() => all,
@@ -122,11 +137,6 @@ impl Folder {
                     continue;
                 }
             };
-            // the listing is made from the .dex files at the end, and this one won't be there anymore
-            if crate::READABLE.load(std::sync::atomic::Ordering::Relaxed) {
-                let text = crate::dex::Dex::read(&b).map(|d| d.listing(&Default::default())).unwrap_or_default();
-                self.add(&format!("{n}.txt"), text.as_bytes()).map_err(|e| format!("{n}.txt: {e}"))?;
-            }
             for (class, text) in &all {
                 // a.smali and A.smali are the same file on some disks. what it's called doesn't matter, the class is in there too
                 let name = (1..).map(|k| safe_name(&if k == 1 { format!("{dir}/{class}.smali") } else { format!("{dir}/{class}.{k}.smali") })).find(|n| !self.names.contains(&n.to_lowercase())).unwrap();
@@ -262,13 +272,45 @@ fn order(p: &Path) -> (u32, String) {
     (n.unwrap_or(u32::MAX), name)
 }
 
-/// after the folder is written, turn every .dex in it into a readable listing right beside it. how many, and how many scrambled
-/// texts are in there
-pub fn readable(dir: &Path) -> Result<(usize, usize), String> {
-    let (mut n, mut texts) = (0, 0);
+type Texts = HashMap<PathBuf, HashMap<(usize, usize), String>>;
+
+/// what the .dex files of one folder only say when they run
+fn scrambled(dir: &Path) -> Result<Texts, String> {
+    let mut dexes = vec![];
+    for e in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let p = e.map_err(|e| e.to_string())?.path();
+        if !p.is_dir() && ext(&p.to_string_lossy().to_lowercase()) == "dex" {
+            dexes.push(p);
+        }
+    }
+    dexes.sort_by_key(|p| order(p));
+    let all = dexes.iter().map(|p| fs::read(p).map_err(|e| format!("{}: {e}", p.display()))).collect::<Result<Vec<_>, _>>()?;
+    // all the code in a folder is one app. with a part of it missing nobody knows what that part does to the rest
+    if all.is_empty() || all.iter().any(|b| crate::dex::Dex::read(b).is_none()) {
+        return Ok(HashMap::new());
+    }
+    let (texts, done) = crate::dalvik::App::new(all).hidden();
+    if !done {
+        println!("--readable: too much code to look at all of it for scrambled texts, there can be more than it says");
+    }
+    Ok(dexes.into_iter().zip(texts).collect())
+}
+
+fn worked_out(texts: &Texts) {
+    let n = texts.values().map(|t| t.len()).sum::<usize>();
+    if n > 0 {
+        println!("--readable: worked out {n} text{} the app only makes when it runs. they're next to the calls, after `# =`", if n == 1 { "" } else { "s" });
+    }
+}
+
+/// after the folder is written, turn every .dex in it into a readable listing right beside it. smali = that's done already, besides
+/// for the ones that came later
+pub fn readable(dir: &Path, smali: bool) -> Result<usize, String> {
+    let mut n = 0;
     let mut stack = vec![dir.to_path_buf()];
+    let mut texts = Texts::new();
+    let mut dexes = vec![];
     while let Some(d) = stack.pop() {
-        let mut dexes = vec![];
         for e in fs::read_dir(&d).map_err(|e| format!("{}: {e}", d.display()))? {
             let p = e.map_err(|e| e.to_string())?.path();
             if p.is_dir() {
@@ -277,30 +319,27 @@ pub fn readable(dir: &Path) -> Result<(usize, usize), String> {
                 dexes.push(p);
             }
         }
-        dexes.sort_by_key(|p| order(p));
-        let all = dexes.iter().map(|p| fs::read(p).map_err(|e| format!("{}: {e}", p.display()))).collect::<Result<Vec<_>, _>>()?;
-        // all the code in a folder is one app. with a part of it missing nobody knows what that part does to the rest
-        let whole = !all.is_empty() && all.iter().all(|b| crate::dex::Dex::read(b).is_some());
-        let app = crate::dalvik::App::new(all);
-        let (hidden, done) = if whole { app.hidden() } else { Default::default() };
-        if whole && !done {
-            println!("--readable: too much code to look at all of it for scrambled texts, there can be more than it says");
-        }
-        texts += hidden.iter().map(|t| t.len()).sum::<usize>();
-        let mut hidden = hidden.into_iter();
-        for p in dexes {
-            crate::also(format_args!("listing what's in {}", p.file_name().unwrap_or_default().to_string_lossy()));
-            let b = fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-            if let Some(d) = crate::dex::Dex::read(&b) {
-                let text = d.listing(&hidden.next().unwrap_or_default());
-                let mut out = p.into_os_string();
-                out.push(".txt");
-                fs::write(&out, text).map_err(|e| format!("{}: {e}", Path::new(&out).display()))?;
-                n += 1;
-            }
+        // the rest of the code is smali by now, and half an app isn't enough to be sure
+        if !smali {
+            texts.extend(scrambled(&d)?);
         }
     }
-    Ok((n, texts))
+    worked_out(&texts);
+    for p in dexes {
+        let mut out = p.clone().into_os_string();
+        out.push(".txt");
+        if smali && Path::new(&out).exists() {
+            continue;
+        }
+        crate::also(format_args!("listing what's in {}", p.file_name().unwrap_or_default().to_string_lossy()));
+        let b = fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        if let Some(d) = crate::dex::Dex::read(&b) {
+            let text = d.listing(&texts.remove(&p).unwrap_or_default());
+            fs::write(&out, text).map_err(|e| format!("{}: {e}", Path::new(&out).display()))?;
+            n += 1;
+        }
+    }
+    Ok(n)
 }
 
 /// "arm64-v8a" out of lib/arm64-v8a/x.so

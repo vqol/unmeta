@@ -345,3 +345,26 @@ fn unpacks_androids_own_formats() {
         }
     }
 }
+
+#[test]
+fn scrambled_texts_next_to_their_calls() {
+    let d = std::env::temp_dir().join(format!("unmeta-scrambled-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let py = "import sys, zipfile\nwith zipfile.ZipFile(sys.argv[2], 'w') as z: z.write(sys.argv[1], 'classes.dex'); z.writestr('AndroidManifest.xml', b'x')";
+    let o = Command::new("python3").args(["-I", "-c", py, concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake/java/hidden.dex")]).arg(d.join("app.apk")).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    for (to, more) in [("plain", &["--readable"][..]), ("smali", &["--readable", "--smali"])] {
+        let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).arg(d.join("app.apk")).arg(d.join(to)).args(more).output().unwrap();
+        let said = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success() && said.contains("worked out 11 texts"), "{to}: {said}");
+        let text = std::fs::read_to_string(d.join(to).join("classes.dex.txt")).unwrap();
+        let lines: Vec<&str> = text.lines().filter(|l| l.contains("  # = ")).collect();
+        // the call is still there, the text only comes after it
+        assert!(lines.len() == 11 && lines.iter().all(|l| l.contains(": invoke-static {") && l.contains(")Ljava/lang/String;  # = \"")), "{to}: {lines:#?}");
+        for t in ["api.example.com/v2", "SELECT * FROM users", "grüße 🎮 日本", "two layers"] {
+            assert!(lines.iter().any(|l| l.ends_with(&format!("  # = \"{t}\""))), "{to}: {t}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}

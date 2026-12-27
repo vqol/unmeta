@@ -204,6 +204,9 @@ checksum fits or all of it reads right, everything else stays locked and it tell
   code made it, and that one's found in seconds after hiding it in f-droid and antennapod too. no real one yet
 - **made-up shell apps**, where the real java code is hidden in a file and only a lib knows how to unpack it → byte-exact, 4 ways. also with f-droid's
   own code (8.7 MB) hidden like that. it lets the lib do it in the emulator, then checks the hash every `.dex` has inside. no real one yet
+- **texts the java code only makes when it runs** (comes with `--readable`: scrambled ones too, they're next to the call after `# =`) → a made-up app
+  and 39 small tests, most of them traps: every text right, and nothing at all when a phone could say something else. nine open source apps went through
+  too, those don't scramble anything: what it said there reads right. no real app with scrambled ones yet
 - **`--readable` on unity** (`script.json`, `dump.cs`) → every address right, on a made-up game. no real one yet
 - **`il2cpp.h`** (comes with `--readable`: what every class looks like inside, so ghidra can show `player->health` instead of a number) → every field where
   the made-up game's own c has it, 6 versions. the ones from two real games go through ghidra and clang, nobody compared those to a running game
