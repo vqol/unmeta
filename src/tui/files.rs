@@ -188,7 +188,8 @@ pub fn finish(s: &str, list: &[Pick]) -> Option<String> {
     let cut = s.rfind(|c| c == '/' || cfg!(windows) && c == '\\').map_or(0, |i| i + 1);
     let first: Vec<char> = list.first()?.name.chars().collect();
     let n = list.iter().map(|p| p.name.chars().zip(&first).take_while(|(a, b)| a == *b).count()).min()?;
-    let new = s[..cut].to_string() + &first[..n].iter().collect::<String>();
+    let dir = if s == "~" { "~/" } else { &s[..cut] };
+    let new = dir.to_string() + &first[..n].iter().collect::<String>();
     (new.len() > s.len()).then_some(new)
 }
 
@@ -244,7 +245,11 @@ pub fn remember(to: &Path, recent: &[Vec<PathBuf>], set: &Settings) {
     }
     let part = to.with_extension(format!("part{}", std::process::id()));
     let _ = to.parent().map(fs::create_dir_all);
-    if fs::write(&part, s).and_then(|_| fs::rename(&part, to)).is_err() {
+    use std::io::Write;
+    let Ok(mut f) = fs::File::create_new(&part) else { return };
+    let written = f.write_all(s.as_bytes());
+    drop(f);
+    if written.and_then(|_| fs::rename(&part, to)).is_err() {
         let _ = fs::remove_file(&part);
     }
 }
@@ -345,6 +350,12 @@ mod tests {
     }
 
     #[test]
+    fn tab_keeps_home() {
+        let list = [Pick { name: "Downloads/".into(), ..Default::default() }];
+        assert_eq!(finish("~", &list).as_deref(), Some("~/Downloads/"));
+    }
+
+    #[test]
     fn typing_a_path() {
         let d = tmp("typing");
         for f in ["made-up-one.apk", "made-up-two.apk", "notes.txt", ".hidden.apk"] {
@@ -357,6 +368,18 @@ mod tests {
         assert_eq!((names("MADE-UP-T"), names(".h")), (vec!["made-up-two.apk".into()], vec![".hidden.apk".to_string()]));
         assert_eq!(finish(&s("ma"), &typed(&s("ma"))), Some(s("made-up-")));
         assert_eq!((finish(&s("mo"), &typed(&s("mo"))), finish(&s("made-up-"), &typed(&s("made-up-")))), (Some(s("more/")), None));
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn settings_leave_an_existing_part_alone() {
+        let d = tmp("part");
+        let f = d.join("tui");
+        let part = f.with_extension(format!("part{}", std::process::id()));
+        fs::write(&part, "other").unwrap();
+        remember(&f, &[], &Settings::default());
+        assert_eq!(fs::read(part).unwrap(), b"other");
+        assert!(!f.exists());
         fs::remove_dir_all(d).unwrap();
     }
 
