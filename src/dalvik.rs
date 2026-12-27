@@ -104,12 +104,16 @@ struct Vm<'a> {
     twice: HashSet<String>,
     /// for answers people read: what it looked at on the way. anything that isn't certain is an error then
     seen: Option<Seen>,
+    /// classes that are getting ready right now, the last one started last
+    busy: Vec<String>,
 }
 
 /// what an answer depends on
 #[derive(Default)]
 struct Seen {
     statics: HashSet<String>,
+    /// the ones nobody had put anything in
+    blank: HashSet<String>,
     /// fields of things that were there before
     inner: HashSet<String>,
     /// those things, and arrays with the fields they came out of
@@ -456,7 +460,7 @@ impl<'a> Vm<'a> {
                 }
             }
         }
-        Vm { dexes, list, classes: HashMap::new(), heap: vec![], room: 0, steps: 0, statics: HashMap::new(), odd: HashSet::new(), ready: HashMap::new(), twice, seen: None }
+        Vm { dexes, list, classes: HashMap::new(), heap: vec![], room: 0, steps: 0, statics: HashMap::new(), odd: HashSet::new(), ready: HashMap::new(), twice, seen: None, busy: vec![] }
     }
 
     /// every method there is: its dex, where its class is, the method
@@ -477,6 +481,7 @@ impl<'a> Vm<'a> {
         self.statics.clear();
         self.odd.clear();
         self.ready.clear();
+        self.busy.clear();
     }
 
     /// who hands what to those. most = (answers, methods to look through)
@@ -642,6 +647,10 @@ impl<'a> Vm<'a> {
 
     /// the numbers and texts its static fields start with, then whatever it does when it's used for the first time
     fn start(&mut self, name: &str, deep: usize) -> Res<()> {
+        // one that isn't done yet needs this one, and this one needs that one. what's in there depends on who was first
+        if let Some(s) = self.seen.as_mut().filter(|_| self.busy.last().is_some_and(|b| b != name) && self.busy.iter().any(|b| b == name)) {
+            s.lost = true;
+        }
         if let Some(fine) = self.ready.get(name) {
             return if *fine || self.seen.is_none() { Ok(()) } else { Err(format!("couldn't start {name}")) };
         }
@@ -654,6 +663,13 @@ impl<'a> Vm<'a> {
         // its parent goes first
         if parent != name {
             self.start(&parent, deep + 1)?;
+            // the parent already needed this one
+            if self.ready.contains_key(name) {
+                if let Some(s) = &mut self.seen {
+                    s.lost = true;
+                }
+                return Ok(());
+            }
         }
         self.ready.insert(name.into(), true);
         let (mut fields, d) = (vec![], &self.dexes[dex]);
@@ -690,7 +706,9 @@ impl<'a> Vm<'a> {
             self.statics.insert(f, v);
         }
         if let Some(c) = init {
+            self.busy.push(name.into());
             let done = self.run(c, vec![], deep + 1);
+            self.busy.pop();
             self.ready.insert(name.into(), done.is_ok());
             if self.seen.is_some() {
                 done?;
@@ -716,7 +734,12 @@ impl<'a> Vm<'a> {
             Some(v) => { self.share(v, &f); Ok(v) }
             None if self.odd.contains(&f) => Err(format!("can't read what {f} starts with")),
             // nobody put anything in = it's 0. but only when we saw everything that could have
-            None if self.ready.get(&at) == Some(&true) => Ok(N(0)),
+            None if self.ready.get(&at) == Some(&true) => {
+                if let Some(s) = &mut self.seen {
+                    s.blank.insert(f);
+                }
+                Ok(N(0))
+            }
             None => Err(format!("couldn't start {at}")),
         }
     }
@@ -875,6 +898,10 @@ impl<'a> Vm<'a> {
                     ("toUpperCase" | "toLowerCase", _) => {
                         // other alphabets have their own rules
                         let s = String::from_utf16(&t).ok().filter(|s| s.is_ascii()).ok_or("only knows that for ascii")?;
+                        // a turkish phone has an i of its own
+                        if self.seen.is_some() && s.contains(if name == "toUpperCase" { 'i' } else { 'I' }) {
+                            return Err("not the same in every language".into());
+                        }
                         self.make(words(if name == "toUpperCase" { s.to_ascii_uppercase() } else { s.to_ascii_lowercase() }))
                     }
                     _ => Err(String::new()),

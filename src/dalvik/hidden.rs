@@ -557,6 +557,10 @@ impl<'a> Hidden<'a> {
         }
         // from here on the machine can be busy with other questions
         let mut late = 0;
+        // empty, and nothing in the java code ever changes that. then it's native code or something else we can't see
+        if seen.blank.iter().any(|f| !self.uses().writes.contains_key(f)) {
+            return false;
+        }
         for f in &seen.statics {
             match self.steady(f, true) {
                 Some(true) => {}
@@ -860,5 +864,29 @@ mod tests {
             n += 1;
         }
         assert!(bad.is_empty() && n > 30, "{}", bad.join("\n"));
+    }
+
+    #[test]
+    fn survives_broken_code() {
+        const DEX: &[u8] = include_bytes!("../../tests/fake/java/hidden.dex");
+        let mut rng = 11u64;
+        let mut next = |n: usize| { rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (rng >> 33) as usize % n };
+        let (begin, mut worst, mut n) = (std::time::Instant::now(), 0, 0);
+        while begin.elapsed().as_secs() < 12 && n < 4000 {
+            let mut b = DEX.to_vec();
+            for _ in 0..1 + n % 6 {
+                let at = if next(3) == 0 { next(b.len()) } else { 0x100 + next(b.len() / 2) };
+                b[at] = next(256) as u8;
+            }
+            let one = std::time::Instant::now();
+            let a = App::new(vec![b]);
+            for (d, t) in a.dexes.iter().zip(a.hidden().0) {
+                let _ = Dex::read(d).unwrap().listing(&t);
+            }
+            worst = worst.max(one.elapsed().as_millis());
+            assert!(worst < 20_000, "number {n} takes forever");
+            n += 1;
+        }
+        println!("{n} broken ones, {worst} ms for the slowest");
     }
 }

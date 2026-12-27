@@ -1,0 +1,1 @@
+the array it writes to is the other one or this one
