@@ -164,7 +164,11 @@ pub fn can(b: &[u8], whole: bool) -> Result<(), &'static str> {
 fn write(at: &Path, b: &[u8]) -> Result<(), String> {
     let name = at.file_name().ok_or("no name")?.to_string_lossy();
     let part = at.with_file_name(format!(".{name}.{}.part", std::process::id()));
-    let r = fs::write(&part, b).and_then(|_| fs::set_permissions(&part, fs::metadata(at)?.permissions())).and_then(|_| fs::rename(&part, at));
+    use std::io::Write;
+    let mut f = fs::File::create_new(&part).map_err(|e| e.to_string())?;
+    let r = f.write_all(b).and_then(|_| f.set_permissions(fs::metadata(at)?.permissions()));
+    drop(f);
+    let r = r.and_then(|_| fs::rename(&part, at));
     if r.is_err() {
         let _ = fs::remove_file(&part);
     }
@@ -336,6 +340,19 @@ mod tests {
         t
     }
     use super::typed;
+
+    #[test]
+    fn saving_leaves_an_existing_part_alone() {
+        let t = temp("part");
+        let at = t.join("note");
+        let part = t.join(format!(".note.{}.part", std::process::id()));
+        fs::write(&at, "old").unwrap();
+        fs::write(&part, "other").unwrap();
+        assert!(write(&at, b"new").is_err());
+        assert_eq!(fs::read(at).unwrap(), b"old");
+        assert_eq!(fs::read(part).unwrap(), b"other");
+        fs::remove_dir_all(t).unwrap();
+    }
 
     #[test]
     fn saves_and_keeps_how_lines_end() {
