@@ -2,7 +2,6 @@
 //! them. somebody reads what comes out of here, so a wrong one is worse than none: whenever it could be different on a phone, it's silent
 use super::*;
 use std::collections::BTreeMap;
-use std::rc::Rc;
 
 /// what an app's code really says. (where a method's code is, which instruction) -> the text, for every .dex
 pub type Texts = Vec<HashMap<(usize, usize), String>>;
@@ -600,7 +599,7 @@ impl<'a> Hidden<'a> {
         self.deep += 1;
         let t: Option<Rc<[u16]>> = both.ok().filter(|(a, b)| a == b && self.certain(&seen)).map(|t| t.0.into());
         self.deep -= 1;
-        self.known.insert(key, t.clone().map(|t| { let plain = seen.texts.contains(&t[..]); (t, plain) }));
+        self.known.insert(key, t.clone().map(|t| { let plain = seen.texts.iter().any(|(d, i)| self.vm.word(*d, *i).is_some_and(|x| x == t)); (t, plain) }));
         t
     }
 
@@ -640,7 +639,7 @@ impl<'a> Hidden<'a> {
             0x17 => Some(K::Long(word(1))),
             0x18 => Some(K::Long((0..4).fold(0u64, |v, i| v | (unit(i + 1) as u64) << (16 * i)) as i64)),
             0x19 => Some(K::Long(short(1) << 48)),
-            0x1a | 0x1b => self.vm.dexes[c.dex].strings.get(if op == 0x1a { unit(1) } else { word(1) as u32 as usize }).and_then(|t| units(t)).map(|t| K::Text(t.into())),
+            0x1a | 0x1b => self.vm.word(c.dex, if op == 0x1a { unit(1) } else { word(1) as u32 as usize }).map(K::Text),
             0x1f => reg(s, aa),
             0x1c | 0x22 => Some(K::Other),
             0x21 => match reg(s, bb) { Some(K::List(p)) => s.lists.get(&p).map(|l| K::Num(l.1.len() as i64)), _ => None },
@@ -752,7 +751,7 @@ impl<'a> Hidden<'a> {
 
 /// nothing broken in there, nothing that messes up a line
 fn reads(t: &[u16]) -> Option<String> {
-    String::from_utf16(t).ok().filter(|s| !s.is_empty() && !s.chars().any(|c| c == '\u{fffd}' || c.is_control() && !matches!(c, '\t' | '\n')))
+    String::from_utf16(t).ok().filter(|s| !s.chars().any(|c| c == '\u{fffd}' || c.is_control() && !matches!(c, '\t' | '\n' | '\r')))
 }
 
 impl App {

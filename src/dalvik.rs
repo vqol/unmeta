@@ -5,6 +5,7 @@ use crate::{dex::{u16at, uleb, Dex}, elf::u32at, smali::units};
 use md5::{Digest, Md5};
 use sha1::Sha1;
 use sha2::Sha256;
+use std::rc::Rc;
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -106,6 +107,8 @@ struct Vm<'a> {
     seen: Option<Seen>,
     /// classes that are getting ready right now, the last one started last
     busy: Vec<String>,
+    /// texts out of the files, and how much room they take. some apps keep all of theirs in a few huge ones and need those every time
+    words: (HashMap<(usize, usize), Rc<[u16]>>, usize),
 }
 
 /// what an answer depends on
@@ -122,7 +125,7 @@ struct Seen {
     /// static fields that got something new, other than from their own class getting ready
     wrote: HashSet<String>,
     /// texts that are in the code as they are
-    texts: HashSet<Vec<u16>>,
+    texts: HashSet<(usize, usize)>,
     /// something in there can change without us seeing it
     lost: bool,
 }
@@ -460,7 +463,21 @@ impl<'a> Vm<'a> {
                 }
             }
         }
-        Vm { dexes, list, classes: HashMap::new(), heap: vec![], room: 0, steps: 0, statics: HashMap::new(), odd: HashSet::new(), ready: HashMap::new(), twice, seen: None, busy: vec![] }
+        Vm { dexes, list, classes: HashMap::new(), heap: vec![], room: 0, steps: 0, statics: HashMap::new(), odd: HashSet::new(), ready: HashMap::new(), twice, seen: None, busy: vec![], words: Default::default() }
+    }
+
+    /// a text in a file, by its number
+    fn word(&mut self, dex: usize, i: usize) -> Option<Rc<[u16]>> {
+        if let Some(t) = self.words.0.get(&(dex, i)) {
+            return Some(t.clone());
+        }
+        let t: Rc<[u16]> = units(self.dexes[dex].strings.get(i)?)?.into();
+        // a broken file can have the same huge one a thousand times
+        if self.words.1 + t.len() < 1 << 25 {
+            self.words.1 += t.len();
+            self.words.0.insert((dex, i), t.clone());
+        }
+        Some(t)
     }
 
     /// every method there is: its dex, where its class is, the method
@@ -693,16 +710,17 @@ impl<'a> Vm<'a> {
             match kind {
                 0 | 2 | 4 | 6 => drop(self.statics.insert(f, N(signed))),
                 3 => drop(self.statics.insert(f, N(raw as i64))),
-                0x17 => match d.strings.get(raw as usize).and_then(|t| units(t)) { Some(t) => texts.push((f, t)), None => odd.push(f) },
+                0x17 => texts.push((f, raw as usize)),
                 _ => odd.push(f),
             }
         }
         self.odd.extend(odd);
-        for (f, t) in texts {
+        for (f, i) in texts {
+            let Some(t) = self.word(dex, i) else { self.odd.insert(f); continue };
             if let Some(s) = &mut self.seen {
-                s.texts.insert(t.clone());
+                s.texts.insert((dex, i));
             }
-            let v = self.make(Obj::Text(t))?;
+            let v = self.make(Obj::Text(t.to_vec()))?;
             self.statics.insert(f, v);
         }
         if let Some(c) = init {
@@ -1093,11 +1111,12 @@ impl<'a> Vm<'a> {
             0x18 => f.set(aa, N((0..4).fold(0u64, |v, i| v | (unit(i + 1) as u64) << (16 * i)) as i64))?,
             0x19 => f.set(aa, N(short(1) << 48))?,
             0x1a | 0x1b => {
-                let t = self.dexes[f.dex].strings.get(if op == 0x1a { unit(1) } else { word(1) as u32 as usize }).and_then(|t| units(t)).ok_or("a broken text")?;
+                let i = if op == 0x1a { unit(1) } else { word(1) as u32 as usize };
+                let t = self.word(f.dex, i).ok_or("a broken text")?;
                 if let Some(s) = &mut self.seen {
-                    s.texts.insert(t.clone());
+                    s.texts.insert((f.dex, i));
                 }
-                let v = self.make(Obj::Text(t))?;
+                let v = self.make(Obj::Text(t.to_vec()))?;
                 f.set(aa, v)?;
             }
             0x1f if self.seen.is_some() => {
