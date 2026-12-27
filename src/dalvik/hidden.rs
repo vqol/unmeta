@@ -854,6 +854,9 @@ mod tests {
         let (mut n, mut bad) = (0, vec![]);
         for e in std::fs::read_dir(dir).unwrap() {
             let dir = e.unwrap().path();
+            // windows can't have files with these names, and then nobody there gets the repo at all
+            let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(!["nul", "con", "aux", "prn"].contains(&&name[..]), "{name}");
             let mut files: Vec<(String, String)> = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "smali")).map(|p| (p.display().to_string(), std::fs::read_to_string(p).unwrap())).collect();
             files.sort();
             let want = std::fs::read_to_string(dir.join("want.txt")).unwrap();
