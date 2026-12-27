@@ -1,6 +1,6 @@
 """runs the real thing in a real (pretend) terminal: opens an app with keys, looks at the screen, and checks that the terminal is always
 the way it was after. usage: tui.py <unmeta> <app.apk> <one that takes forever.apk> <empty folder> [folder for pictures]"""
-import atexit, fcntl, os, pty, select, shutil, signal, struct, sys, termios, time
+import atexit, fcntl, os, pty, select, shutil, signal, struct, subprocess, sys, termios, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from screen import Screen
 
@@ -15,6 +15,8 @@ if sys.platform == "darwin":
     with open(f"{TMP}/pbcopy", "w") as f:
         f.write('#!/bin/sh\ncat > "$HOME/.clipboard"\n')
     os.chmod(f.name, 0o755)
+    # mac looks at a new program the first time it starts, on a busy one that takes longer than we wait for a copy
+    subprocess.run([f.name], stdin=subprocess.DEVNULL, env={**os.environ, "HOME": TMP}, check=True)
     os.environ["PATH"] = TMP + os.pathsep + os.environ["PATH"]
 
 

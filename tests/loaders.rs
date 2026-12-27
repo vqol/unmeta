@@ -1058,13 +1058,16 @@ fn same_with_more_cores(name: &str, want: &[u8]) -> Vec<String> {
     let p = |n: &str| format!("{}/{name}/{n}", env!("CARGO_TARGET_TMPDIR"));
     let go = |cores: &str| {
         let _ = fs::remove_file(p("out.dat"));
+        let begin = std::time::Instant::now();
         let o = Command::new(env!("CARGO_BIN_EXE_unmeta")).env("UNMETA_THREADS", cores).args([p("game.so"), p("meta.dat"), p("out.dat"), "-v".into(), "--ui".into()]).output().unwrap();
         let said = String::from_utf8_lossy(&o.stdout).into_owned();
         assert!(o.status.success() && fs::read(p("out.dat")).unwrap() == want, "{o:?}");
+        // it says something ten times a second at most, so a quick computer is done before there's a fourth one
+        let quick = begin.elapsed().as_millis() < 1000;
         // the second round starts over, and says so when there's been nothing to say for a while
         for (i, round) in said.split("@at 2 0 reading its ").flat_map(|r| r.split("none of those worked")).filter(|r| r.contains("@at 2 ")).enumerate() {
             let parts: Vec<u32> = round.lines().filter_map(|l| l.strip_prefix("@at 2 ")?.split(' ').next()?.parse().ok()).collect();
-            assert!((i > 0 || parts.len() > 3) && parts.windows(2).all(|w| w[0] <= w[1]), "{said}");
+            assert!((i > 0 || quick || parts.len() > 3) && parts.windows(2).all(|w| w[0] <= w[1]), "{said}");
         }
         said.lines().filter(|l| !l.starts_with("@at ")).map(|l| l.split(" passed in ").next().unwrap().to_string()).collect::<Vec<_>>()
     };
