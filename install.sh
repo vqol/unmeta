@@ -641,9 +641,12 @@ on_path() {
         *) rc="$HOME/.profile" ;;
     esac
     hint="open a new terminal first, this one doesn't know the command yet"
+    # login bash reads just the first of these that exists
+    if [ "$rc" = "$HOME/.bash_profile" ] && [ ! -e "$rc" ]; then
+        if [ -e "$HOME/.bash_login" ]; then rc="$HOME/.bash_login"
+        elif [ -e "$HOME/.profile" ]; then rc="$HOME/.profile"; fi
+    fi
     if ! grep -qsxF "$line" "$rc"; then
-        # a new .bash_profile would hide an old .profile
-        [ "$rc" = "$HOME/.bash_profile" ] && [ ! -e "$rc" ] && [ -e "$HOME/.profile" ] && rc="$HOME/.profile"
         mkdir -p "$(dirname "$rc")" && printf '\n# unmeta\n%s\n' "$line" >>"$rc" || { hint="couldn't change $rc. put this in there yourself: $line"; return; }
     fi
 }
