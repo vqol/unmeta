@@ -3681,7 +3681,7 @@ dependencies = [
  "aes",
  "crossterm",
  "des",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "libc",
  "lzma-rs",
  "md-5",
