@@ -12,7 +12,7 @@ des = "0.8"
 # only for the key that `unmeta build` signs with
 getrandom = "0.3"
 lzma-rs = "0.3"
-md-5 = "0.10"
+md-5 = "0.11"
 memmap2 = "0.9"
 miniz_oxide = "0.9"
 sha1 = "0.10"
